@@ -2743,6 +2743,84 @@ fn apply_cloud_cli_override(
     Ok(())
 }
 
+/// One pipeline step of `stacker deploy`, selectable with `--only <step>` or
+/// `--from <step>`.
+///
+/// Steps run in declaration order. Config load and deploy-target resolution
+/// are structural prerequisites and always run; everything else is gated on
+/// the selection. The remote deploy (`Deploy`) is intentionally one atomic
+/// step: finer-grained resume inside it needs Install Service support (see
+/// TODO.md "resumable deployments").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeployStep {
+    /// Credentials/SSH pre-checks and strategy validation (pipeline steps 3–4).
+    Validate,
+    /// Artifact generation into `.stacker/` (pipeline step 5).
+    Generate,
+    /// The `hooks.pre_build` script (pipeline step 6a).
+    PreBuild,
+    /// The deployment itself (pipeline step 6b) — atomic.
+    Deploy,
+    /// The `hooks.post_deploy` script (pipeline step 6c).
+    PostDeploy,
+}
+
+impl DeployStep {
+    /// Parse a CLI step name. Accepts `pre-build`/`pre_build` and
+    /// `post-deploy`/`post_deploy` spellings; anything else is an error that
+    /// lists the valid names (clear operator error, not a silent default).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "validate" => Ok(Self::Validate),
+            "generate" => Ok(Self::Generate),
+            "pre-build" | "prebuild" => Ok(Self::PreBuild),
+            "deploy" => Ok(Self::Deploy),
+            "post-deploy" | "postdeploy" => Ok(Self::PostDeploy),
+            other => Err(format!(
+                "unknown deploy step '{}' (valid steps: validate, generate, pre-build, deploy, post-deploy)",
+                other
+            )),
+        }
+    }
+}
+
+/// Which pipeline steps `stacker deploy` runs — the `--only` / `--from`
+/// selection. The default runs every step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepSelection {
+    only: Option<DeployStep>,
+    from: Option<DeployStep>,
+}
+
+impl StepSelection {
+    /// Every step (the default when neither flag is passed).
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    /// Build from raw `--only` / `--from` values. Both flags at once is a
+    /// clear operator error (clap also conflicts them at the CLI layer).
+    pub fn from_cli(only: Option<&str>, from: Option<&str>) -> Result<Self, String> {
+        if only.is_some() && from.is_some() {
+            return Err("--only and --from cannot be combined".to_string());
+        }
+        let only = only.map(DeployStep::parse).transpose()?;
+        let from = from.map(DeployStep::parse).transpose()?;
+        Ok(Self { only, from })
+    }
+
+    /// Whether `step` is part of this selection.
+    pub fn runs(&self, step: DeployStep) -> bool {
+        match (self.only, self.from) {
+            (None, None) => true,
+            (Some(only), None) => step == only,
+            (None, Some(from)) => step >= from,
+            // `from_cli` rejects the combination; keep the impl total anyway.
+            (Some(_), Some(_)) => true,
+        }
+    }
+}
+
 /// `stacker deploy [--target local|cloud|server] [--file stacker.yml] [--dry-run] [--force-rebuild]`
 /// `stacker deploy --project=myapp --target cloud --key devops --server bastion`
 ///
@@ -2797,6 +2875,11 @@ pub struct DeployCommand {
     pub allow_untrusted_hooks: bool,
     /// Send a terminal/desktop notification on deploy completion (--notify).
     pub notify: bool,
+    /// Run only one pipeline step (--only <step>), e.g. `--only deploy`.
+    pub only_step: Option<String>,
+    /// Run from one pipeline step through the end (--from <step>), e.g.
+    /// `--from deploy` re-runs the remote deploy without validate/generate.
+    pub from_step: Option<String>,
 }
 
 impl DeployCommand {
@@ -2829,7 +2912,20 @@ impl DeployCommand {
             no_hooks: false,
             allow_untrusted_hooks: false,
             notify: false,
+            only_step: None,
+            from_step: None,
         }
+    }
+
+    /// Builder method for --only / --from step selection.
+    pub fn with_step_selection(
+        mut self,
+        only_step: Option<String>,
+        from_step: Option<String>,
+    ) -> Self {
+        self.only_step = only_step;
+        self.from_step = from_step;
+        self
     }
 
     /// Builder method for --no-hooks / --allow-untrusted-hooks flags.
@@ -3442,6 +3538,7 @@ pub fn run_deploy_with_policy(
         remote_overrides,
         runtime,
         hook_policy,
+        StepSelection::all(),
     )
 }
 
@@ -3470,6 +3567,7 @@ pub fn run_deploy_for_environment(
         remote_overrides,
         runtime,
         HookPolicy::default(),
+        StepSelection::all(),
     )
 }
 
@@ -3486,6 +3584,7 @@ pub fn run_deploy_for_environment_with_policy(
     remote_overrides: &RemoteDeployOverrides,
     runtime: &str,
     hook_policy: HookPolicy,
+    steps: StepSelection,
 ) -> Result<DeployResult, CliError> {
     let cred_manager = CredentialsManager::with_default_store();
     run_deploy_with_credentials_manager(
@@ -3501,6 +3600,7 @@ pub fn run_deploy_for_environment_with_policy(
         runtime,
         &cred_manager,
         hook_policy,
+        steps,
     )
 }
 
@@ -3530,6 +3630,7 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     runtime: &str,
     cred_manager: &CredentialsManager<S>,
     hook_policy: HookPolicy,
+    steps: StepSelection,
 ) -> Result<DeployResult, CliError> {
     // 1. Load config
     let config_path = match config_file {
@@ -3728,18 +3829,67 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
         }
     }
 
+    // Step selection (--only / --from): config load and target resolution
+    // above are structural prerequisites; everything below is gated on the
+    // selected steps. `need_artifacts` covers the artifact/deploy-context
+    // build that both `generate` and `deploy` consume.
+    let run_validate = steps.runs(DeployStep::Validate);
+    let run_generate = steps.runs(DeployStep::Generate);
+    let run_pre_build = steps.runs(DeployStep::PreBuild);
+    let run_deploy_step = steps.runs(DeployStep::Deploy);
+    let run_post_deploy = steps.runs(DeployStep::PostDeploy);
+    let need_artifacts = run_generate || run_deploy_step;
+    // Credentials are deploy input — fetched for `validate` and `deploy`.
+    let need_credentials = run_validate || run_deploy_step;
+
+    // Hook-only selection (e.g. `--only pre-build`): hooks run locally
+    // against the project directory and need nothing else — in particular
+    // no login and no SSH pre-check.
+    if !need_artifacts && !run_validate {
+        let origin_trusted = config.is_trusted();
+        if run_pre_build {
+            run_hook(
+                executor,
+                project_dir,
+                &config.hooks.pre_build,
+                "pre_build",
+                hook_policy,
+                origin_trusted,
+            )?;
+        }
+        if run_post_deploy {
+            run_hook(
+                executor,
+                project_dir,
+                &config.hooks.post_deploy,
+                "post_deploy",
+                hook_policy,
+                origin_trusted,
+            )?;
+        }
+        return Ok(DeployResult {
+            target: deploy_target,
+            message: "Selected step(s) completed (generate/deploy not selected)".to_string(),
+            server_ip: None,
+            deployment_id: None,
+            project_id: None,
+            server_name: None,
+        });
+    }
+
     // 3. Cloud/server prerequisites — verify login and keep credentials for later use.
-    let cloud_creds: Option<StoredCredentials> =
-        if matches!(deploy_target, DeployTarget::Cloud | DeployTarget::Server) {
-            let purpose = if deploy_target == DeployTarget::Cloud {
-                "cloud deploy"
-            } else {
-                "server deploy"
-            };
-            Some(cred_manager.require_valid_token(purpose)?)
+    let cloud_creds: Option<StoredCredentials> = if need_credentials
+        && matches!(deploy_target, DeployTarget::Cloud | DeployTarget::Server)
+    {
+        let purpose = if deploy_target == DeployTarget::Cloud {
+            "cloud deploy"
         } else {
-            None
+            "server deploy"
         };
+        Some(cred_manager.require_valid_token(purpose)?)
+    } else {
+        None
+    };
 
     if deploy_target == DeployTarget::Cloud {
         if let Some(creds) = cloud_creds.as_ref() {
@@ -3747,7 +3897,9 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
         }
     }
 
-    if deploy_target == DeployTarget::Server {
+    // The SSH pre-check is part of `validate` — a step selection that skips
+    // validation must not redo the network probe on a re-deploy.
+    if run_validate && deploy_target == DeployTarget::Server {
         if let Some(ref server_cfg) = config.deploy.server {
             if crate::helpers::ip::is_private_host(&server_cfg.host) {
                 // Intranet / private-IP servers are not reachable from the cloud,
@@ -3805,7 +3957,9 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     }
 
     // 3b. If cloud target but no cloud section in stacker.yml, prompt to select a saved credential.
-    if deploy_target == DeployTarget::Cloud && config.deploy.cloud.is_none() {
+    // (validate-only concern: the selection is persisted to stacker.yml on the
+    // first run, so later `--from deploy` re-runs skip the prompt.)
+    if run_validate && deploy_target == DeployTarget::Cloud && config.deploy.cloud.is_none() {
         let creds = cloud_creds
             .as_ref()
             .expect("cloud_creds should be set when deploy_target is Cloud (verified in step 3)");
@@ -3878,8 +4032,8 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     // `--key`/`--cloud-key` override (step 3) and the step-3b credential
     // prompt — so a config still missing it fails exactly as
     // `stacker config validate` reports, still before any provisioning.
-    if let Some(issue) = &deferred_cloud_issue {
-        if config.deploy.cloud.is_none() {
+    if need_credentials && config.deploy.cloud.is_none() {
+        if let Some(issue) = &deferred_cloud_issue {
             return Err(CliError::ConfigValidation(format!(
                 "stacker.yml has 1 blocking issue(s):\n  - {}\n\nFix these, or run `stacker config validate` for the full report.",
                 issue
@@ -3889,7 +4043,22 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
 
     // 4. Validate via strategy
     let strategy = strategy_for(&deploy_target);
-    strategy.validate(&config)?;
+    if run_validate {
+        strategy.validate(&config)?;
+    }
+
+    // Validate-only selection (`--only validate`): stop before any artifact
+    // or deploy work.
+    if !need_artifacts {
+        return Ok(DeployResult {
+            target: deploy_target,
+            message: "Selected step(s) completed (generate/deploy not selected)".to_string(),
+            server_ip: None,
+            deployment_id: None,
+            project_id: None,
+            server_name: None,
+        });
+    }
 
     // 5. Generate artifacts into .stacker/
     let output_dir = project_dir.join(OUTPUT_DIR);
@@ -3900,9 +4069,14 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     let dockerfile_path = output_dir.join("Dockerfile");
 
     if needs_dockerfile {
-        if force_rebuild || !dockerfile_path.exists() {
+        if run_generate && (force_rebuild || !dockerfile_path.exists()) {
             let builder = DockerfileBuilder::for_project(&project_dir, config.app.app_type);
             builder.write_to(&dockerfile_path, force_rebuild)?;
+        } else if !run_generate && !dockerfile_path.exists() {
+            return Err(CliError::ConfigValidation(format!(
+                "{}/Dockerfile is missing — run `stacker deploy --only generate` first",
+                OUTPUT_DIR
+            )));
         } else {
             eprintln!(
                 "  Using existing {}/Dockerfile (use --force-rebuild to regenerate)",
@@ -3936,14 +4110,20 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
         } else {
             let compose_out = output_dir.join("docker-compose.yml");
             let compose_is_stale = generated_compose_is_stale(&config_path, &compose_out);
-            if compose_is_stale && !force_rebuild {
+            if compose_is_stale && !force_rebuild && run_generate {
                 eprintln!(
                     "  {} changed since {}/docker-compose.yml was generated — regenerating",
                     config_path.display(),
                     OUTPUT_DIR
                 );
             }
-            if force_rebuild || !compose_out.exists() || compose_is_stale {
+            if !run_generate && !compose_out.exists() {
+                return Err(CliError::ConfigValidation(format!(
+                    "{} is missing — run `stacker deploy --only generate` first",
+                    compose_out.display()
+                )));
+            }
+            if run_generate && (force_rebuild || !compose_out.exists() || compose_is_stale) {
                 let compose = ComposeDefinition::try_from(&config)?;
                 // `write_to` refuses to clobber an existing file unless told to,
                 // so a staleness-driven regeneration must opt in explicitly.
@@ -3971,6 +4151,14 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
                 // there. Idempotent-friendly: regenerated alongside the compose.
                 write_local_proxy_config(&config, &output_dir)?;
             } else {
+                if compose_is_stale && !run_generate {
+                    eprintln!(
+                        "  ⚠ {}/docker-compose.yml is stale ({} changed) — skipped: \
+                         run `stacker deploy --only generate` to refresh",
+                        OUTPUT_DIR,
+                        config_path.display()
+                    );
+                }
                 eprintln!(
                     "  Using existing {}/docker-compose.yml (use --force-rebuild to regenerate)",
                     OUTPUT_DIR
@@ -4130,7 +4318,7 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     let origin_trusted = config.is_trusted();
 
     // 6a. Execute pre-build hook (always runs locally — builds happen locally).
-    if !dry_run {
+    if !dry_run && run_pre_build {
         run_hook(
             executor,
             project_dir,
@@ -4141,8 +4329,20 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
         )?;
     }
 
-    // 6b. Deploy
-    let deploy_result = strategy.deploy(&config, &context, executor);
+    // 6b. Deploy — one atomic step (see DeployStep docs).
+    let deploy_result = if run_deploy_step {
+        strategy.deploy(&config, &context, executor)
+    } else {
+        eprintln!("  Deploy step skipped (not selected)");
+        Ok(DeployResult {
+            target: deploy_target,
+            message: "Deploy step skipped (not selected)".to_string(),
+            server_ip: None,
+            deployment_id: None,
+            project_id: None,
+            server_name: None,
+        })
+    };
 
     // Hooks that reference application binaries (post_deploy, on_failure)
     // only make sense for local deploys. For cloud/server deploys, the app
@@ -4160,7 +4360,7 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
             // stacker.yml can silently succeed while the tell-tale WARN
             // scrolls off the terminal. A clean-content hook that just
             // exits non-zero at runtime stays best-effort (WARN + Ok).
-            if !dry_run {
+            if !dry_run && run_post_deploy {
                 if is_remote {
                     if config.hooks.post_deploy.is_some() {
                         eprintln!("  ℹ post_deploy hook skipped — hooks run locally and cannot reach the remote host.");
@@ -4303,6 +4503,8 @@ impl CallableTrait for DeployCommand {
         // ── Spinner while deploying ──────────────────
         let spin = progress::deploy_spinner("starting...");
 
+        let steps = StepSelection::from_cli(self.only_step.as_deref(), self.from_step.as_deref())
+            .map_err(CliError::ConfigValidation)?;
         let result = run_deploy_for_environment_with_policy(
             &project_dir,
             self.file.as_deref(),
@@ -4315,6 +4517,7 @@ impl CallableTrait for DeployCommand {
             &remote_overrides,
             &self.runtime,
             self.hook_policy(),
+            steps,
         );
 
         let result = match result {
@@ -4359,6 +4562,11 @@ impl CallableTrait for DeployCommand {
 
         // ── Post-deploy progress tracking ────────────
         if self.dry_run {
+            return Ok(());
+        }
+        // No deployment was initiated (step selection without `deploy`) —
+        // there is nothing to watch and no lock to save.
+        if !steps.runs(DeployStep::Deploy) {
             return Ok(());
         }
 
@@ -6648,6 +6856,270 @@ services:
     }
 
     #[test]
+    fn test_step_selection_only_and_from_semantics() {
+        assert!(StepSelection::all().runs(DeployStep::Validate));
+        assert!(StepSelection::all().runs(DeployStep::PostDeploy));
+
+        let only = StepSelection::from_cli(Some("generate"), None).unwrap();
+        assert!(!only.runs(DeployStep::Validate));
+        assert!(only.runs(DeployStep::Generate));
+        assert!(!only.runs(DeployStep::PreBuild));
+        assert!(!only.runs(DeployStep::Deploy));
+        assert!(!only.runs(DeployStep::PostDeploy));
+
+        let from = StepSelection::from_cli(None, Some("deploy")).unwrap();
+        assert!(!from.runs(DeployStep::Validate));
+        assert!(!from.runs(DeployStep::Generate));
+        assert!(!from.runs(DeployStep::PreBuild));
+        assert!(from.runs(DeployStep::Deploy));
+        assert!(from.runs(DeployStep::PostDeploy));
+    }
+
+    #[test]
+    fn test_step_selection_rejects_unknown_and_conflicting() {
+        let err = StepSelection::from_cli(Some("nope"), None).unwrap_err();
+        assert!(
+            err.contains("validate") && err.contains("post-deploy"),
+            "error should list the valid steps: {err}"
+        );
+        assert!(StepSelection::from_cli(Some("deploy"), Some("deploy")).is_err());
+        // Underscore and mixed-case spellings are accepted.
+        assert_eq!(
+            DeployStep::parse("pre_build").unwrap(),
+            DeployStep::PreBuild
+        );
+        assert_eq!(
+            DeployStep::parse("POST-DEPLOY").unwrap(),
+            DeployStep::PostDeploy
+        );
+    }
+
+    #[test]
+    fn test_only_generate_creates_artifacts_without_deploy_or_hooks() {
+        let config =
+            "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\nhooks:\n  pre_build: hook.sh\n";
+        let dir = setup_local_project(&[
+            ("stacker.yml", config),
+            ("hook.sh", "#!/bin/sh\necho pre\n"),
+        ]);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("generate"), None).unwrap(),
+        );
+        assert!(result.is_ok());
+        // The generate step produced the artifacts ...
+        assert!(dir.path().join(".stacker/docker-compose.yml").exists());
+        // ... but neither the pre-build hook nor the deploy ran.
+        let calls = executor.calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(program, _)| program == "sh"),
+            "pre-build hook must not run: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(_, args)| args.iter().any(|a| a == "up")),
+            "deploy must not run: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_only_deploy_reuses_artifacts_and_skips_hooks() {
+        let config =
+            "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\nhooks:\n  pre_build: hook.sh\n";
+        let dir = setup_local_project(&[
+            ("stacker.yml", config),
+            ("hook.sh", "#!/bin/sh\necho pre\n"),
+        ]);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        // Produce the artifacts first (generate step).
+        let gen = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("generate"), None).unwrap(),
+        );
+        assert!(gen.is_ok());
+
+        // Deploy-only: artifacts are reused, the pre-build hook is not re-run.
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("deploy"), None).unwrap(),
+        );
+        assert!(result.is_ok());
+        let calls = executor.calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(program, _)| program == "sh"),
+            "pre-build hook must not run: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(_, args)| args.iter().any(|a| a == "up")),
+            "deploy must run: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_only_deploy_without_artifacts_errors_with_hint() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("deploy"), None).unwrap(),
+        );
+        let err = result.err().expect("deploy without artifacts must fail");
+        assert!(
+            err.to_string().contains("--only generate"),
+            "error should point at the generate step: {err}"
+        );
+    }
+
+    #[test]
+    fn test_from_deploy_skips_pre_build_but_runs_deploy_and_post_deploy() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\nhooks:\n  pre_build: hook.sh\n  post_deploy: post.sh\n";
+        let dir = setup_local_project(&[
+            ("stacker.yml", config),
+            ("hook.sh", "#!/bin/sh\necho pre\n"),
+            ("post.sh", "#!/bin/sh\necho post\n"),
+        ]);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        // Artifacts must exist before `--from deploy` (generate is skipped).
+        let gen = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("generate"), None).unwrap(),
+        );
+        assert!(gen.is_ok());
+
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(None, Some("deploy")).unwrap(),
+        );
+        assert!(result.is_ok());
+        let calls = executor.calls.lock().unwrap().clone();
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, args)| args.iter().any(|a| a.ends_with("hook.sh"))),
+            "pre-build hook must not run: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(_, args)| args.iter().any(|a| a == "up")),
+            "deploy must run: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(_, args)| args.iter().any(|a| a.ends_with("post.sh"))),
+            "post-deploy hook must run: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_only_validate_skips_generation() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("validate"), None).unwrap(),
+        );
+        assert!(result.is_ok());
+        assert!(
+            !dir.path().join(".stacker/docker-compose.yml").exists(),
+            "validate must not generate artifacts"
+        );
+    }
+
+    #[test]
     fn test_deploy_cloud_requires_login() {
         let dir = setup_local_project(&[("stacker.yml", &cloud_config_yaml())]);
         let executor = MockExecutor::success();
@@ -6667,6 +7139,7 @@ services:
             "runc",
             &cred_manager,
             HookPolicy::default(),
+            StepSelection::all(),
         );
         assert!(result.is_err());
 
@@ -6737,6 +7210,7 @@ deploy:\n  target: server\n  server:\n    host: ${EXISTING_SERVER_HOST}\n    use
             "runc",
             &cred_manager,
             HookPolicy::default(),
+            StepSelection::all(),
         );
 
         match result {
@@ -6794,6 +7268,8 @@ deploy:\n  target: server\n  server:\n    host: 203.0.113.5\n    user: deploy\n 
             no_hooks: false,
             allow_untrusted_hooks: false,
             notify: false,
+            only_step: None,
+            from_step: None,
         };
         let result = DeployResult {
             target: DeployTarget::Server,
@@ -6852,6 +7328,8 @@ deploy:\n  target: server\n  server:\n    host: 203.0.113.5\n    user: deploy\n 
             no_hooks: false,
             allow_untrusted_hooks: false,
             notify: false,
+            only_step: None,
+            from_step: None,
         };
         let result = DeployResult {
             target: DeployTarget::Server,
@@ -6930,6 +7408,7 @@ deploy:\n  target: server\n  server:\n    host: 203.0.113.5\n    user: deploy\n 
             "runc",
             &cred_manager,
             HookPolicy::default(),
+            StepSelection::all(),
         );
         assert!(result.is_err());
 
