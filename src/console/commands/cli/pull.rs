@@ -281,6 +281,7 @@ fn hydrate_project_dir(
             project_name: Some(project.name.clone()),
             stacker_email: None,
             deployed_at: dep.created_at.clone(),
+            progress: None,
         };
         lock.save(project_dir)?;
     }

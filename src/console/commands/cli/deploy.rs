@@ -2782,6 +2782,39 @@ impl DeployStep {
             )),
         }
     }
+
+    /// Canonical kebab-case name (same spelling as the CLI flags).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Validate => "validate",
+            Self::Generate => "generate",
+            Self::PreBuild => "pre-build",
+            Self::Deploy => "deploy",
+            Self::PostDeploy => "post-deploy",
+        }
+    }
+
+    /// The step before this one in pipeline order (None for the first).
+    pub fn prev(&self) -> Option<DeployStep> {
+        match self {
+            Self::Validate => None,
+            Self::Generate => Some(Self::Validate),
+            Self::PreBuild => Some(Self::Generate),
+            Self::Deploy => Some(Self::PreBuild),
+            Self::PostDeploy => Some(Self::Deploy),
+        }
+    }
+
+    /// The step after this one in pipeline order (None when complete).
+    pub fn next(&self) -> Option<DeployStep> {
+        match self {
+            Self::Validate => Some(Self::Generate),
+            Self::Generate => Some(Self::PreBuild),
+            Self::PreBuild => Some(Self::Deploy),
+            Self::Deploy => Some(Self::PostDeploy),
+            Self::PostDeploy => None,
+        }
+    }
 }
 
 /// Which pipeline steps `stacker deploy` runs — the `--only` / `--from`
@@ -3632,6 +3665,55 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     hook_policy: HookPolicy,
     steps: StepSelection,
 ) -> Result<DeployResult, CliError> {
+    // The step the pipeline is currently executing. On failure it tells the
+    // operator exactly where the run stopped and how to continue — the error
+    // chain itself does not carry the step name (the `.context()` wrapper in
+    // config rendering swallows it, BUGS.md #56).
+    let current_step = std::cell::Cell::new(DeployStep::Validate);
+    let result = run_deploy_steps_inner(
+        &current_step,
+        project_dir,
+        config_file,
+        target_override,
+        environment_override,
+        dry_run,
+        force_rebuild,
+        force_new,
+        executor,
+        remote_overrides,
+        runtime,
+        cred_manager,
+        hook_policy,
+        steps,
+    );
+    if result.is_err() {
+        let step = current_step.get();
+        eprintln!(
+            "\n  ✗ deploy failed at step '{}' — continue with: stacker deploy --from {}",
+            step.as_str(),
+            step.as_str()
+        );
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_deploy_steps_inner<S: CredentialStore>(
+    current_step: &std::cell::Cell<DeployStep>,
+    project_dir: &Path,
+    config_file: Option<&str>,
+    target_override: Option<&str>,
+    environment_override: Option<&str>,
+    dry_run: bool,
+    force_rebuild: bool,
+    force_new: bool,
+    executor: &dyn CommandExecutor,
+    remote_overrides: &RemoteDeployOverrides,
+    runtime: &str,
+    cred_manager: &CredentialsManager<S>,
+    hook_policy: HookPolicy,
+    steps: StepSelection,
+) -> Result<DeployResult, CliError> {
     // 1. Load config
     let config_path = match config_file {
         Some(f) => project_dir.join(f),
@@ -3842,12 +3924,42 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     // Credentials are deploy input — fetched for `validate` and `deploy`.
     let need_credentials = run_validate || run_deploy_step;
 
+    // Resume-progress checkpointing (the lock's StepProgress slot). The lock
+    // only exists after the first successful deploy — until then the writes
+    // are no-ops by design. `step_started` records the *previous* step so a
+    // failure (or a kill mid-step) leaves "resume from the failed step";
+    // `step_completed` records the step itself.
+    let lock_target = format!("{:?}", deploy_target).to_lowercase();
+    let fingerprint =
+        crate::cli::deployment_lock::input_fingerprint(&config_path, project_dir, &config);
+    let record_progress = |step: &str| {
+        if !dry_run {
+            // Bookkeeping must never fail the deploy.
+            let _ = crate::cli::deployment_lock::DeploymentLock::record_step_progress(
+                project_dir,
+                &lock_target,
+                &fingerprint,
+                step,
+            );
+        }
+    };
+    let step_started = |step: DeployStep| {
+        current_step.set(step);
+        if let Some(prev) = step.prev() {
+            record_progress(prev.as_str());
+        }
+    };
+    let step_completed = |step: DeployStep| {
+        record_progress(step.as_str());
+    };
+
     // Hook-only selection (e.g. `--only pre-build`): hooks run locally
     // against the project directory and need nothing else — in particular
     // no login and no SSH pre-check.
     if !need_artifacts && !run_validate {
         let origin_trusted = config.is_trusted();
         if run_pre_build {
+            step_started(DeployStep::PreBuild);
             run_hook(
                 executor,
                 project_dir,
@@ -3856,8 +3968,10 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
                 hook_policy,
                 origin_trusted,
             )?;
+            step_completed(DeployStep::PreBuild);
         }
         if run_post_deploy {
+            step_started(DeployStep::PostDeploy);
             run_hook(
                 executor,
                 project_dir,
@@ -3866,6 +3980,7 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
                 hook_policy,
                 origin_trusted,
             )?;
+            step_completed(DeployStep::PostDeploy);
         }
         return Ok(DeployResult {
             target: deploy_target,
@@ -3875,6 +3990,13 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
             project_id: None,
             server_name: None,
         });
+    }
+
+    if run_validate {
+        step_started(DeployStep::Validate);
+    } else if run_deploy_step {
+        // Phase 3–4 below are deploy prerequisites in this selection.
+        current_step.set(DeployStep::Deploy);
     }
 
     // 3. Cloud/server prerequisites — verify login and keep credentials for later use.
@@ -4045,6 +4167,7 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     let strategy = strategy_for(&deploy_target);
     if run_validate {
         strategy.validate(&config)?;
+        step_completed(DeployStep::Validate);
     }
 
     // Validate-only selection (`--only validate`): stop before any artifact
@@ -4058,6 +4181,13 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
             project_id: None,
             server_name: None,
         });
+    }
+
+    if run_generate {
+        step_started(DeployStep::Generate);
+    } else {
+        // The artifact/context build below is deploy preparation.
+        current_step.set(DeployStep::Deploy);
     }
 
     // 5. Generate artifacts into .stacker/
@@ -4294,6 +4424,10 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
         }
     }
 
+    if run_generate {
+        step_completed(DeployStep::Generate);
+    }
+
     // 6. Deploy
     let context = DeployContext {
         config_path: config_path.clone(),
@@ -4319,6 +4453,7 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
 
     // 6a. Execute pre-build hook (always runs locally — builds happen locally).
     if !dry_run && run_pre_build {
+        step_started(DeployStep::PreBuild);
         run_hook(
             executor,
             project_dir,
@@ -4327,11 +4462,17 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
             hook_policy,
             origin_trusted,
         )?;
+        step_completed(DeployStep::PreBuild);
     }
 
     // 6b. Deploy — one atomic step (see DeployStep docs).
     let deploy_result = if run_deploy_step {
-        strategy.deploy(&config, &context, executor)
+        step_started(DeployStep::Deploy);
+        let result = strategy.deploy(&config, &context, executor);
+        if result.is_ok() {
+            step_completed(DeployStep::Deploy);
+        }
+        result
     } else {
         eprintln!("  Deploy step skipped (not selected)");
         Ok(DeployResult {
@@ -4361,6 +4502,7 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
             // scrolls off the terminal. A clean-content hook that just
             // exits non-zero at runtime stays best-effort (WARN + Ok).
             if !dry_run && run_post_deploy {
+                step_started(DeployStep::PostDeploy);
                 if is_remote {
                     if config.hooks.post_deploy.is_some() {
                         eprintln!("  ℹ post_deploy hook skipped — hooks run locally and cannot reach the remote host.");
@@ -4384,6 +4526,7 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
                         }
                     }
                 }
+                step_completed(DeployStep::PostDeploy);
             }
             Ok(result)
         }
@@ -5231,6 +5374,18 @@ impl DeployCommand {
         }
 
         // Save lockfile
+        // Preserve the resume-progress slot recorded during this run: the lock
+        // is rebuilt from the deploy result above and would otherwise clobber
+        // it. Stamp the now-known deployment hash into the slot.
+        if let Ok(Some(prev)) = DeploymentLock::load_for_target(project_dir, &lock.target) {
+            if let Some(mut progress) = prev.progress {
+                if progress.deployment_hash.is_none() {
+                    progress.deployment_hash = lock.deployment_hash.clone();
+                }
+                lock.progress = Some(progress);
+            }
+        }
+
         match lock.save(project_dir) {
             Ok(path) => {
                 eprintln!("  Deployment context saved to {}", path.display());
@@ -7117,6 +7272,212 @@ services:
             !dir.path().join(".stacker/docker-compose.yml").exists(),
             "validate must not generate artifacts"
         );
+    }
+
+    #[test]
+    fn test_step_progress_slot_records_completed_step() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+        // The slot annotates an existing lock — it never creates one (a
+        // placeholder would shadow real locks in target resolution).
+        DeploymentLock::for_local().save(dir.path()).unwrap();
+
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("generate"), None).unwrap(),
+        );
+        assert!(result.is_ok());
+
+        let lock = DeploymentLock::load_for_target(dir.path(), "local")
+            .unwrap()
+            .expect("lock still present");
+        let progress = lock.progress.expect("progress slot recorded");
+        assert_eq!(progress.last_completed_step.as_deref(), Some("generate"));
+        assert!(!progress.fingerprint.is_empty());
+    }
+
+    #[test]
+    fn test_step_progress_without_lock_is_a_noop() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+        DeploymentLock::record_step_progress(dir.path(), "local", "fp", "generate").unwrap();
+        assert!(
+            DeploymentLock::load_for_target(dir.path(), "local")
+                .unwrap()
+                .is_none(),
+            "no placeholder lock may be created"
+        );
+    }
+
+    #[test]
+    fn test_step_progress_checkpoint_points_at_failed_step() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+        DeploymentLock::for_local().save(dir.path()).unwrap();
+
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        // Artifacts first (records `generate` in the slot).
+        let gen = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &MockExecutor::success(),
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("generate"), None).unwrap(),
+        );
+        assert!(gen.is_ok());
+
+        // `--from deploy` with a failing runtime: the deploy step starts (the
+        // checkpoint moves one step back) and fails.
+        let failing = MockExecutor {
+            calls: Mutex::new(Vec::new()),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "compose failed".to_string(),
+            },
+        };
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &failing,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(None, Some("deploy")).unwrap(),
+        );
+        assert!(result.is_err());
+
+        let lock = DeploymentLock::load_for_target(dir.path(), "local")
+            .unwrap()
+            .expect("lock still present");
+        let progress = lock.progress.expect("progress slot recorded");
+        assert_eq!(
+            progress.last_completed_step.as_deref(),
+            Some("pre-build"),
+            "a failed deploy leaves the checkpoint one step back, so the \
+             resume hint points at the failed step"
+        );
+        assert_eq!(
+            DeployStep::parse(progress.last_completed_step.as_deref().unwrap())
+                .unwrap()
+                .next(),
+            Some(DeployStep::Deploy),
+            "resume hint derives to the failed step"
+        );
+    }
+
+    #[test]
+    fn test_input_fingerprint_tracks_inputs() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\nhooks:\n  pre_build: hook.sh\n";
+        let dir =
+            setup_local_project(&[("stacker.yml", config), ("hook.sh", "#!/bin/sh\necho hi\n")]);
+        let config_path = dir.path().join("stacker.yml");
+        let cfg = StackerConfig::from_file(&config_path).unwrap();
+        let fp1 = crate::cli::deployment_lock::input_fingerprint(&config_path, dir.path(), &cfg);
+        let fp1_again =
+            crate::cli::deployment_lock::input_fingerprint(&config_path, dir.path(), &cfg);
+        assert_eq!(fp1, fp1_again, "same inputs must give the same fingerprint");
+
+        std::fs::write(dir.path().join("hook.sh"), "#!/bin/sh\necho changed\n").unwrap();
+        let fp2 = crate::cli::deployment_lock::input_fingerprint(&config_path, dir.path(), &cfg);
+        assert_ne!(fp1, fp2, "a changed hook must invalidate the fingerprint");
+
+        std::fs::write(&config_path, config.replace("test-app", "other-app")).unwrap();
+        let cfg2 = StackerConfig::from_file(&config_path).unwrap();
+        let fp3 = crate::cli::deployment_lock::input_fingerprint(&config_path, dir.path(), &cfg2);
+        assert_ne!(
+            fp1, fp3,
+            "a changed stacker.yml must invalidate the fingerprint"
+        );
+    }
+
+    #[test]
+    fn test_save_deployment_lock_preserves_progress_slot() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n\
+deploy:\n  target: server\n  server:\n    host: 203.0.113.5\n    user: deploy\n    ssh_key: /home/me/.ssh/stacker-project-test\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+
+        let cmd = DeployCommand {
+            service: None,
+            target: Some("server".to_string()),
+            environment: None,
+            file: None,
+            dry_run: false,
+            force_rebuild: false,
+            project_name: None,
+            key_name: None,
+            key_id: None,
+            server_name: None,
+            server_host: None,
+            server_user: None,
+            server_ssh_key: None,
+            watch: None,
+            lock: false,
+            force_new: false,
+            runtime: "runc".to_string(),
+            plan: false,
+            apply_plan: None,
+            no_hooks: false,
+            allow_untrusted_hooks: false,
+            notify: false,
+            only_step: None,
+            from_step: None,
+        };
+        let result = DeployResult {
+            target: DeployTarget::Server,
+            message: "ok".to_string(),
+            server_ip: None,
+            deployment_id: None,
+            project_id: None,
+            server_name: None,
+        };
+
+        cmd.save_deployment_lock(dir.path(), &result, false, true)
+            .unwrap();
+        DeploymentLock::record_step_progress(dir.path(), "server", "fp-1", "generate").unwrap();
+        // The final lock save rebuilds the lock from the deploy result — it
+        // must not clobber the slot recorded during the run.
+        cmd.save_deployment_lock(dir.path(), &result, false, true)
+            .unwrap();
+
+        let lock = DeploymentLock::load_for_target(dir.path(), "server")
+            .unwrap()
+            .expect("lock exists");
+        let progress = lock
+            .progress
+            .expect("progress survives the final lock save");
+        assert_eq!(progress.last_completed_step.as_deref(), Some("generate"));
+        assert_eq!(progress.fingerprint, "fp-1");
     }
 
     #[test]
