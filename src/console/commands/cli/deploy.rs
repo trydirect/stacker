@@ -3958,7 +3958,7 @@ fn run_deploy_steps_inner<S: CredentialStore>(
     // no login and no SSH pre-check.
     if !need_artifacts && !run_validate {
         let origin_trusted = config.is_trusted();
-        if run_pre_build {
+        if !dry_run && run_pre_build {
             step_started(DeployStep::PreBuild);
             run_hook(
                 executor,
@@ -3970,7 +3970,7 @@ fn run_deploy_steps_inner<S: CredentialStore>(
             )?;
             step_completed(DeployStep::PreBuild);
         }
-        if run_post_deploy {
+        if !dry_run && run_post_deploy {
             step_started(DeployStep::PostDeploy);
             run_hook(
                 executor,
@@ -7088,6 +7088,70 @@ services:
         assert!(
             !calls.iter().any(|(_, args)| args.iter().any(|a| a == "up")),
             "deploy must not run: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_only_pre_build_dry_run_does_not_execute_hook() {
+        // 47634: a unique high host port — the port-conflict pre-check probes
+        // real sockets, so parallel tests must not share the port.
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n  ports:\n  - '47634:80'\nhooks:\n  pre_build: hook.sh\n";
+        let files = [("stacker.yml", config), ("hook.sh", "#!/bin/sh\necho pre\n")];
+
+        // Positive control: without --dry-run the pre-build hook DOES run, so
+        // the dry-run assertion below is meaningful and not vacuous.
+        let dir = setup_local_project(&files);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("pre-build"), None).unwrap(),
+        );
+        assert!(result.is_ok(), "pre-build must succeed: {result:?}");
+        let calls = executor.calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|(program, _)| program == "sh"),
+            "pre-build hook must run without --dry-run: {calls:?}"
+        );
+
+        // With --dry-run the hook must NOT execute (the hooks-only early-return
+        // path used to run it unconditionally).
+        let dir = setup_local_project(&files);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            true,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("pre-build"), None).unwrap(),
+        );
+        assert!(result.is_ok(), "dry-run pre-build must succeed: {result:?}");
+        let calls = executor.calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(program, _)| program == "sh"),
+            "dry-run must not execute the pre-build hook: {calls:?}"
         );
     }
 
