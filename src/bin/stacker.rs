@@ -193,6 +193,14 @@ enum StackerCommands {
         /// Send a terminal/desktop notification when deploy finishes.
         #[arg(long)]
         notify: bool,
+        /// Run only one pipeline step instead of the full deploy:
+        /// validate|generate|pre-build|deploy|post-deploy
+        #[arg(long, value_name = "STEP", conflicts_with_all = ["from_step", "service", "plan", "apply_plan"])]
+        only_step: Option<String>,
+        /// Run from one pipeline step through the end of the pipeline:
+        /// validate|generate|pre-build|deploy|post-deploy
+        #[arg(long = "from", value_name = "STEP", conflicts_with_all = ["only_step", "service", "plan", "apply_plan"])]
+        from_step: Option<String>,
     },
     /// Synchronize project configuration without deploying it
     Sync {
@@ -2274,6 +2282,8 @@ fn get_command(
             no_hooks,
             allow_untrusted_hooks,
             notify,
+            only_step,
+            from_step,
         } => Box::new(
             stacker::console::commands::cli::deploy::DeployCommand::new(
                 target,
@@ -2293,6 +2303,7 @@ fn get_command(
             .with_plan(plan)
             .with_apply_plan(apply_plan)
             .with_hook_flags(no_hooks, allow_untrusted_hooks)
+            .with_step_selection(only_step, from_step)
             .with_notify(notify),
         ),
         StackerCommands::Sync {

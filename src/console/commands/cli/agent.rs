@@ -3511,6 +3511,7 @@ fn record_installed_deployment(
                 project_name: None,
                 stacker_email: None,
                 deployed_at: String::new(),
+                progress: None,
             });
     lock.deployment_id = Some(deployment_id);
     lock.deployment_hash = Some(deployment_hash.clone());

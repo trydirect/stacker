@@ -722,6 +722,7 @@ impl CallableTrait for MarketplaceInstallCommand {
                     project_name: Some(response.project.name.clone()),
                     stacker_email: None,
                     deployed_at: chrono::Utc::now().to_rfc3339(),
+                    progress: None,
                 };
                 let _ = lock.save(project_dir);
 
