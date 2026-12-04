@@ -918,6 +918,17 @@ fn format_preflight_port_conflicts(target: &str, conflicts: &[String]) -> String
 /// Returns a list of human-readable conflict descriptions (empty = no conflicts).
 /// Silently skips any port it cannot inspect so that environments without full
 /// Docker access still work.
+/// Whether a failed port probe means "already occupied".
+///
+/// Only `AddrInUse` counts. Probing a privileged port as a non-root user
+/// fails with EACCES on kernels with `ip_unprivileged_port_start=1024` even
+/// when nothing listens on it — and the Docker daemon binds container ports
+/// as root regardless. Misreading EACCES as occupancy refused every non-root
+/// deploy of an app with a port below 1024 (static apps default to 80).
+fn bind_failure_means_occupied(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AddrInUse
+}
+
 fn check_local_host_port_conflicts(
     compose_path: &Path,
     project_name: &str,
@@ -940,7 +951,10 @@ fn check_local_host_port_conflicts(
         .filter(|(port, _)| port.parse::<u16>().is_ok())
         .filter(|(port, _)| {
             let addr = format!("0.0.0.0:{}", port);
-            TcpListener::bind(&addr).is_err()
+            match TcpListener::bind(&addr) {
+                Ok(_free) => false,
+                Err(error) => bind_failure_means_occupied(&error),
+            }
         })
         .collect();
 
@@ -3192,6 +3206,50 @@ mod tests {
         CloudConfig, CloudOrchestrator, CloudProvider, ConfigBuilder, RegistryConfig, ServerConfig,
     };
     use std::sync::Mutex;
+
+    // ── Host port conflict pre-check ────────────────
+
+    #[test]
+    fn test_privileged_port_probe_denied_is_not_a_host_port_conflict() {
+        // Regression: probing a privileged port as a non-root user fails with
+        // EACCES (ip_unprivileged_port_start=1024 kernels) even when the port
+        // is free. Treating any bind failure as occupancy refused every
+        // non-root deploy of an app with a port < 1024 (static apps default
+        // to 80) with a false "Host port conflict detected".
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!bind_failure_means_occupied(&denied));
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        assert!(bind_failure_means_occupied(&in_use));
+    }
+
+    #[test]
+    fn test_really_occupied_port_is_still_a_host_port_conflict() {
+        use std::net::TcpListener;
+
+        // Hold the port on the same wildcard address the probe uses — a
+        // 127.0.0.1 listener would not block a 0.0.0.0 rebind on macOS
+        // (SO_REUSEADDR), but does on Linux.
+        let listener = TcpListener::bind("0.0.0.0:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let compose_path = dir.path().join("docker-compose.yml");
+        std::fs::write(
+            &compose_path,
+            format!(
+                "services:\n  app:\n    image: nginx:latest\n    ports:\n      - \"{}:80\"\n",
+                port
+            ),
+        )
+        .expect("write compose");
+
+        let executor = MockExecutor::success();
+        let conflicts = check_local_host_port_conflicts(&compose_path, "test-project", &executor);
+        assert!(
+            conflicts.iter().any(|line| line.contains(&port.to_string())),
+            "an actually-occupied port must be reported: {conflicts:?}"
+        );
+    }
 
     // ── Mock executor ───────────────────────────────
 

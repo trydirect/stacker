@@ -7093,8 +7093,9 @@ services:
 
     #[test]
     fn test_only_deploy_reuses_artifacts_and_skips_hooks() {
-        let config =
-            "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\nhooks:\n  pre_build: hook.sh\n";
+        // 47631: a unique high host port — the port-conflict pre-check probes
+        // real sockets, so parallel tests must not share the port.
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n  ports:\n  - '47631:80'\nhooks:\n  pre_build: hook.sh\n";
         let dir = setup_local_project(&[
             ("stacker.yml", config),
             ("hook.sh", "#!/bin/sh\necho pre\n"),
@@ -7137,7 +7138,7 @@ services:
             HookPolicy::default(),
             StepSelection::from_cli(Some("deploy"), None).unwrap(),
         );
-        assert!(result.is_ok());
+        result.expect("deploy-only run must succeed (artifacts reused)");
         let calls = executor.calls.lock().unwrap().clone();
         assert!(
             !calls.iter().any(|(program, _)| program == "sh"),
@@ -7181,7 +7182,8 @@ services:
 
     #[test]
     fn test_from_deploy_skips_pre_build_but_runs_deploy_and_post_deploy() {
-        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\nhooks:\n  pre_build: hook.sh\n  post_deploy: post.sh\n";
+        // 47632: unique high host port (parallel tests must not share it).
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n  ports:\n  - '47632:80'\nhooks:\n  pre_build: hook.sh\n  post_deploy: post.sh\n";
         let dir = setup_local_project(&[
             ("stacker.yml", config),
             ("hook.sh", "#!/bin/sh\necho pre\n"),
@@ -7224,7 +7226,7 @@ services:
             HookPolicy::default(),
             StepSelection::from_cli(None, Some("deploy")).unwrap(),
         );
-        assert!(result.is_ok());
+        result.expect("--from deploy run must succeed");
         let calls = executor.calls.lock().unwrap().clone();
         assert!(
             !calls
@@ -7325,7 +7327,8 @@ services:
 
     #[test]
     fn test_step_progress_checkpoint_points_at_failed_step() {
-        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n";
+        // 47633: unique high host port (parallel tests must not share it).
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n  ports:\n  - '47633:80'\n";
         let dir = setup_local_project(&[("stacker.yml", config)]);
         DeploymentLock::for_local().save(dir.path()).unwrap();
 
