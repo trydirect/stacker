@@ -127,7 +127,11 @@ enum StackerCommands {
         #[arg(long, value_name = "TARGET")]
         target: Option<String>,
         /// Deploy environment/profile, e.g. development, staging, production
-        #[arg(long = "env", alias = "environment", value_name = "ENVIRONMENT")]
+        #[arg(
+            long = "env",
+            visible_alias = "environment",
+            value_name = "ENVIRONMENT"
+        )]
         environment: Option<String>,
         /// Path to stacker.yml (default: ./stacker.yml)
         #[arg(long, value_name = "FILE")]
@@ -195,7 +199,7 @@ enum StackerCommands {
         notify: bool,
         /// Run only one pipeline step instead of the full deploy:
         /// validate|generate|pre-build|deploy|post-deploy
-        #[arg(long, value_name = "STEP", conflicts_with_all = ["from_step", "service", "plan", "apply_plan"])]
+        #[arg(long = "only", visible_alias = "only-step", value_name = "STEP", conflicts_with_all = ["from_step", "service", "plan", "apply_plan"])]
         only_step: Option<String>,
         /// Run from one pipeline step through the end of the pipeline:
         /// validate|generate|pre-build|deploy|post-deploy
@@ -211,7 +215,11 @@ enum StackerCommands {
         #[arg(long, value_name = "HASH")]
         deployment: Option<String>,
         /// Environment/profile to synchronize
-        #[arg(long = "env", alias = "environment", value_name = "ENVIRONMENT")]
+        #[arg(
+            long = "env",
+            visible_alias = "environment",
+            value_name = "ENVIRONMENT"
+        )]
         environment: Option<String>,
         /// Verify that Stacker acknowledged the synchronized configuration
         #[arg(long)]
@@ -915,7 +923,11 @@ enum ServiceCommands {
         #[arg(long)]
         deployment: Option<String>,
         /// Deploy environment/profile, e.g. local, dev, prod
-        #[arg(long = "env", alias = "environment", value_name = "ENVIRONMENT")]
+        #[arg(
+            long = "env",
+            visible_alias = "environment",
+            value_name = "ENVIRONMENT"
+        )]
         environment: Option<String>,
         /// Print a read-only deploy-app plan instead of applying changes
         #[arg(long)]
@@ -1309,7 +1321,11 @@ This does not create or change secret values. Use `stacker secrets set` first."
         #[arg(long)]
         deployment: Option<String>,
         /// Deploy environment/profile, e.g. local, dev, prod
-        #[arg(long = "env", alias = "environment", value_name = "ENVIRONMENT")]
+        #[arg(
+            long = "env",
+            visible_alias = "environment",
+            value_name = "ENVIRONMENT"
+        )]
         environment: Option<String>,
     },
     /// Delete a local .env secret or a remote Vault-backed secret
@@ -1657,7 +1673,7 @@ enum AgentCommands {
         deployment: Option<String>,
     },
     /// Deploy/update an app container on the remote deployment
-    #[command(name = "deploy-app")]
+    #[command(name = "deploy-app", visible_alias = "update")]
     DeployApp {
         /// App code to deploy
         app: String,
@@ -1677,7 +1693,11 @@ enum AgentCommands {
         #[arg(long)]
         deployment: Option<String>,
         /// Deploy environment/profile, e.g. local, dev, prod
-        #[arg(long = "env", alias = "environment", value_name = "ENVIRONMENT")]
+        #[arg(
+            long = "env",
+            visible_alias = "environment",
+            value_name = "ENVIRONMENT"
+        )]
         environment: Option<String>,
         /// Print a read-only deploy-app plan instead of applying changes
         #[arg(long)]
@@ -3320,6 +3340,60 @@ mod tests {
             }
             _ => panic!("expected deploy command"),
         }
+    }
+
+    #[test]
+    fn test_only_flag_and_only_step_alias_parse_identically() {
+        for flag in ["--only", "--only-step"] {
+            let cli = Cli::try_parse_from(["stacker", "deploy", flag, "generate"]).unwrap();
+            match cli.command.unwrap() {
+                StackerCommands::Deploy { only_step, .. } => {
+                    assert_eq!(only_step.as_deref(), Some("generate"), "flag {flag}");
+                }
+                _ => panic!("expected deploy command"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_agent_update_alias_parses_like_deploy_app() {
+        let cli = Cli::try_parse_from(["stacker", "agent", "update", "hello", "--image", "x:1"])
+            .expect("agent update must parse");
+        match cli.command.unwrap() {
+            StackerCommands::Agent { command } => match command {
+                AgentCommands::DeployApp { .. } => {}
+                other => panic!("agent update must resolve to deploy-app, got {other:?}"),
+            },
+            _ => panic!("expected agent command"),
+        }
+    }
+
+    #[test]
+    fn test_new_and_renamed_aliases_are_visible_in_help() {
+        // Aliases that work but never appear in --help are undiscoverable;
+        // every alias must show up in the rendered help.
+        let mut root = Cli::command();
+        let deploy_help = render_command_help(
+            root.find_subcommand_mut("deploy")
+                .expect("deploy subcommand"),
+        );
+        assert!(deploy_help.contains("--only"), "canonical flag missing");
+        assert!(
+            deploy_help.contains("only-step"),
+            "--only-step alias must be documented in help"
+        );
+        assert!(
+            deploy_help.contains("--environment"),
+            "--environment alias must be documented in help"
+        );
+
+        let mut root = Cli::command();
+        let agent_help =
+            render_command_help(root.find_subcommand_mut("agent").expect("agent subcommand"));
+        assert!(
+            agent_help.contains("update"),
+            "`agent update` alias must be documented in help"
+        );
     }
 
     #[test]
