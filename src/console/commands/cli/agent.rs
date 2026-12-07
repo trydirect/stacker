@@ -922,8 +922,10 @@ pub struct AgentDeployAppCommand {
     pub environment: Option<String>,
     pub plan: bool,
     pub apply_plan: Option<String>,
-    /// The caller means to add an app this deployment does not have yet.
-    pub new_app: bool,
+    /// Which verb the caller used (BUGS.md #58): `deploy` = create-or-update
+    /// with `--new-app` as its add opt-in, `add` = must not exist yet,
+    /// `update` = must already exist.
+    pub intent: AppIntent,
 }
 
 impl AgentDeployAppCommand {
@@ -946,12 +948,12 @@ impl AgentDeployAppCommand {
             environment,
             plan: false,
             apply_plan: None,
-            new_app: false,
+            intent: AppIntent::Deploy { new_app: false },
         }
     }
 
-    pub fn with_new_app(mut self, new_app: bool) -> Self {
-        self.new_app = new_app;
+    pub fn with_intent(mut self, intent: AppIntent) -> Self {
+        self.intent = intent;
         self
     }
 
@@ -1018,7 +1020,7 @@ impl CallableTrait for AgentDeployAppCommand {
         if let Ok(snapshot) = ctx.block_on(ctx.client.agent_snapshot(&hash)) {
             let item = snapshot_item(&snapshot);
             if let Some(apps) = item.get("apps").and_then(|v| v.as_array()) {
-                ensure_known_app(&self.app_code, apps, self.new_app)?;
+                ensure_known_app(&self.app_code, apps, self.intent)?;
             }
         }
 
@@ -1955,10 +1957,10 @@ fn known_app_codes(apps: &[serde_json::Value]) -> Vec<String> {
         .collect()
 }
 
-/// Ask for confirmation before `deploy-app` adds an app under a name this
-/// deployment does not know.
+/// Ask for confirmation before an app command touches a name this deployment
+/// does not know.
 ///
-/// Adding a service with `deploy-app <new-name>` is a real use; what is not
+/// Adding a service with `deploy <new-name>` is a real use; what is not
 /// is reaching that path by guessing. The agent names the remote stack's
 /// directory - and therefore its compose project - after the app code it is
 /// given, so an unintended name stands up a *second* compose project beside
@@ -1967,37 +1969,93 @@ fn known_app_codes(apps: &[serde_json::Value]) -> Vec<String> {
 /// reach it (BUGS.md #57, found on a recorded walkthrough, where the name was
 /// guessed after `no such service: hello` named no alternative).
 ///
-/// So an unknown name stops here and says what it would do, and `--new-app`
-/// says it was meant. An empty list means the snapshot told us nothing, so the
-/// check stays out of the way.
+/// Each verb owns the case the other forbids (BUGS.md #58): `add` must not
+/// exist yet, `update` must already exist, `deploy` keeps the
+/// create-or-update behaviour with `--new-app` as its explicit opt-in. An
+/// empty app list means the snapshot told us nothing, so the check stays out
+/// of the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppIntent {
+    /// `deploy`: create or update, whichever applies. Unknown names still
+    /// need the explicit `--new-app` opt-in.
+    Deploy { new_app: bool },
+    /// `add`: the app must NOT exist yet.
+    Add,
+    /// `update`: the app must already exist.
+    Update,
+}
+
 fn ensure_known_app(
     app_code: &str,
     apps: &[serde_json::Value],
-    new_app: bool,
+    intent: AppIntent,
 ) -> Result<(), CliError> {
     let codes = known_app_codes(apps);
-    if codes.is_empty() || codes.iter().any(|c| c == app_code) {
-        return Ok(());
+    let known = codes.iter().any(|c| c == app_code);
+    match intent {
+        AppIntent::Add => {
+            if known {
+                return Err(CliError::ConfigValidation(format!(
+                    "'{app}' is already an app of this deployment. Apps here: {list}.\n\
+                     Use `stacker agent update {app}` to update it.",
+                    app = app_code,
+                    list = codes.join(", ")
+                )));
+            }
+            if !codes.is_empty() {
+                eprintln!(
+                    "  ℹ adding '{app}' as a new app of this deployment (existing: {list})",
+                    app = app_code,
+                    list = codes.join(", ")
+                );
+            }
+            Ok(())
+        }
+        AppIntent::Update => {
+            if known || codes.is_empty() {
+                Ok(())
+            } else {
+                Err(CliError::ConfigValidation(format!(
+                    "'{app}' is not an app of this deployment. Apps here: {list}.\n\
+                     To add it, `stacker agent add {app}`.",
+                    app = app_code,
+                    list = codes.join(", ")
+                )))
+            }
+        }
+        AppIntent::Deploy { new_app } => {
+            if known {
+                eprintln!(
+                    "  ℹ '{app}' is an existing app - `stacker agent update {app}` says this directly",
+                    app = app_code
+                );
+                return Ok(());
+            }
+            if codes.is_empty() {
+                return Ok(());
+            }
+            if new_app {
+                eprintln!(
+                    "  ℹ adding '{app}' as a new app of this deployment (existing: {list})",
+                    app = app_code,
+                    list = codes.join(", ")
+                );
+                return Ok(());
+            }
+            Err(CliError::ConfigValidation(format!(
+                "'{app}' is not an app of this deployment. Apps here: {list}.\n\
+                 Deploying an unknown name adds a second stack on the server beside \
+                 the running one; the two cannot replace each other and will fight \
+                 over the same published ports.\n\
+                 If you meant to update an existing app, use one of the names above - \
+                 `stacker agent apps` lists them with their images.\n\
+                 If you meant to add a new one, `stacker agent add {app}` \
+                 (or repeat with --new-app).",
+                app = app_code,
+                list = codes.join(", ")
+            )))
+        }
     }
-    if new_app {
-        eprintln!(
-            "  ℹ adding '{app}' as a new app of this deployment (existing: {list})",
-            app = app_code,
-            list = codes.join(", ")
-        );
-        return Ok(());
-    }
-    Err(CliError::ConfigValidation(format!(
-        "'{app}' is not an app of this deployment. Apps here: {list}.\n\
-         Deploying an unknown name adds a second stack on the server beside \
-         the running one; the two cannot replace each other and will fight \
-         over the same published ports.\n\
-         If you meant to update an existing app, use one of the names above - \
-         `stacker agent apps` lists them with their images.\n\
-         If you meant to add a new one, repeat the command with --new-app.",
-        app = app_code,
-        list = codes.join(", ")
-    )))
 }
 
 fn print_apps_summary(apps: &[serde_json::Value]) {
@@ -5078,7 +5136,8 @@ monitoring:
         // The exact shape of BUGS.md #57: the deployment knows `hello`, the
         // user tries `app`, and the agent would quietly build a second stack.
         let apps = vec![app("hello")];
-        let err = ensure_known_app("app", &apps, false).expect_err("must refuse");
+        let err = ensure_known_app("app", &apps, AppIntent::Deploy { new_app: false })
+            .expect_err("must refuse");
         let msg = err.to_string();
         assert!(
             msg.contains("'app' is not an app of this deployment"),
@@ -5093,19 +5152,23 @@ monitoring:
 
     #[test]
     fn adding_a_new_app_is_allowed_when_it_is_meant() {
-        // Adding a service is a real use of deploy-app; only the blind guess
+        // Adding a service is a real use of deploy; only the blind guess
         // is not. --new-app is how the caller says which one this is.
         let apps = vec![app("hello")];
-        assert!(ensure_known_app("redis", &apps, true).is_ok());
+        assert!(ensure_known_app("redis", &apps, AppIntent::Deploy { new_app: true }).is_ok());
     }
 
     #[test]
     fn the_refusal_points_at_both_ways_out() {
         let apps = vec![app("hello")];
-        let msg = ensure_known_app("app", &apps, false)
+        let msg = ensure_known_app("app", &apps, AppIntent::Deploy { new_app: false })
             .unwrap_err()
             .to_string();
         assert!(msg.contains("--new-app"), "the way to add one: {msg}");
+        assert!(
+            msg.contains("stacker agent add app"),
+            "the verb that says this directly: {msg}"
+        );
         assert!(
             msg.contains("stacker agent apps"),
             "the way to see existing ones: {msg}"
@@ -5113,22 +5176,64 @@ monitoring:
     }
 
     #[test]
+    fn add_refuses_an_app_that_already_exists() {
+        // `add` owns the case `update` needs (BUGS.md #58).
+        let apps = vec![app("hello"), app("postgres")];
+        let msg = ensure_known_app("hello", &apps, AppIntent::Add)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("already an app of this deployment"), "{msg}");
+        assert!(
+            msg.contains("stacker agent update hello"),
+            "the verb that says this directly: {msg}"
+        );
+    }
+
+    #[test]
+    fn add_allows_an_app_the_deployment_does_not_have() {
+        let apps = vec![app("hello")];
+        assert!(ensure_known_app("redis", &apps, AppIntent::Add).is_ok());
+        assert!(ensure_known_app("redis", &[], AppIntent::Add).is_ok());
+    }
+
+    #[test]
+    fn update_refuses_an_app_the_deployment_does_not_have() {
+        let apps = vec![app("hello"), app("postgres")];
+        let msg = ensure_known_app("app", &apps, AppIntent::Update)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("Apps here: hello, postgres"), "{msg}");
+        assert!(
+            msg.contains("stacker agent add app"),
+            "the way to add it: {msg}"
+        );
+    }
+
+    #[test]
+    fn update_allows_an_existing_app_and_stays_quiet_without_a_snapshot() {
+        let apps = vec![app("hello")];
+        assert!(ensure_known_app("hello", &apps, AppIntent::Update).is_ok());
+        // No snapshot data is not evidence of a wrong name.
+        assert!(ensure_known_app("whatever", &[], AppIntent::Update).is_ok());
+    }
+
+    #[test]
     fn deploying_a_known_app_passes() {
         let apps = vec![app("hello"), app("postgres")];
-        assert!(ensure_known_app("hello", &apps, false).is_ok());
-        assert!(ensure_known_app("postgres", &apps, false).is_ok());
+        assert!(ensure_known_app("hello", &apps, AppIntent::Deploy { new_app: false }).is_ok());
+        assert!(ensure_known_app("postgres", &apps, AppIntent::Deploy { new_app: false }).is_ok());
     }
 
     #[test]
     fn an_empty_app_list_does_not_block_anything() {
         // No snapshot data is not evidence of a wrong name.
-        assert!(ensure_known_app("whatever", &[], false).is_ok());
+        assert!(ensure_known_app("whatever", &[], AppIntent::Deploy { new_app: false }).is_ok());
     }
 
     #[test]
     fn the_refusal_lists_every_app_it_knows() {
         let apps = vec![app("hello"), app("postgres"), app("redis")];
-        let msg = ensure_known_app("app", &apps, false)
+        let msg = ensure_known_app("app", &apps, AppIntent::Deploy { new_app: false })
             .unwrap_err()
             .to_string();
         for code in ["hello", "postgres", "redis"] {

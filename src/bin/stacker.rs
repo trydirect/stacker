@@ -1612,6 +1612,69 @@ enum PipeCommands {
     },
 }
 
+/// Arguments shared by `agent deploy`, `agent add` and `agent update`
+/// (BUGS.md #58: the three verbs take the same knobs).
+#[derive(Debug, clap::Args)]
+pub struct DeployAppArgs {
+    /// App code to deploy
+    pub app: String,
+    /// Docker image to use (overrides compose config)
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Force recreate the container
+    #[arg(long)]
+    pub force: bool,
+    /// Container runtime: "runc" (default) or "kata"
+    #[arg(long, default_value = "runc")]
+    pub runtime: String,
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+    /// Deployment hash
+    #[arg(long)]
+    pub deployment: Option<String>,
+    /// Deploy environment/profile, e.g. local, dev, prod
+    #[arg(
+        long = "env",
+        visible_alias = "environment",
+        value_name = "ENVIRONMENT"
+    )]
+    pub environment: Option<String>,
+    /// Print a read-only app deploy plan instead of applying changes
+    #[arg(long)]
+    pub plan: bool,
+    /// Revalidate and apply a previously generated app deploy plan fingerprint
+    #[arg(long, value_name = "FINGERPRINT", conflicts_with = "plan")]
+    pub apply_plan: Option<String>,
+}
+
+fn build_deploy_app_command(
+    args: DeployAppArgs,
+) -> stacker::console::commands::cli::agent::AgentDeployAppCommand {
+    let DeployAppArgs {
+        app,
+        image,
+        force,
+        runtime,
+        json,
+        deployment,
+        environment,
+        plan,
+        apply_plan,
+    } = args;
+    stacker::console::commands::cli::agent::AgentDeployAppCommand::new(
+        app,
+        image,
+        force,
+        runtime,
+        json,
+        deployment,
+        environment,
+    )
+    .with_plan(plan)
+    .with_apply_plan(apply_plan)
+}
+
 #[derive(Debug, Subcommand)]
 enum AgentCommands {
     /// Check container health on the remote deployment
@@ -1673,41 +1736,25 @@ enum AgentCommands {
         deployment: Option<String>,
     },
     /// Deploy/update an app container on the remote deployment
-    #[command(name = "deploy", visible_alias = "update", alias = "deploy-app")]
+    #[command(name = "deploy", alias = "deploy-app")]
     DeployApp {
-        /// App code to deploy
-        app: String,
-        /// Docker image to use (overrides compose config)
-        #[arg(long)]
-        image: Option<String>,
-        /// Force recreate the container
-        #[arg(long)]
-        force: bool,
-        /// Container runtime: "runc" (default) or "kata"
-        #[arg(long, default_value = "runc")]
-        runtime: String,
-        /// Output in JSON format
-        #[arg(long)]
-        json: bool,
-        /// Deployment hash
-        #[arg(long)]
-        deployment: Option<String>,
-        /// Deploy environment/profile, e.g. local, dev, prod
-        #[arg(
-            long = "env",
-            visible_alias = "environment",
-            value_name = "ENVIRONMENT"
-        )]
-        environment: Option<String>,
-        /// Print a read-only app deploy plan instead of applying changes
-        #[arg(long)]
-        plan: bool,
-        /// Revalidate and apply a previously generated app deploy plan fingerprint
-        #[arg(long, value_name = "FINGERPRINT", conflicts_with = "plan")]
-        apply_plan: Option<String>,
+        #[command(flatten)]
+        args: DeployAppArgs,
         /// Add an app this deployment does not have yet, instead of updating one
         #[arg(long = "new-app")]
         new_app: bool,
+    },
+    /// Add an app this deployment does not have yet (fails if it exists)
+    #[command(name = "add")]
+    Add {
+        #[command(flatten)]
+        args: DeployAppArgs,
+    },
+    /// Update an app of this deployment (fails if it does not exist)
+    #[command(name = "update")]
+    Update {
+        #[command(flatten)]
+        args: DeployAppArgs,
     },
     /// Remove an app container from the remote deployment
     #[command(name = "remove-app")]
@@ -3036,31 +3083,16 @@ fn get_command(
                 } => Box::new(agent::AgentRestartCommand::new(
                     app, force, json, deployment,
                 )),
-                AgentCommands::DeployApp {
-                    app,
-                    image,
-                    force,
-                    runtime,
-                    json,
-                    deployment,
-                    environment,
-                    plan,
-                    apply_plan,
-                    new_app,
-                } => Box::new(
-                    agent::AgentDeployAppCommand::new(
-                        app,
-                        image,
-                        force,
-                        runtime,
-                        json,
-                        deployment,
-                        environment,
-                    )
-                    .with_plan(plan)
-                    .with_apply_plan(apply_plan)
-                    .with_new_app(new_app),
+                AgentCommands::DeployApp { args, new_app } => Box::new(
+                    build_deploy_app_command(args)
+                        .with_intent(agent::AppIntent::Deploy { new_app }),
                 ),
+                AgentCommands::Add { args } => {
+                    Box::new(build_deploy_app_command(args).with_intent(agent::AppIntent::Add))
+                }
+                AgentCommands::Update { args } => {
+                    Box::new(build_deploy_app_command(args).with_intent(agent::AppIntent::Update))
+                }
                 AgentCommands::RemoveApp {
                     app,
                     volumes,
@@ -3355,22 +3387,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_agent_deploy_update_and_legacy_names_parse_identically() {
-        // `deploy` is canonical ("create or update the app"), `update` is the
-        // intuitive alias for image bumps, `deploy-app` stays as the hidden
-        // compatibility alias (BUGS.md #58).
-        for name in ["deploy", "update", "deploy-app"] {
-            let cli = Cli::try_parse_from(["stacker", "agent", name, "hello", "--image", "x:1"])
-                .unwrap_or_else(|e| panic!("agent {name} must parse: {e}"));
-            match cli.command.unwrap() {
-                StackerCommands::Agent { command } => match command {
-                    AgentCommands::DeployApp { .. } => {}
-                    other => panic!("agent {name} must resolve to DeployApp, got {other:?}"),
-                },
-                _ => panic!("expected agent command"),
-            }
+    fn agent_verb(name: &str) -> &'static str {
+        let cli = Cli::try_parse_from(["stacker", "agent", name, "hello", "--image", "x:1"])
+            .unwrap_or_else(|e| panic!("agent {name} must parse: {e}"));
+        match cli.command.unwrap() {
+            StackerCommands::Agent { command } => match command {
+                AgentCommands::DeployApp { .. } => "deploy",
+                AgentCommands::Add { .. } => "add",
+                AgentCommands::Update { .. } => "update",
+                other => panic!("agent {name} resolved to unexpected command: {other:?}"),
+            },
+            _ => panic!("expected agent command"),
         }
+    }
+
+    #[test]
+    fn test_agent_app_verbs_resolve_to_their_own_commands() {
+        // `deploy` = create-or-update (hidden compat alias `deploy-app`),
+        // `add` = must not exist yet, `update` = must already exist (BUGS.md #58).
+        assert_eq!(agent_verb("deploy"), "deploy");
+        assert_eq!(
+            agent_verb("deploy-app"),
+            "deploy",
+            "deploy-app is the hidden compatibility alias"
+        );
+        assert_eq!(agent_verb("add"), "add");
+        assert_eq!(agent_verb("update"), "update");
     }
 
     #[test]
@@ -3400,8 +3442,12 @@ mod tests {
             "agent deploy must be listed in help"
         );
         assert!(
+            agent_help.contains("add"),
+            "agent add must be listed in help"
+        );
+        assert!(
             agent_help.contains("update"),
-            "`agent update` alias must be documented in help"
+            "agent update must be documented in help"
         );
         assert!(
             !agent_help.contains("deploy-app"),
