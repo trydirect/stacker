@@ -60,7 +60,7 @@ fn test_install_refuses_existing_deployed_project() {
             "already contains a deployed project",
         ))
         .stderr(predicate::str::contains("stacker service add"))
-        .stderr(predicate::str::contains("stacker agent deploy-app"));
+        .stderr(predicate::str::contains("stacker agent deploy"));
 }
 
 #[test]

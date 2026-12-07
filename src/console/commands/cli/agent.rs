@@ -16,7 +16,9 @@ use crate::cli::debug::cli_debug_enabled;
 use crate::cli::error::CliError;
 use crate::cli::fmt;
 use crate::cli::generator::compose::ComposeDefinition;
-use crate::cli::install_runner::resolve_docker_registry_credentials;
+use crate::cli::install_runner::{
+    resolve_docker_registry_credentials, CommandExecutor, ShellExecutor,
+};
 use crate::cli::progress;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::stacker_client::{AgentCommandInfo, AgentEnqueueRequest};
@@ -911,7 +913,7 @@ impl CallableTrait for AgentRestartCommand {
 
 // ── Deploy App ───────────────────────────────────────
 
-/// `stacker agent deploy-app <app> [--image <img>] [--force] [--runtime <rt>] [--json] [--deployment <hash>]`
+/// `stacker agent deploy <app> [--image <img>] [--force] [--runtime <rt>] [--json] [--deployment <hash>]`
 pub struct AgentDeployAppCommand {
     pub app_code: String,
     pub image: Option<String>,
@@ -922,8 +924,10 @@ pub struct AgentDeployAppCommand {
     pub environment: Option<String>,
     pub plan: bool,
     pub apply_plan: Option<String>,
-    /// The caller means to add an app this deployment does not have yet.
-    pub new_app: bool,
+    /// Which verb the caller used (BUGS.md #58): `deploy` = create-or-update
+    /// with `--new-app` as its add opt-in, `add` = must not exist yet,
+    /// `update` = must already exist.
+    pub intent: AppIntent,
 }
 
 impl AgentDeployAppCommand {
@@ -946,12 +950,12 @@ impl AgentDeployAppCommand {
             environment,
             plan: false,
             apply_plan: None,
-            new_app: false,
+            intent: AppIntent::Deploy { new_app: false },
         }
     }
 
-    pub fn with_new_app(mut self, new_app: bool) -> Self {
-        self.new_app = new_app;
+    pub fn with_intent(mut self, intent: AppIntent) -> Self {
+        self.intent = intent;
         self
     }
 
@@ -1018,7 +1022,7 @@ impl CallableTrait for AgentDeployAppCommand {
         if let Ok(snapshot) = ctx.block_on(ctx.client.agent_snapshot(&hash)) {
             let item = snapshot_item(&snapshot);
             if let Some(apps) = item.get("apps").and_then(|v| v.as_array()) {
-                ensure_known_app(&self.app_code, apps, self.new_app)?;
+                ensure_known_app(&self.app_code, apps, self.intent)?;
             }
         }
 
@@ -1114,7 +1118,7 @@ fn collect_local_config_files_for_agent_deploy(
         if let Some(active_target) = active_target.as_deref() {
             if active_target != "local" && environment == "local" {
                 result.notices.push(format!(
-                    "Active target is '{}', but resolved environment is 'local'; use `stacker agent deploy-app {} --env prod` or `stacker env prod` if this should use production config.",
+                    "Active target is '{}', but resolved environment is 'local'; use `stacker agent deploy {} --env prod` or `stacker env prod` if this should use production config.",
                     active_target, app_code
                 ));
             }
@@ -1943,6 +1947,349 @@ impl CallableTrait for AgentStatusCommand {
     }
 }
 
+// ── `stacker apps` / `stacker services` — deployment inventory ────────────
+//
+// The inventory of a deployment ("what is in my stack"), as opposed to the
+// template catalogs (`stacker templates`, `stacker service list`) which list
+// what can be added. `apps` shows the same list the `agent add`/`agent
+// update` guards check against (BUGS.md #57/58); `services` shows the docker
+// services of the stack with their container state, including stopped and
+// not-created ones.
+
+/// `stacker apps` — the apps of a deployment.
+pub struct AppsCommand {
+    pub json: bool,
+    pub deployment: Option<String>,
+}
+
+/// `stacker services` — the docker services of a deployment.
+pub struct ServicesCommand {
+    pub json: bool,
+    pub deployment: Option<String>,
+}
+
+struct ServiceRow {
+    service: String,
+    container: String,
+    state: String,
+    ports: String,
+}
+
+impl AppsCommand {
+    pub fn new(json: bool, deployment: Option<String>) -> Self {
+        Self { json, deployment }
+    }
+
+    /// Apps from the agent snapshot (remote stacks).
+    fn remote_apps(&self) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        let ctx = CliRuntime::new("apps")?;
+        let hash = resolve_deployment_hash(&self.deployment, &ctx)?;
+        let snap = ctx.block_on(ctx.client.agent_snapshot(&hash))?;
+        let item = snapshot_item(&snap);
+        Ok(item
+            .get("apps")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+impl CallableTrait for AppsCommand {
+    fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let apps = match self.remote_apps() {
+            Ok(apps) => apps,
+            // No agent snapshot (a local stack): the compose file is the app
+            // registry of a local deployment.
+            Err(remote_err) => {
+                let project_dir = std::env::current_dir().map_err(CliError::Io)?;
+                local_app_entries(&project_dir).map_err(|_| remote_err.to_string())?
+            }
+        };
+        if self.json {
+            println!("{}", fmt::pretty_json(&serde_json::Value::Array(apps)));
+            return Ok(());
+        }
+        print_apps_summary(&apps);
+        Ok(())
+    }
+}
+
+impl ServicesCommand {
+    pub fn new(json: bool, deployment: Option<String>) -> Self {
+        Self { json, deployment }
+    }
+
+    /// Services with container state from the agent snapshot (remote stacks).
+    fn remote_rows(&self) -> Result<Vec<ServiceRow>, Box<dyn std::error::Error>> {
+        let ctx = CliRuntime::new("services")?;
+        let hash = resolve_deployment_hash(&self.deployment, &ctx)?;
+        let snap = ctx.block_on(ctx.client.agent_snapshot(&hash))?;
+        let item = snapshot_item(&snap);
+        let apps = item
+            .get("apps")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        // Live containers first; the snapshot copy is the offline fallback
+        // (same shape as `agent status`).
+        let mut containers = fetch_live_containers(&ctx, &hash)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if containers.is_empty() {
+            containers = item
+                .get("containers")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+        }
+        Ok(service_rows(&apps, &containers))
+    }
+}
+
+impl CallableTrait for ServicesCommand {
+    fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let rows = match self.remote_rows() {
+            Ok(rows) => rows,
+            Err(remote_err) => {
+                let project_dir = std::env::current_dir().map_err(CliError::Io)?;
+                local_service_rows(&project_dir).map_err(|_| remote_err.to_string())?
+            }
+        };
+        if self.json {
+            let entries: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "service": r.service,
+                        "container": r.container,
+                        "state": r.state,
+                        "ports": r.ports,
+                    })
+                })
+                .collect();
+            println!("{}", fmt::pretty_json(&serde_json::Value::Array(entries)));
+            return Ok(());
+        }
+        if rows.is_empty() {
+            println!("Services: none");
+            return Ok(());
+        }
+        println!(
+            "{:<18} {:<24} {:<12} {}",
+            "SERVICE", "CONTAINER", "STATE", "PORTS"
+        );
+        for row in &rows {
+            let icon = if row.state == "not created" {
+                " "
+            } else {
+                progress::status_icon(&row.state)
+            };
+            println!(
+                "{:<18} {:<24} {} {:<10} {}",
+                fmt::truncate(&row.service, 16),
+                fmt::truncate(&row.container, 22),
+                icon,
+                row.state,
+                fmt::truncate(&row.ports, 28),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The app a container belongs to: exact name, then `<project>-<service>-<n>`
+/// infix, then `<service>-<n>` prefix. Best (longest, most specific) match
+/// wins, so `cache-proxy-1` is the service `cache-proxy`, never `cache`.
+fn best_service_for_container<'a>(name: &str, codes: &[&'a str]) -> Option<&'a str> {
+    let mut best: Option<((u8, usize), &str)> = None;
+    for code in codes {
+        let score = if name == *code {
+            3u8
+        } else if name.contains(&format!("-{}-", code)) {
+            2
+        } else if name.starts_with(&format!("{}-", code)) {
+            1
+        } else {
+            continue;
+        };
+        let rank = (score, code.len());
+        if best.map(|(b, _)| rank > b).unwrap_or(true) {
+            best = Some((rank, code));
+        }
+    }
+    best.map(|(_, code)| code)
+}
+
+/// One row per service container; services without a container get a
+/// "not created" row, so stopped and absent services stay visible. Every
+/// container is assigned to at most one service (its best match).
+fn service_rows(
+    apps: &[serde_json::Value],
+    containers: &[serde_json::Value],
+) -> Vec<ServiceRow> {
+    let port_lookup = build_app_port_lookup(apps);
+    let codes: Vec<&str> = apps
+        .iter()
+        .filter_map(|a| a.get("code").and_then(|v| v.as_str()))
+        .collect();
+    let mut assigned: std::collections::HashMap<&str, Vec<&serde_json::Value>> =
+        std::collections::HashMap::new();
+    for c in containers {
+        let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(code) = best_service_for_container(name, &codes) {
+            assigned.entry(code).or_default().push(c);
+        }
+    }
+    let mut rows = Vec::new();
+    for code in codes {
+        let Some(matched) = assigned.get(code) else {
+            rows.push(ServiceRow {
+                service: code.to_string(),
+                container: "-".to_string(),
+                state: "not created".to_string(),
+                ports: String::new(),
+            });
+            continue;
+        };
+        for c in matched {
+            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("-");
+            let state = c
+                .get("state")
+                .or_else(|| c.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            rows.push(ServiceRow {
+                service: code.to_string(),
+                container: name.to_string(),
+                state: state.to_string(),
+                ports: format_container_ports_with_lookup(c, name, &port_lookup),
+            });
+        }
+    }
+    rows
+}
+
+/// Compose services of a local stack with container state (stopped and
+/// not-created included).
+fn local_service_rows(project_dir: &Path) -> Result<Vec<ServiceRow>, CliError> {
+    let compose_path = crate::cli::local_compose::resolve_local_compose_path(project_dir)?;
+    let project_name = crate::cli::local_compose::resolve_local_compose_project_name(project_dir)?;
+    let services = crate::cli::local_compose::compose_services(&compose_path)?;
+
+    let executor = ShellExecutor;
+    let output = executor.execute(
+        "docker",
+        &[
+            "compose",
+            "-p",
+            &project_name,
+            "-f",
+            &compose_path.to_string_lossy(),
+            "ps",
+            "--all",
+            "--format",
+            "json",
+        ],
+    )?;
+    let containers = parse_compose_ps_json(&output.stdout);
+
+    let mut rows = Vec::new();
+    for (code, _image) in &services {
+        let matched: Vec<&serde_json::Value> = containers
+            .iter()
+            .filter(|c| {
+                c.get("Service")
+                    .or_else(|| c.get("service"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s == code)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if matched.is_empty() {
+            rows.push(ServiceRow {
+                service: code.clone(),
+                container: "-".to_string(),
+                state: "not created".to_string(),
+                ports: String::new(),
+            });
+            continue;
+        }
+        for c in matched {
+            rows.push(ServiceRow {
+                service: code.clone(),
+                container: c
+                    .get("Name")
+                    .or_else(|| c.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+                state: c
+                    .get("State")
+                    .or_else(|| c.get("state"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+                ports: format_compose_ps_ports(c),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Parse `docker compose ps --format json` output: an array or one JSON
+/// object per line, depending on the compose version.
+fn parse_compose_ps_json(stdout: &str) -> Vec<serde_json::Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(serde_json::Value::Array(items)) = serde_json::from_str(trimmed) {
+        return items;
+    }
+    trimmed
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect()
+}
+
+/// Best-effort ports for a `docker compose ps --format json` entry.
+fn format_compose_ps_ports(entry: &serde_json::Value) -> String {
+    if let Some(s) = entry.get("ports").or_else(|| entry.get("Ports")).and_then(|v| v.as_str()) {
+        return s.to_string();
+    }
+    if let Some(publishers) = entry.get("Publishers").and_then(|v| v.as_array()) {
+        return publishers
+            .iter()
+            .filter_map(|p| {
+                let url = p.get("URL").and_then(|v| v.as_str())?;
+                let target = p.get("TargetPort").and_then(|v| v.as_u64())?;
+                let proto = p.get("Protocol").and_then(|v| v.as_str()).unwrap_or("tcp");
+                Some(format!("{}->{}{}", url, target, format!("/{proto}")))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    String::new()
+}
+
+/// App-shaped entries for a local stack, from its compose services.
+fn local_app_entries(project_dir: &Path) -> Result<Vec<serde_json::Value>, CliError> {
+    let compose_path = crate::cli::local_compose::resolve_local_compose_path(project_dir)?;
+    let services = crate::cli::local_compose::compose_services(&compose_path)?;
+    Ok(services
+        .into_iter()
+        .map(|(name, image)| {
+            serde_json::json!({
+                "code": name,
+                "name": name,
+                "image": image.unwrap_or_default(),
+                "enabled": true,
+            })
+        })
+        .collect())
+}
+
 fn snapshot_item<'a>(snap: &'a serde_json::Value) -> &'a serde_json::Value {
     snap.get("item").unwrap_or(snap)
 }
@@ -1955,10 +2302,10 @@ fn known_app_codes(apps: &[serde_json::Value]) -> Vec<String> {
         .collect()
 }
 
-/// Ask for confirmation before `deploy-app` adds an app under a name this
-/// deployment does not know.
+/// Ask for confirmation before an app command touches a name this deployment
+/// does not know.
 ///
-/// Adding a service with `deploy-app <new-name>` is a real use; what is not
+/// Adding a service with `deploy <new-name>` is a real use; what is not
 /// is reaching that path by guessing. The agent names the remote stack's
 /// directory - and therefore its compose project - after the app code it is
 /// given, so an unintended name stands up a *second* compose project beside
@@ -1967,37 +2314,93 @@ fn known_app_codes(apps: &[serde_json::Value]) -> Vec<String> {
 /// reach it (BUGS.md #57, found on a recorded walkthrough, where the name was
 /// guessed after `no such service: hello` named no alternative).
 ///
-/// So an unknown name stops here and says what it would do, and `--new-app`
-/// says it was meant. An empty list means the snapshot told us nothing, so the
-/// check stays out of the way.
+/// Each verb owns the case the other forbids (BUGS.md #58): `add` must not
+/// exist yet, `update` must already exist, `deploy` keeps the
+/// create-or-update behaviour with `--new-app` as its explicit opt-in. An
+/// empty app list means the snapshot told us nothing, so the check stays out
+/// of the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppIntent {
+    /// `deploy`: create or update, whichever applies. Unknown names still
+    /// need the explicit `--new-app` opt-in.
+    Deploy { new_app: bool },
+    /// `add`: the app must NOT exist yet.
+    Add,
+    /// `update`: the app must already exist.
+    Update,
+}
+
 fn ensure_known_app(
     app_code: &str,
     apps: &[serde_json::Value],
-    new_app: bool,
+    intent: AppIntent,
 ) -> Result<(), CliError> {
     let codes = known_app_codes(apps);
-    if codes.is_empty() || codes.iter().any(|c| c == app_code) {
-        return Ok(());
+    let known = codes.iter().any(|c| c == app_code);
+    match intent {
+        AppIntent::Add => {
+            if known {
+                return Err(CliError::ConfigValidation(format!(
+                    "'{app}' is already an app of this deployment. Apps here: {list}.\n\
+                     Use `stacker agent update {app}` to update it.",
+                    app = app_code,
+                    list = codes.join(", ")
+                )));
+            }
+            if !codes.is_empty() {
+                eprintln!(
+                    "  ℹ adding '{app}' as a new app of this deployment (existing: {list})",
+                    app = app_code,
+                    list = codes.join(", ")
+                );
+            }
+            Ok(())
+        }
+        AppIntent::Update => {
+            if known || codes.is_empty() {
+                Ok(())
+            } else {
+                Err(CliError::ConfigValidation(format!(
+                    "'{app}' is not an app of this deployment. Apps here: {list}.\n\
+                     To add it, `stacker agent add {app}`.",
+                    app = app_code,
+                    list = codes.join(", ")
+                )))
+            }
+        }
+        AppIntent::Deploy { new_app } => {
+            if known {
+                eprintln!(
+                    "  ℹ '{app}' is an existing app - `stacker agent update {app}` says this directly",
+                    app = app_code
+                );
+                return Ok(());
+            }
+            if codes.is_empty() {
+                return Ok(());
+            }
+            if new_app {
+                eprintln!(
+                    "  ℹ adding '{app}' as a new app of this deployment (existing: {list})",
+                    app = app_code,
+                    list = codes.join(", ")
+                );
+                return Ok(());
+            }
+            Err(CliError::ConfigValidation(format!(
+                "'{app}' is not an app of this deployment. Apps here: {list}.\n\
+                 Deploying an unknown name adds a second stack on the server beside \
+                 the running one; the two cannot replace each other and will fight \
+                 over the same published ports.\n\
+                 If you meant to update an existing app, use one of the names above - \
+                 `stacker apps` lists them with their images.\n\
+                 If you meant to add a new one, `stacker agent add {app}` \
+                 (or repeat with --new-app).",
+                app = app_code,
+                list = codes.join(", ")
+            )))
+        }
     }
-    if new_app {
-        eprintln!(
-            "  ℹ adding '{app}' as a new app of this deployment (existing: {list})",
-            app = app_code,
-            list = codes.join(", ")
-        );
-        return Ok(());
-    }
-    Err(CliError::ConfigValidation(format!(
-        "'{app}' is not an app of this deployment. Apps here: {list}.\n\
-         Deploying an unknown name adds a second stack on the server beside \
-         the running one; the two cannot replace each other and will fight \
-         over the same published ports.\n\
-         If you meant to update an existing app, use one of the names above - \
-         `stacker agent apps` lists them with their images.\n\
-         If you meant to add a new one, repeat the command with --new-app.",
-        app = app_code,
-        list = codes.join(", ")
-    )))
 }
 
 fn print_apps_summary(apps: &[serde_json::Value]) {
@@ -5078,7 +5481,8 @@ monitoring:
         // The exact shape of BUGS.md #57: the deployment knows `hello`, the
         // user tries `app`, and the agent would quietly build a second stack.
         let apps = vec![app("hello")];
-        let err = ensure_known_app("app", &apps, false).expect_err("must refuse");
+        let err = ensure_known_app("app", &apps, AppIntent::Deploy { new_app: false })
+            .expect_err("must refuse");
         let msg = err.to_string();
         assert!(
             msg.contains("'app' is not an app of this deployment"),
@@ -5093,42 +5497,88 @@ monitoring:
 
     #[test]
     fn adding_a_new_app_is_allowed_when_it_is_meant() {
-        // Adding a service is a real use of deploy-app; only the blind guess
+        // Adding a service is a real use of deploy; only the blind guess
         // is not. --new-app is how the caller says which one this is.
         let apps = vec![app("hello")];
-        assert!(ensure_known_app("redis", &apps, true).is_ok());
+        assert!(ensure_known_app("redis", &apps, AppIntent::Deploy { new_app: true }).is_ok());
     }
 
     #[test]
     fn the_refusal_points_at_both_ways_out() {
         let apps = vec![app("hello")];
-        let msg = ensure_known_app("app", &apps, false)
+        let msg = ensure_known_app("app", &apps, AppIntent::Deploy { new_app: false })
             .unwrap_err()
             .to_string();
         assert!(msg.contains("--new-app"), "the way to add one: {msg}");
         assert!(
-            msg.contains("stacker agent apps"),
+            msg.contains("stacker agent add app"),
+            "the verb that says this directly: {msg}"
+        );
+        assert!(
+            msg.contains("stacker apps"),
             "the way to see existing ones: {msg}"
         );
     }
 
     #[test]
+    fn add_refuses_an_app_that_already_exists() {
+        // `add` owns the case `update` needs (BUGS.md #58).
+        let apps = vec![app("hello"), app("postgres")];
+        let msg = ensure_known_app("hello", &apps, AppIntent::Add)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("already an app of this deployment"), "{msg}");
+        assert!(
+            msg.contains("stacker agent update hello"),
+            "the verb that says this directly: {msg}"
+        );
+    }
+
+    #[test]
+    fn add_allows_an_app_the_deployment_does_not_have() {
+        let apps = vec![app("hello")];
+        assert!(ensure_known_app("redis", &apps, AppIntent::Add).is_ok());
+        assert!(ensure_known_app("redis", &[], AppIntent::Add).is_ok());
+    }
+
+    #[test]
+    fn update_refuses_an_app_the_deployment_does_not_have() {
+        let apps = vec![app("hello"), app("postgres")];
+        let msg = ensure_known_app("app", &apps, AppIntent::Update)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("Apps here: hello, postgres"), "{msg}");
+        assert!(
+            msg.contains("stacker agent add app"),
+            "the way to add it: {msg}"
+        );
+    }
+
+    #[test]
+    fn update_allows_an_existing_app_and_stays_quiet_without_a_snapshot() {
+        let apps = vec![app("hello")];
+        assert!(ensure_known_app("hello", &apps, AppIntent::Update).is_ok());
+        // No snapshot data is not evidence of a wrong name.
+        assert!(ensure_known_app("whatever", &[], AppIntent::Update).is_ok());
+    }
+
+    #[test]
     fn deploying_a_known_app_passes() {
         let apps = vec![app("hello"), app("postgres")];
-        assert!(ensure_known_app("hello", &apps, false).is_ok());
-        assert!(ensure_known_app("postgres", &apps, false).is_ok());
+        assert!(ensure_known_app("hello", &apps, AppIntent::Deploy { new_app: false }).is_ok());
+        assert!(ensure_known_app("postgres", &apps, AppIntent::Deploy { new_app: false }).is_ok());
     }
 
     #[test]
     fn an_empty_app_list_does_not_block_anything() {
         // No snapshot data is not evidence of a wrong name.
-        assert!(ensure_known_app("whatever", &[], false).is_ok());
+        assert!(ensure_known_app("whatever", &[], AppIntent::Deploy { new_app: false }).is_ok());
     }
 
     #[test]
     fn the_refusal_lists_every_app_it_knows() {
         let apps = vec![app("hello"), app("postgres"), app("redis")];
-        let msg = ensure_known_app("app", &apps, false)
+        let msg = ensure_known_app("app", &apps, AppIntent::Deploy { new_app: false })
             .unwrap_err()
             .to_string();
         for code in ["hello", "postgres", "redis"] {
@@ -5157,6 +5607,60 @@ monitoring:
         let snap = serde_json::json!({ "agent": { "status": "offline" } });
         let item = snapshot_item(&snap);
         assert_eq!(item["agent"]["status"], "offline");
+    }
+
+    // ── `stacker apps` / `stacker services` inventory ─────────────────────
+
+    #[test]
+    fn test_best_service_for_container_name_patterns() {
+        let codes = ["app", "cache", "cache-proxy"];
+        // exact, infix (`<project>-<service>-<n>`), prefix (`<service>-<n>`)
+        assert_eq!(best_service_for_container("app", &codes), Some("app"));
+        assert_eq!(best_service_for_container("app-1", &codes), Some("app"));
+        assert_eq!(best_service_for_container("hello-app-1", &codes), Some("app"));
+        // most specific match wins: `cache-proxy-1` is cache-proxy, not cache
+        assert_eq!(
+            best_service_for_container("hello-cache-proxy-1", &codes),
+            Some("cache-proxy")
+        );
+        assert_eq!(best_service_for_container("hello-cache-1", &codes), Some("cache"));
+        // no false positives on partial names
+        assert_eq!(best_service_for_container("hello-postgres-1", &codes), None);
+        assert_eq!(best_service_for_container("myapp", &codes), None);
+    }
+
+    #[test]
+    fn test_service_rows_marks_missing_containers_not_created() {
+        let apps = vec![serde_json::json!({"code": "app", "image": "nginx:alpine"}),
+                        serde_json::json!({"code": "cache", "image": "redis:7"})];
+        let containers = vec![serde_json::json!({
+            "name": "hello-app-1", "state": "running", "ports": "0.0.0.0:3000->3000/tcp"
+        })];
+        let rows = service_rows(&apps, &containers);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].service, "app");
+        assert_eq!(rows[0].container, "hello-app-1");
+        assert_eq!(rows[0].state, "running");
+        // the second service has no container and must stay visible
+        assert_eq!(rows[1].service, "cache");
+        assert_eq!(rows[1].container, "-");
+        assert_eq!(rows[1].state, "not created");
+    }
+
+    #[test]
+    fn test_parse_compose_ps_json_array_and_line_delimited() {
+        let array = r#"[{"Name":"p-app-1","Service":"app","State":"running"}]"#;
+        assert_eq!(parse_compose_ps_json(array).len(), 1);
+        let lines = "{\"Name\":\"p-app-1\",\"Service\":\"app\",\"State\":\"exited\"}\n{\"Name\":\"p-db-1\",\"Service\":\"db\",\"State\":\"running\"}\n";
+        let parsed = parse_compose_ps_json(lines);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].get("State").unwrap(), "exited");
+    }
+
+    #[test]
+    fn test_parse_compose_ps_json_empty_is_no_containers() {
+        assert!(parse_compose_ps_json("").is_empty());
+        assert!(parse_compose_ps_json("   \n").is_empty());
     }
 }
 
