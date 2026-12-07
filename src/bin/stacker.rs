@@ -278,8 +278,28 @@ enum StackerCommands {
         #[arg(long)]
         limit: Option<u32>,
     },
+    /// List the apps of the deployment (what is in my stack)
+    #[command(visible_alias = "list-apps")]
+    Apps {
+        /// Output in JSON format
+        #[arg(long)]
+        json: bool,
+        /// Deployment hash (auto-resolved when omitted)
+        #[arg(long)]
+        deployment: Option<String>,
+    },
+    /// List the docker services of the deployment with container state (incl. stopped)
+    #[command(visible_alias = "list-services")]
+    Services {
+        /// Output in JSON format
+        #[arg(long)]
+        json: bool,
+        /// Deployment hash (auto-resolved when omitted)
+        #[arg(long)]
+        deployment: Option<String>,
+    },
     /// List all available marketplace application templates
-    #[command(visible_alias = "catalog", visible_alias = "apps")]
+    #[command(visible_alias = "catalog")]
     Templates {
         /// Filter by category code
         #[arg(long)]
@@ -3264,6 +3284,12 @@ fn get_command(
             stacker::console::commands::cli::marketplace::MarketplaceFindCommand::new(
                 query, json, limit,
             ),
+        ),
+        StackerCommands::Apps { json, deployment } => Box::new(
+            stacker::console::commands::cli::agent::AppsCommand::new(json, deployment),
+        ),
+        StackerCommands::Services { json, deployment } => Box::new(
+            stacker::console::commands::cli::agent::ServicesCommand::new(json, deployment),
         ),
         StackerCommands::Templates {
             category,

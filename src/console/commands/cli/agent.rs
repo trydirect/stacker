@@ -16,7 +16,9 @@ use crate::cli::debug::cli_debug_enabled;
 use crate::cli::error::CliError;
 use crate::cli::fmt;
 use crate::cli::generator::compose::ComposeDefinition;
-use crate::cli::install_runner::resolve_docker_registry_credentials;
+use crate::cli::install_runner::{
+    resolve_docker_registry_credentials, CommandExecutor, ShellExecutor,
+};
 use crate::cli::progress;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::stacker_client::{AgentCommandInfo, AgentEnqueueRequest};
@@ -1945,6 +1947,349 @@ impl CallableTrait for AgentStatusCommand {
     }
 }
 
+// ── `stacker apps` / `stacker services` — deployment inventory ────────────
+//
+// The inventory of a deployment ("what is in my stack"), as opposed to the
+// template catalogs (`stacker templates`, `stacker service list`) which list
+// what can be added. `apps` shows the same list the `agent add`/`agent
+// update` guards check against (BUGS.md #57/58); `services` shows the docker
+// services of the stack with their container state, including stopped and
+// not-created ones.
+
+/// `stacker apps` — the apps of a deployment.
+pub struct AppsCommand {
+    pub json: bool,
+    pub deployment: Option<String>,
+}
+
+/// `stacker services` — the docker services of a deployment.
+pub struct ServicesCommand {
+    pub json: bool,
+    pub deployment: Option<String>,
+}
+
+struct ServiceRow {
+    service: String,
+    container: String,
+    state: String,
+    ports: String,
+}
+
+impl AppsCommand {
+    pub fn new(json: bool, deployment: Option<String>) -> Self {
+        Self { json, deployment }
+    }
+
+    /// Apps from the agent snapshot (remote stacks).
+    fn remote_apps(&self) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        let ctx = CliRuntime::new("apps")?;
+        let hash = resolve_deployment_hash(&self.deployment, &ctx)?;
+        let snap = ctx.block_on(ctx.client.agent_snapshot(&hash))?;
+        let item = snapshot_item(&snap);
+        Ok(item
+            .get("apps")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+impl CallableTrait for AppsCommand {
+    fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let apps = match self.remote_apps() {
+            Ok(apps) => apps,
+            // No agent snapshot (a local stack): the compose file is the app
+            // registry of a local deployment.
+            Err(remote_err) => {
+                let project_dir = std::env::current_dir().map_err(CliError::Io)?;
+                local_app_entries(&project_dir).map_err(|_| remote_err.to_string())?
+            }
+        };
+        if self.json {
+            println!("{}", fmt::pretty_json(&serde_json::Value::Array(apps)));
+            return Ok(());
+        }
+        print_apps_summary(&apps);
+        Ok(())
+    }
+}
+
+impl ServicesCommand {
+    pub fn new(json: bool, deployment: Option<String>) -> Self {
+        Self { json, deployment }
+    }
+
+    /// Services with container state from the agent snapshot (remote stacks).
+    fn remote_rows(&self) -> Result<Vec<ServiceRow>, Box<dyn std::error::Error>> {
+        let ctx = CliRuntime::new("services")?;
+        let hash = resolve_deployment_hash(&self.deployment, &ctx)?;
+        let snap = ctx.block_on(ctx.client.agent_snapshot(&hash))?;
+        let item = snapshot_item(&snap);
+        let apps = item
+            .get("apps")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        // Live containers first; the snapshot copy is the offline fallback
+        // (same shape as `agent status`).
+        let mut containers = fetch_live_containers(&ctx, &hash)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if containers.is_empty() {
+            containers = item
+                .get("containers")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+        }
+        Ok(service_rows(&apps, &containers))
+    }
+}
+
+impl CallableTrait for ServicesCommand {
+    fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let rows = match self.remote_rows() {
+            Ok(rows) => rows,
+            Err(remote_err) => {
+                let project_dir = std::env::current_dir().map_err(CliError::Io)?;
+                local_service_rows(&project_dir).map_err(|_| remote_err.to_string())?
+            }
+        };
+        if self.json {
+            let entries: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "service": r.service,
+                        "container": r.container,
+                        "state": r.state,
+                        "ports": r.ports,
+                    })
+                })
+                .collect();
+            println!("{}", fmt::pretty_json(&serde_json::Value::Array(entries)));
+            return Ok(());
+        }
+        if rows.is_empty() {
+            println!("Services: none");
+            return Ok(());
+        }
+        println!(
+            "{:<18} {:<24} {:<12} {}",
+            "SERVICE", "CONTAINER", "STATE", "PORTS"
+        );
+        for row in &rows {
+            let icon = if row.state == "not created" {
+                " "
+            } else {
+                progress::status_icon(&row.state)
+            };
+            println!(
+                "{:<18} {:<24} {} {:<10} {}",
+                fmt::truncate(&row.service, 16),
+                fmt::truncate(&row.container, 22),
+                icon,
+                row.state,
+                fmt::truncate(&row.ports, 28),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The app a container belongs to: exact name, then `<project>-<service>-<n>`
+/// infix, then `<service>-<n>` prefix. Best (longest, most specific) match
+/// wins, so `cache-proxy-1` is the service `cache-proxy`, never `cache`.
+fn best_service_for_container<'a>(name: &str, codes: &[&'a str]) -> Option<&'a str> {
+    let mut best: Option<((u8, usize), &str)> = None;
+    for code in codes {
+        let score = if name == *code {
+            3u8
+        } else if name.contains(&format!("-{}-", code)) {
+            2
+        } else if name.starts_with(&format!("{}-", code)) {
+            1
+        } else {
+            continue;
+        };
+        let rank = (score, code.len());
+        if best.map(|(b, _)| rank > b).unwrap_or(true) {
+            best = Some((rank, code));
+        }
+    }
+    best.map(|(_, code)| code)
+}
+
+/// One row per service container; services without a container get a
+/// "not created" row, so stopped and absent services stay visible. Every
+/// container is assigned to at most one service (its best match).
+fn service_rows(
+    apps: &[serde_json::Value],
+    containers: &[serde_json::Value],
+) -> Vec<ServiceRow> {
+    let port_lookup = build_app_port_lookup(apps);
+    let codes: Vec<&str> = apps
+        .iter()
+        .filter_map(|a| a.get("code").and_then(|v| v.as_str()))
+        .collect();
+    let mut assigned: std::collections::HashMap<&str, Vec<&serde_json::Value>> =
+        std::collections::HashMap::new();
+    for c in containers {
+        let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(code) = best_service_for_container(name, &codes) {
+            assigned.entry(code).or_default().push(c);
+        }
+    }
+    let mut rows = Vec::new();
+    for code in codes {
+        let Some(matched) = assigned.get(code) else {
+            rows.push(ServiceRow {
+                service: code.to_string(),
+                container: "-".to_string(),
+                state: "not created".to_string(),
+                ports: String::new(),
+            });
+            continue;
+        };
+        for c in matched {
+            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("-");
+            let state = c
+                .get("state")
+                .or_else(|| c.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            rows.push(ServiceRow {
+                service: code.to_string(),
+                container: name.to_string(),
+                state: state.to_string(),
+                ports: format_container_ports_with_lookup(c, name, &port_lookup),
+            });
+        }
+    }
+    rows
+}
+
+/// Compose services of a local stack with container state (stopped and
+/// not-created included).
+fn local_service_rows(project_dir: &Path) -> Result<Vec<ServiceRow>, CliError> {
+    let compose_path = crate::cli::local_compose::resolve_local_compose_path(project_dir)?;
+    let project_name = crate::cli::local_compose::resolve_local_compose_project_name(project_dir)?;
+    let services = crate::cli::local_compose::compose_services(&compose_path)?;
+
+    let executor = ShellExecutor;
+    let output = executor.execute(
+        "docker",
+        &[
+            "compose",
+            "-p",
+            &project_name,
+            "-f",
+            &compose_path.to_string_lossy(),
+            "ps",
+            "--all",
+            "--format",
+            "json",
+        ],
+    )?;
+    let containers = parse_compose_ps_json(&output.stdout);
+
+    let mut rows = Vec::new();
+    for (code, _image) in &services {
+        let matched: Vec<&serde_json::Value> = containers
+            .iter()
+            .filter(|c| {
+                c.get("Service")
+                    .or_else(|| c.get("service"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s == code)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if matched.is_empty() {
+            rows.push(ServiceRow {
+                service: code.clone(),
+                container: "-".to_string(),
+                state: "not created".to_string(),
+                ports: String::new(),
+            });
+            continue;
+        }
+        for c in matched {
+            rows.push(ServiceRow {
+                service: code.clone(),
+                container: c
+                    .get("Name")
+                    .or_else(|| c.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+                state: c
+                    .get("State")
+                    .or_else(|| c.get("state"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+                ports: format_compose_ps_ports(c),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Parse `docker compose ps --format json` output: an array or one JSON
+/// object per line, depending on the compose version.
+fn parse_compose_ps_json(stdout: &str) -> Vec<serde_json::Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(serde_json::Value::Array(items)) = serde_json::from_str(trimmed) {
+        return items;
+    }
+    trimmed
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect()
+}
+
+/// Best-effort ports for a `docker compose ps --format json` entry.
+fn format_compose_ps_ports(entry: &serde_json::Value) -> String {
+    if let Some(s) = entry.get("ports").or_else(|| entry.get("Ports")).and_then(|v| v.as_str()) {
+        return s.to_string();
+    }
+    if let Some(publishers) = entry.get("Publishers").and_then(|v| v.as_array()) {
+        return publishers
+            .iter()
+            .filter_map(|p| {
+                let url = p.get("URL").and_then(|v| v.as_str())?;
+                let target = p.get("TargetPort").and_then(|v| v.as_u64())?;
+                let proto = p.get("Protocol").and_then(|v| v.as_str()).unwrap_or("tcp");
+                Some(format!("{}->{}{}", url, target, format!("/{proto}")))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    String::new()
+}
+
+/// App-shaped entries for a local stack, from its compose services.
+fn local_app_entries(project_dir: &Path) -> Result<Vec<serde_json::Value>, CliError> {
+    let compose_path = crate::cli::local_compose::resolve_local_compose_path(project_dir)?;
+    let services = crate::cli::local_compose::compose_services(&compose_path)?;
+    Ok(services
+        .into_iter()
+        .map(|(name, image)| {
+            serde_json::json!({
+                "code": name,
+                "name": name,
+                "image": image.unwrap_or_default(),
+                "enabled": true,
+            })
+        })
+        .collect())
+}
+
 fn snapshot_item<'a>(snap: &'a serde_json::Value) -> &'a serde_json::Value {
     snap.get("item").unwrap_or(snap)
 }
@@ -2048,7 +2393,7 @@ fn ensure_known_app(
                  the running one; the two cannot replace each other and will fight \
                  over the same published ports.\n\
                  If you meant to update an existing app, use one of the names above - \
-                 `stacker agent apps` lists them with their images.\n\
+                 `stacker apps` lists them with their images.\n\
                  If you meant to add a new one, `stacker agent add {app}` \
                  (or repeat with --new-app).",
                 app = app_code,
@@ -5170,7 +5515,7 @@ monitoring:
             "the verb that says this directly: {msg}"
         );
         assert!(
-            msg.contains("stacker agent apps"),
+            msg.contains("stacker apps"),
             "the way to see existing ones: {msg}"
         );
     }
@@ -5262,6 +5607,60 @@ monitoring:
         let snap = serde_json::json!({ "agent": { "status": "offline" } });
         let item = snapshot_item(&snap);
         assert_eq!(item["agent"]["status"], "offline");
+    }
+
+    // ── `stacker apps` / `stacker services` inventory ─────────────────────
+
+    #[test]
+    fn test_best_service_for_container_name_patterns() {
+        let codes = ["app", "cache", "cache-proxy"];
+        // exact, infix (`<project>-<service>-<n>`), prefix (`<service>-<n>`)
+        assert_eq!(best_service_for_container("app", &codes), Some("app"));
+        assert_eq!(best_service_for_container("app-1", &codes), Some("app"));
+        assert_eq!(best_service_for_container("hello-app-1", &codes), Some("app"));
+        // most specific match wins: `cache-proxy-1` is cache-proxy, not cache
+        assert_eq!(
+            best_service_for_container("hello-cache-proxy-1", &codes),
+            Some("cache-proxy")
+        );
+        assert_eq!(best_service_for_container("hello-cache-1", &codes), Some("cache"));
+        // no false positives on partial names
+        assert_eq!(best_service_for_container("hello-postgres-1", &codes), None);
+        assert_eq!(best_service_for_container("myapp", &codes), None);
+    }
+
+    #[test]
+    fn test_service_rows_marks_missing_containers_not_created() {
+        let apps = vec![serde_json::json!({"code": "app", "image": "nginx:alpine"}),
+                        serde_json::json!({"code": "cache", "image": "redis:7"})];
+        let containers = vec![serde_json::json!({
+            "name": "hello-app-1", "state": "running", "ports": "0.0.0.0:3000->3000/tcp"
+        })];
+        let rows = service_rows(&apps, &containers);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].service, "app");
+        assert_eq!(rows[0].container, "hello-app-1");
+        assert_eq!(rows[0].state, "running");
+        // the second service has no container and must stay visible
+        assert_eq!(rows[1].service, "cache");
+        assert_eq!(rows[1].container, "-");
+        assert_eq!(rows[1].state, "not created");
+    }
+
+    #[test]
+    fn test_parse_compose_ps_json_array_and_line_delimited() {
+        let array = r#"[{"Name":"p-app-1","Service":"app","State":"running"}]"#;
+        assert_eq!(parse_compose_ps_json(array).len(), 1);
+        let lines = "{\"Name\":\"p-app-1\",\"Service\":\"app\",\"State\":\"exited\"}\n{\"Name\":\"p-db-1\",\"Service\":\"db\",\"State\":\"running\"}\n";
+        let parsed = parse_compose_ps_json(lines);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].get("State").unwrap(), "exited");
+    }
+
+    #[test]
+    fn test_parse_compose_ps_json_empty_is_no_containers() {
+        assert!(parse_compose_ps_json("").is_empty());
+        assert!(parse_compose_ps_json("   \n").is_empty());
     }
 }
 
