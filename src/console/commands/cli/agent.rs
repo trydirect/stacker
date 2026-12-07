@@ -911,7 +911,7 @@ impl CallableTrait for AgentRestartCommand {
 
 // ── Deploy App ───────────────────────────────────────
 
-/// `stacker agent deploy-app <app> [--image <img>] [--force] [--runtime <rt>] [--json] [--deployment <hash>]`
+/// `stacker agent deploy <app> [--image <img>] [--force] [--runtime <rt>] [--json] [--deployment <hash>]`
 pub struct AgentDeployAppCommand {
     pub app_code: String,
     pub image: Option<String>,
@@ -1114,7 +1114,7 @@ fn collect_local_config_files_for_agent_deploy(
         if let Some(active_target) = active_target.as_deref() {
             if active_target != "local" && environment == "local" {
                 result.notices.push(format!(
-                    "Active target is '{}', but resolved environment is 'local'; use `stacker agent deploy-app {} --env prod` or `stacker env prod` if this should use production config.",
+                    "Active target is '{}', but resolved environment is 'local'; use `stacker agent deploy {} --env prod` or `stacker env prod` if this should use production config.",
                     active_target, app_code
                 ));
             }

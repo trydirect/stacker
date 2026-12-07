@@ -929,10 +929,10 @@ enum ServiceCommands {
             value_name = "ENVIRONMENT"
         )]
         environment: Option<String>,
-        /// Print a read-only deploy-app plan instead of applying changes
+        /// Print a read-only app deploy plan instead of applying changes
         #[arg(long)]
         plan: bool,
-        /// Revalidate and apply a previously generated deploy-app plan fingerprint
+        /// Revalidate and apply a previously generated app deploy plan fingerprint
         #[arg(long, value_name = "FINGERPRINT", conflicts_with = "plan")]
         apply_plan: Option<String>,
     },
@@ -1673,7 +1673,7 @@ enum AgentCommands {
         deployment: Option<String>,
     },
     /// Deploy/update an app container on the remote deployment
-    #[command(name = "deploy-app", visible_alias = "update")]
+    #[command(name = "deploy", visible_alias = "update", alias = "deploy-app")]
     DeployApp {
         /// App code to deploy
         app: String,
@@ -1699,10 +1699,10 @@ enum AgentCommands {
             value_name = "ENVIRONMENT"
         )]
         environment: Option<String>,
-        /// Print a read-only deploy-app plan instead of applying changes
+        /// Print a read-only app deploy plan instead of applying changes
         #[arg(long)]
         plan: bool,
-        /// Revalidate and apply a previously generated deploy-app plan fingerprint
+        /// Revalidate and apply a previously generated app deploy plan fingerprint
         #[arg(long, value_name = "FINGERPRINT", conflicts_with = "plan")]
         apply_plan: Option<String>,
         /// Add an app this deployment does not have yet, instead of updating one
@@ -3356,15 +3356,20 @@ mod tests {
     }
 
     #[test]
-    fn test_agent_update_alias_parses_like_deploy_app() {
-        let cli = Cli::try_parse_from(["stacker", "agent", "update", "hello", "--image", "x:1"])
-            .expect("agent update must parse");
-        match cli.command.unwrap() {
-            StackerCommands::Agent { command } => match command {
-                AgentCommands::DeployApp { .. } => {}
-                other => panic!("agent update must resolve to deploy-app, got {other:?}"),
-            },
-            _ => panic!("expected agent command"),
+    fn test_agent_deploy_update_and_legacy_names_parse_identically() {
+        // `deploy` is canonical ("create or update the app"), `update` is the
+        // intuitive alias for image bumps, `deploy-app` stays as the hidden
+        // compatibility alias (BUGS.md #58).
+        for name in ["deploy", "update", "deploy-app"] {
+            let cli = Cli::try_parse_from(["stacker", "agent", name, "hello", "--image", "x:1"])
+                .unwrap_or_else(|e| panic!("agent {name} must parse: {e}"));
+            match cli.command.unwrap() {
+                StackerCommands::Agent { command } => match command {
+                    AgentCommands::DeployApp { .. } => {}
+                    other => panic!("agent {name} must resolve to DeployApp, got {other:?}"),
+                },
+                _ => panic!("expected agent command"),
+            }
         }
     }
 
@@ -3391,8 +3396,16 @@ mod tests {
         let agent_help =
             render_command_help(root.find_subcommand_mut("agent").expect("agent subcommand"));
         assert!(
+            agent_help.contains("deploy"),
+            "agent deploy must be listed in help"
+        );
+        assert!(
             agent_help.contains("update"),
             "`agent update` alias must be documented in help"
+        );
+        assert!(
+            !agent_help.contains("deploy-app"),
+            "deploy-app is a hidden compatibility alias (BUGS.md #58): new readers see one way"
         );
     }
 

@@ -470,7 +470,7 @@ impl CallableTrait for MarketplaceInstallCommand {
                      be used inside an existing project directory.\n\n\
                      To extend your current project, use:\n  \
                      stacker service add <service>\n  \
-                     stacker agent deploy-app <stack_code>\n\n\
+                     stacker agent deploy <stack_code>\n\n\
                      To create a new project, run 'stacker install' in an empty directory."
                         .to_string(),
                 )));
