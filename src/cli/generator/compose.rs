@@ -368,8 +368,12 @@ fn build_app_service(config: &StackerConfig) -> ComposeService {
 
     // Ports: use explicit ports if provided, otherwise default from app type
     if config.app.ports.is_empty() {
+        // Container port only: a fixed host port (p:p) collides the moment two
+        // apps of the same type share a host ("port is already allocated") -
+        // the preview daemon reads the published port from `docker compose ps`
+        // and routes there. Same shape as a user-given single-port mapping.
         let default_port = default_port_for_app_type(config.app.app_type);
-        svc.ports.push(format!("{}:{}", default_port, default_port));
+        svc.ports.push(default_port.to_string());
     } else {
         svc.ports.extend(config.app.ports.clone());
     }
@@ -457,7 +461,7 @@ fn build_proxy_service(config: &StackerConfig) -> Option<ComposeService> {
             let mut svc = ComposeService {
                 name: "nginx".to_string(),
                 image: Some("nginx:alpine".to_string()),
-                ports: vec!["80:80".to_string(), "443:443".to_string()],
+                ports: vec!["80".to_string(), "443:443".to_string()],
                 depends_on: proxy_dependencies(config),
                 ..Default::default()
             };
@@ -478,7 +482,7 @@ fn build_proxy_service(config: &StackerConfig) -> Option<ComposeService> {
                 name: "proxy-manager".to_string(),
                 image: Some("jc21/nginx-proxy-manager:latest".to_string()),
                 ports: vec![
-                    "80:80".to_string(),
+                    "80".to_string(),
                     "443:443".to_string(),
                     "81:81".to_string(),
                 ],
@@ -499,7 +503,7 @@ fn build_proxy_service(config: &StackerConfig) -> Option<ComposeService> {
             let mut svc = ComposeService {
                 name: "traefik".to_string(),
                 image: Some("traefik:v2.10".to_string()),
-                ports: vec!["80:80".to_string(), "443:443".to_string()],
+                ports: vec!["80".to_string(), "443:443".to_string()],
                 depends_on: proxy_dependencies(config),
                 ..Default::default()
             };
@@ -550,7 +554,7 @@ fn build_proxy_service(config: &StackerConfig) -> Option<ComposeService> {
             let mut svc = ComposeService {
                 name: "caddy".to_string(),
                 image: Some("caddy:2-alpine".to_string()),
-                ports: vec!["80:80".to_string(), "443:443".to_string()],
+                ports: vec!["80".to_string(), "443:443".to_string()],
                 depends_on: proxy_dependencies(config),
                 ..Default::default()
             };
@@ -1556,7 +1560,7 @@ mod tests {
         let compose = ComposeDefinition::try_from(&config).unwrap();
         assert_eq!(compose.services.len(), 1);
         assert_eq!(compose.services[0].name, "app");
-        assert!(compose.services[0].ports.contains(&"80:80".to_string()));
+        assert!(compose.services[0].ports.contains(&"80".to_string()));
     }
 
     #[test]
@@ -1586,14 +1590,14 @@ mod tests {
     fn test_compose_from_node_config() {
         let config = minimal_config(AppType::Node);
         let compose = ComposeDefinition::try_from(&config).unwrap();
-        assert!(compose.services[0].ports.contains(&"3000:3000".to_string()));
+        assert!(compose.services[0].ports.contains(&"3000".to_string()));
     }
 
     #[test]
     fn test_compose_from_python_config_port() {
         let config = minimal_config(AppType::Python);
         let compose = ComposeDefinition::try_from(&config).unwrap();
-        assert!(compose.services[0].ports.contains(&"8000:8000".to_string()));
+        assert!(compose.services[0].ports.contains(&"8000".to_string()));
     }
 
     #[test]
@@ -1896,7 +1900,7 @@ services:
         assert!(proxy_svc.is_some());
         let proxy = proxy_svc.unwrap();
         assert_eq!(proxy.image.as_deref(), Some("nginx:alpine"));
-        assert!(proxy.ports.contains(&"80:80".to_string()));
+        assert!(proxy.ports.contains(&"80".to_string()));
         assert!(proxy.ports.contains(&"443:443".to_string()));
         assert!(proxy.depends_on.contains(&"app".to_string()));
     }
@@ -1950,7 +1954,7 @@ services:
             .find(|s| s.name == "caddy")
             .expect("caddy service should be present");
         assert_eq!(caddy.image.as_deref(), Some("caddy:2-alpine"));
-        assert!(caddy.ports.contains(&"80:80".to_string()));
+        assert!(caddy.ports.contains(&"80".to_string()));
         assert!(caddy.ports.contains(&"443:443".to_string()));
         assert!(caddy.depends_on.contains(&"app".to_string()));
         assert!(caddy
@@ -2283,7 +2287,7 @@ services:
 
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("app:"));
-        assert!(written.contains("3000:3000"));
+        assert!(written.contains("3000"));
     }
 
     #[test]
