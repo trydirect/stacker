@@ -1521,7 +1521,13 @@ pub async fn list_mine(pool: &PgPool, user_id: &str) -> Result<Vec<StackTemplate
             COALESCE(v.assets, '[]'::jsonb) AS assets,
             COALESCE(v.seed_jobs, '[]'::jsonb) AS seed_jobs,
             COALESCE(v.post_deploy_hooks, '[]'::jsonb) AS post_deploy_hooks,
-            v.update_mode_capabilities
+            v.update_mode_capabilities,
+            (SELECT sv.source_project_id
+               FROM stack_template_version sv
+              WHERE sv.template_id = t.id
+                AND sv.source_project_id IS NOT NULL
+              ORDER BY sv.is_latest DESC, sv.created_at DESC
+              LIMIT 1) AS source_project_id
         FROM stack_template t
         LEFT JOIN stack_template_version v ON v.template_id = t.id AND v.is_latest = true
         LEFT JOIN stack_category c ON t.category_id = c.id

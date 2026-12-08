@@ -2422,6 +2422,7 @@ mod tests {
             seed_jobs: json!(null),
             post_deploy_hooks: json!(null),
             update_mode_capabilities: None,
+            source_project_id: None,
         }
     }
 

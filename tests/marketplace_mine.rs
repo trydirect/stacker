@@ -188,3 +188,84 @@ async fn mine_returns_forbidden_without_authorization_header() {
         "Missing auth should yield 403 Forbidden — Stacker never returns 404 for this route"
     );
 }
+
+/// The listing carries the project a template was submitted from, so the
+/// Creator Studio can open that project for editing and resubmission.
+/// The newest version that has a source project wins, as in
+/// `db::marketplace::get_source_project_id`.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn mine_returns_the_source_project_of_each_template() {
+    let _user = user_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let app = app().await;
+    let client = reqwest::Client::new();
+
+    sqlx::query("DELETE FROM stack_template WHERE creator_user_id = 'test_user_id'")
+        .execute(&app.db_pool)
+        .await
+        .expect("Failed to clear templates for the test user");
+
+    let linked: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO stack_template (creator_user_id, name, slug, status, tags, tech_stack)
+           VALUES ('test_user_id', 'Linked', 'mine-linked', 'draft', '[]', '{}')
+           RETURNING id"#,
+    )
+    .fetch_one(&app.db_pool)
+    .await
+    .expect("Failed to seed linked template");
+
+    // The latest version has no source project; an older one does.
+    for (version, source, latest) in [("1.0.0", Some(4242), false), ("1.1.0", None, true)] {
+        sqlx::query(
+            r#"INSERT INTO stack_template_version
+                   (template_id, version, stack_definition, definition_format, is_latest, source_project_id)
+               VALUES ($1, $2, '{}'::jsonb, 'json', $3, $4)"#,
+        )
+        .bind(linked)
+        .bind(version)
+        .bind(latest)
+        .bind(source)
+        .execute(&app.db_pool)
+        .await
+        .expect("Failed to seed template version");
+    }
+
+    sqlx::query(
+        r#"INSERT INTO stack_template (creator_user_id, name, slug, status, tags, tech_stack)
+           VALUES ('test_user_id', 'Unlinked', 'mine-unlinked', 'draft', '[]', '{}')"#,
+    )
+    .execute(&app.db_pool)
+    .await
+    .expect("Failed to seed unlinked template");
+
+    let response = client
+        .get(format!("{}/api/templates/mine", app.address))
+        .bearer_auth(BEARER_TOKEN)
+        .send()
+        .await
+        .expect("Failed to send request");
+    assert_eq!(StatusCode::OK, response.status());
+
+    let body: serde_json::Value = response.json().await.expect("valid JSON");
+    let list = body["list"].as_array().expect("'list' should be an array");
+    let by_slug = |slug: &str| {
+        list.iter()
+            .find(|t| t["slug"] == slug)
+            .unwrap_or_else(|| panic!("template {slug} missing"))
+            .clone()
+    };
+    let linked_source = by_slug("mine-linked")["source_project_id"].clone();
+    let unlinked_source = by_slug("mine-unlinked").get("source_project_id").cloned();
+
+    // Clean up before asserting: the other tests count this user's templates.
+    sqlx::query("DELETE FROM stack_template WHERE slug IN ('mine-linked', 'mine-unlinked')")
+        .execute(&app.db_pool)
+        .await
+        .expect("Failed to clean up seeded templates");
+
+    assert_eq!(4242, linked_source);
+    assert!(
+        unlinked_source.is_none_or(|v| v.is_null()),
+        "a template with no source project must not carry one"
+    );
+}
