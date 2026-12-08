@@ -127,6 +127,9 @@ pub struct Detection {
     pub start_command: Option<String>,
     /// Static output directory when this is an SPA build (vite: `dist`).
     pub static_out: Option<String>,
+    /// `scripts.build` exists in package.json - the plan runs it, and a failing
+    /// build fails the image (never `|| true`).
+    pub has_build_script: bool,
     pub confidence: Confidence,
     /// Why each decision was made - goes into the PR comment and AI context.
     pub evidence: Vec<String>,
@@ -209,6 +212,7 @@ fn empty(evidence: Vec<String>) -> Detection {
         port: None,
         start_command: None,
         static_out: None,
+        has_build_script: false,
         confidence: Confidence::Unknown,
         evidence,
     }
@@ -360,6 +364,7 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
         port,
         start_command,
         static_out,
+        has_build_script: script(&pkg, "build").is_some(),
         confidence,
         evidence: evidence.clone(),
     }
