@@ -49,6 +49,103 @@ pub struct CloneRequest {
     /// a bake not yet promoted. Buyers omit it and get `latest`/`stable`.
     #[serde(default)]
     pub channel: Option<String>,
+    /// Extra inbound ports on the server's cloud firewall, on top of the
+    /// public 22/80/443 - each open only to the listed sources (for example a
+    /// management port reachable from the caller's control plane alone).
+    /// Validated by [`validate_extra_inbound`] before anything is created.
+    #[serde(default)]
+    pub extra_inbound: Vec<ExtraInbound>,
+}
+
+/// One extra inbound firewall rule (TCP).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExtraInbound {
+    pub port: u16,
+    /// CIDRs allowed to reach `port`. Narrow on purpose: see
+    /// [`validate_extra_inbound`].
+    pub source_ips: Vec<String>,
+}
+
+/// Ports every clone opens to the world.
+const PUBLIC_PORTS: [&str; 3] = ["22", "80", "443"];
+const MAX_EXTRA_INBOUND_RULES: usize = 4;
+const MAX_SOURCES_PER_RULE: usize = 8;
+/// The widest source allowed for an extra port: a host or a small network,
+/// never the internet (an extra port open to the world would be one more
+/// public attack surface nobody reviewed).
+const MIN_IPV4_PREFIX: u8 = 24;
+const MIN_IPV6_PREFIX: u8 = 48;
+
+/// Reject extra inbound rules that would open more than a narrow path.
+pub fn validate_extra_inbound(rules: &[ExtraInbound]) -> Result<(), String> {
+    if rules.len() > MAX_EXTRA_INBOUND_RULES {
+        return Err(format!(
+            "at most {MAX_EXTRA_INBOUND_RULES} extra_inbound rules are allowed"
+        ));
+    }
+    for rule in rules {
+        if rule.port == 0 {
+            return Err("extra_inbound port must be 1-65535".to_string());
+        }
+        if PUBLIC_PORTS.contains(&rule.port.to_string().as_str()) {
+            return Err(format!("port {} is already open on every clone", rule.port));
+        }
+        if rule.source_ips.is_empty() || rule.source_ips.len() > MAX_SOURCES_PER_RULE {
+            return Err(format!(
+                "extra_inbound port {} needs 1-{MAX_SOURCES_PER_RULE} source_ips",
+                rule.port
+            ));
+        }
+        for source in &rule.source_ips {
+            let (addr, prefix) = source
+                .split_once('/')
+                .ok_or_else(|| format!("source '{source}' must be a CIDR (address/prefix)"))?;
+            let addr: std::net::IpAddr = addr
+                .parse()
+                .map_err(|_| format!("source '{source}' is not an IP address"))?;
+            let prefix: u8 = prefix
+                .parse()
+                .map_err(|_| format!("source '{source}' has an invalid prefix"))?;
+            let (min, max) = match addr {
+                std::net::IpAddr::V4(_) => (MIN_IPV4_PREFIX, 32),
+                std::net::IpAddr::V6(_) => (MIN_IPV6_PREFIX, 128),
+            };
+            if prefix > max {
+                return Err(format!("source '{source}' has an invalid prefix"));
+            }
+            if prefix < min {
+                return Err(format!(
+                    "source '{source}' is too wide: extra ports are for specific hosts \
+                     (IPv4 /{MIN_IPV4_PREFIX} or narrower, IPv6 /{MIN_IPV6_PREFIX} or narrower)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The clone's firewall: the public ports for everyone, extra ports for their
+/// sources only.
+pub fn clone_firewall_rules(
+    extra: &[ExtraInbound],
+) -> Vec<crate::connectors::hetzner::HetznerFirewallRule> {
+    let public = PUBLIC_PORTS
+        .iter()
+        .map(|port| crate::connectors::hetzner::HetznerFirewallRule {
+            direction: "in".to_string(),
+            protocol: "tcp".to_string(),
+            port: port.to_string(),
+            source_ips: vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
+        });
+    let restricted = extra
+        .iter()
+        .map(|rule| crate::connectors::hetzner::HetznerFirewallRule {
+            direction: "in".to_string(),
+            protocol: "tcp".to_string(),
+            port: rule.port.to_string(),
+            source_ips: rule.source_ips.clone(),
+        });
+    public.chain(restricted).collect()
 }
 
 fn default_provider() -> String {
@@ -121,6 +218,14 @@ pub async fn clone_server(
         return HttpResponse::Unauthorized().json(json!({
             "error": "Unauthorized",
             "details": "User access token is missing",
+        }));
+    }
+
+    // Extra firewall ports: validated before anything is created or billed.
+    if let Err(details) = validate_extra_inbound(&form.extra_inbound) {
+        return HttpResponse::BadRequest().json(json!({
+            "error": "Invalid extra_inbound",
+            "details": details,
         }));
     }
 
@@ -703,16 +808,9 @@ pub async fn clone_server(
 
     // Create a cloud firewall and attach it to the server so the app is
     // reachable from the internet.  Without this, Hetzner blocks everything
-    // except SSH (port 22) at the provider edge.
-    let firewall_rules: Vec<crate::connectors::hetzner::HetznerFirewallRule> = ["22", "80", "443"]
-        .iter()
-        .map(|port| crate::connectors::hetzner::HetznerFirewallRule {
-            direction: "in".to_string(),
-            protocol: "tcp".to_string(),
-            port: port.to_string(),
-            source_ips: vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
-        })
-        .collect();
+    // except SSH (port 22) at the provider edge. Extra ports, if requested,
+    // are open only to their own sources.
+    let firewall_rules = clone_firewall_rules(&form.extra_inbound);
 
     let firewall_name = format!("frw-{}", &deployment_hash[11..19]);
 
@@ -1355,5 +1453,86 @@ mod tests {
         // on snapshot/DB/network, not on auth).
         let status = call_clone(test_user(Some("valid-token".to_string()))).await;
         assert_ne!(status, actix_web::http::StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// The firewall policy, apart from the handler tests (whose `use
+/// actix_web::test` shadows `#[test]`).
+#[cfg(test)]
+mod extra_inbound_tests {
+    use super::*;
+
+    fn inbound(port: u16, sources: &[&str]) -> ExtraInbound {
+        ExtraInbound {
+            port,
+            source_ips: sources.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn extra_inbound_accepts_specific_hosts() {
+        assert!(validate_extra_inbound(&[]).is_ok());
+        assert!(validate_extra_inbound(&[inbound(9000, &["203.0.113.10/32"])]).is_ok());
+        assert!(
+            validate_extra_inbound(&[inbound(9000, &["203.0.113.0/24", "2001:db8::/64"])]).is_ok()
+        );
+    }
+
+    #[test]
+    fn extra_inbound_never_opens_a_port_to_the_world() {
+        for wide in [
+            "0.0.0.0/0",
+            "::/0",
+            "10.0.0.0/8",
+            "203.0.0.0/16",
+            "2001:db8::/32",
+        ] {
+            let err = validate_extra_inbound(&[inbound(9000, &[wide])]).unwrap_err();
+            assert!(err.contains("too wide"), "{wide}: {err}");
+        }
+    }
+
+    #[test]
+    fn extra_inbound_rejects_malformed_rules() {
+        for (rule, needle) in [
+            (inbound(9000, &[]), "source_ips"),
+            (inbound(9000, &["203.0.113.10"]), "CIDR"),
+            (inbound(9000, &["nope/32"]), "not an IP"),
+            (inbound(9000, &["203.0.113.10/33"]), "invalid prefix"),
+            (inbound(0, &["203.0.113.10/32"]), "1-65535"),
+            (inbound(443, &["203.0.113.10/32"]), "already open"),
+        ] {
+            let err = validate_extra_inbound(&[rule]).unwrap_err();
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+        let too_many: Vec<_> = (9000..9005)
+            .map(|p| inbound(p, &["203.0.113.10/32"]))
+            .collect();
+        assert!(validate_extra_inbound(&too_many)
+            .unwrap_err()
+            .contains("at most"));
+    }
+
+    #[test]
+    fn the_firewall_keeps_public_ports_and_restricts_extra_ones() {
+        let rules = clone_firewall_rules(&[inbound(9000, &["203.0.113.10/32"])]);
+        let ports: Vec<_> = rules.iter().map(|r| r.port.as_str()).collect();
+        assert_eq!(ports, vec!["22", "80", "443", "9000"]);
+        assert_eq!(rules[3].source_ips, vec!["203.0.113.10/32".to_string()]);
+        assert!(rules[..3]
+            .iter()
+            .all(|r| r.source_ips.contains(&"0.0.0.0/0".to_string())));
+        assert_eq!(
+            clone_firewall_rules(&[]).len(),
+            3,
+            "unchanged without extras"
+        );
+    }
+
+    #[test]
+    fn requests_without_extra_inbound_still_parse() {
+        let req: CloneRequest =
+            serde_json::from_value(serde_json::json!({"stack": "s", "domain": "d"})).unwrap();
+        assert!(req.extra_inbound.is_empty());
     }
 }
