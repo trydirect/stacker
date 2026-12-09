@@ -797,7 +797,7 @@ Credentials can be specified in `stacker.yml` or via environment variables. Envi
 
 For deployments managed by the Status agent, Stacker also persists this auth in
 its trusted secret storage and reuses it for later image refreshes such as
-`stacker agent deploy-app`. The agent performs the pull with a temporary Docker
+`stacker agent deploy`. The agent performs the pull with a temporary Docker
 auth directory and immediate cleanup, so private-image redeploys do not depend
 on whatever `docker login` state happens to exist on the host. If no stored
 registry auth exists, Stacker keeps the current anonymous-pull behavior and may
@@ -895,7 +895,7 @@ environments:
     env_file: .env
 ```
 
-> **Note:** `stacker env <name>` persists the active environment to `.stacker/active-env` so subsequent commands (`stacker deploy`, `stacker agent deploy-app`, `stacker secrets push`) pick it up automatically.
+> **Note:** `stacker env <name>` persists the active environment to `.stacker/active-env` so subsequent commands (`stacker deploy`, `stacker agent deploy`, `stacker secrets push`) pick it up automatically.
 
 ---
 
@@ -1398,7 +1398,7 @@ Top-level `env_file` is a Stacker config input: it is loaded before
 automatically inject variables into a container. Container injection is still
 controlled by Docker Compose `env_file` entries under each compose service.
 
-For app-only remote updates, `stacker agent deploy-app <app>` resolves the
+For app-only remote updates, `stacker agent deploy <app>` resolves the
 environment/profile from `--env`, then `.stacker/active-env`, then
 `deploy.environment`. If `<app>/docker/<env>/compose.yml` exists, Stacker uses
 the app-local service definition for that app and resolves its `env_file`
@@ -1527,7 +1527,9 @@ COPY package*.json ./
 RUN npm ci --production
 COPY . .
 EXPOSE 3000
-CMD ["node", "server.js"]
+# CMD comes from package.json: `npm start` when scripts.start exists, else
+# `node <main>`, else `node server.js` as the last resort.
+CMD ["npm", "start"]
 ```
 
 ### `python`
@@ -1625,6 +1627,9 @@ Configuration issues:
 | `stacker deploy` | Build and deploy the stack; cloud deploys also install a local SSH backup key when possible |
 | `stacker sync` | Synchronize project metadata and app configuration with Stacker without creating a deployment, contacting a target server, or starting containers |
 | `stacker status` | Show container status |
+| `stacker apps` | List the apps of the deployment (the stack's own apps, same list the `agent add`/`agent update` guards check; `--json` supported) |
+| `stacker services` | List the docker services of the deployment with container state — including stopped and not-created ones (`--json` supported) |
+| `stacker templates` | List marketplace application templates (the install catalog; alias `catalog`) |
 | `stacker logs` | Show container logs |
 | `stacker secrets` | Manage local `.env` secrets or remote Vault-backed service/server secrets |
 | `stacker destroy` | Tear down the stack |
@@ -1646,12 +1651,14 @@ Configuration issues:
 | `stacker ssh-key upload` | Upload an existing SSH key pair for a server |
 | `stacker ssh-key inject` | Repair Vault-key trust using an already-working private key |
 | `stacker service add` | Add a service from the template catalog to `stacker.yml` |
-| `stacker service list` | List available service templates (20+ built-in) |
+| `stacker service list` | List available service templates — the catalog of services that can be added (20+ built-in) |
 | `stacker agent health` | Check Status Panel agent connectivity and health |
 | `stacker agent status` | Display agent snapshot — containers, versions, uptime |
 | `stacker agent logs <app>` | Retrieve container logs from the remote agent |
 | `stacker agent restart <app>` | Restart a container via the agent |
-| `stacker agent deploy-app` | Deploy or update an app container on the target server; use `--env <name>` to select an environment/profile |
+| `stacker agent deploy` | Deploy or update an app container on the target server; use `--env <name>` to select an environment/profile (`deploy-app` stays as a compat alias) |
+| `stacker agent add` | Add an app this deployment does not have yet — refuses an existing name |
+| `stacker agent update` | Update an app this deployment already has — refuses an unknown name |
 | `stacker agent remove-app` | Remove an app container (optional volume/image cleanup) |
 | `stacker agent configure-proxy` | Configure Nginx Proxy Manager via the agent; use `--no-ssl` for plain HTTP hosts |
 | `stacker agent configure-firewall` | Configure guest OS firewall rules via the Status Panel agent |
@@ -1787,7 +1794,7 @@ operation is explicitly forced.
 now" command. It renders the runtime env for that target and sends it to the
 Status agent; it does not create, update, or reveal secret values. Use
 `--env <name>` for one command, or `stacker env <name>` to persist the active
-environment/profile for later `stacker agent deploy-app` and
+environment/profile for later `stacker agent deploy` and
 `stacker secrets push` commands.
 
 MCP config inspection uses the same classification model. `get_app_env_vars`
@@ -1887,6 +1894,12 @@ If `$XDG_CONFIG_HOME` is set, Stacker uses
 
 Add services to your `stacker.yml` from a built-in catalog of 20+ templates. Each template includes a production-ready image, default ports, environment variables, and volumes.
 
+> **Inventory vs catalog:** the singular `stacker service ...` commands and
+> `stacker templates` operate on **catalogs** — what *can be added*. What is
+> *already in your stack* is `stacker apps` (the deployment's apps) and
+> `stacker services` (its docker services with container state, including
+> stopped ones).
+
 ```bash
 # Add a service (creates backup, checks for duplicates)
 stacker service add postgres
@@ -1934,9 +1947,12 @@ stacker agent logs my-app --json                  # JSON output
 
 # Container lifecycle
 stacker agent restart my-app                      # Restart a container
-stacker agent deploy-app --app my-app --image myorg/myapp --tag v2.1
-stacker agent remove-app --app my-app             # Remove container
-stacker agent remove-app --app my-app --remove-volumes --remove-images
+stacker agent deploy my-app --image myorg/myapp:2.1    # create OR update the app
+stacker agent add my-app --image myorg/myapp:2.1       # must NOT exist yet
+stacker agent update my-app --image myorg/myapp:2.1    # must already exist
+stacker agent deploy-app my-app --image myorg/myapp:2.1  # compat alias of deploy
+stacker agent remove-app my-app                   # Remove container
+stacker agent remove-app my-app --remove-volumes --remove-image
 
 # Reverse proxy
 # Managed Status Panel + Nginx Proxy Manager deploys auto-seed default Vault credentials.
@@ -1957,6 +1973,11 @@ stacker agent install --persist-config            # Also write monitoring.status
 # Target a specific deployment
 stacker agent status --deployment abc123def
 ```
+
+The lifecycle verbs own their cases: `add` refuses a name the deployment
+already has, `update` refuses a name it does not (and lists the apps it
+knows), and `deploy` is the create-or-update default. `deploy-app` stays
+as a compatibility alias of `deploy`.
 
 ### AI-assisted agent control
 

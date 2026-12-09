@@ -100,6 +100,19 @@ pub struct ProjectInfo {
     pub updated_at: String,
 }
 
+/// Resolve a project by name the way the server's install now does
+/// (BUGS.md #28): compare names after `sanitize_project_name` — the CLI may
+/// hold the raw `stacker.yml` name while the row carries the sanitized one —
+/// and, among legacy duplicates (nothing enforced uniqueness), prefer the
+/// newest row so every caller resolves the same id the install reported.
+fn pick_project_by_name<'a>(projects: &'a [ProjectInfo], name: &str) -> Option<&'a ProjectInfo> {
+    let want = crate::models::sanitize_project_name(name);
+    projects
+        .iter()
+        .filter(|project| crate::models::sanitize_project_name(&project.name) == want)
+        .max_by_key(|project| project.id)
+}
+
 /// Project app as returned by `/project/{id}/apps` endpoints
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectAppInfo {
@@ -594,6 +607,126 @@ impl StackerClient {
         })
     }
 
+    /// Notification channels API (WS-N): one endpoint family, no legacy
+    /// fallback candidates.
+    fn notifications_endpoint(&self, suffix: &str) -> String {
+        format!("{}/api/v1/notifications{}", self.base_url, suffix)
+    }
+
+    async fn send_notifications_request(
+        &self,
+        method: reqwest::Method,
+        suffix: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<reqwest::Response, CliError> {
+        let url = self.notifications_endpoint(suffix);
+        let mut request = self.http.request(method, &url).bearer_auth(&self.token);
+        if let Some(payload) = body {
+            request = request.json(payload);
+        }
+        request.send().await.map_err(|e| CliError::DeployFailed {
+            target: self.target.clone(),
+            reason: format!("Stacker server failed: notify request: {}", e),
+        })
+    }
+
+    pub async fn list_notification_channels(
+        &self,
+        project_id: Option<i32>,
+    ) -> Result<reqwest::Response, CliError> {
+        let suffix = match project_id {
+            Some(id) => format!("/channels?projectId={}", id),
+            None => "/channels".to_string(),
+        };
+        self.send_notifications_request(reqwest::Method::GET, &suffix, None)
+            .await
+    }
+
+    pub async fn create_notification_channel(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_notifications_request(reqwest::Method::POST, "/channels", Some(body))
+            .await
+    }
+
+    pub async fn test_notification_channel(
+        &self,
+        channel_id: i32,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_notifications_request(
+            reqwest::Method::POST,
+            &format!("/channels/{}/test", channel_id),
+            None,
+        )
+        .await
+    }
+
+    fn backups_endpoint(&self, suffix: &str) -> String {
+        format!("{}/api/v1/backups{}", self.base_url, suffix)
+    }
+
+    async fn send_backups_request(
+        &self,
+        method: reqwest::Method,
+        suffix: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<reqwest::Response, CliError> {
+        let url = self.backups_endpoint(suffix);
+        let mut request = self.http.request(method, &url).bearer_auth(&self.token);
+        if let Some(payload) = body {
+            request = request.json(payload);
+        }
+        request.send().await.map_err(|e| CliError::DeployFailed {
+            target: self.target.clone(),
+            reason: format!("Stacker server failed: backup request: {}", e),
+        })
+    }
+
+    pub async fn list_backup_jobs(
+        &self,
+        project: Option<i32>,
+    ) -> Result<reqwest::Response, CliError> {
+        let suffix = match project {
+            Some(p) => format!("/jobs?projectId={}", p),
+            None => "/jobs".to_string(),
+        };
+        self.send_backups_request(reqwest::Method::GET, &suffix, None)
+            .await
+    }
+
+    pub async fn list_backup_destinations(&self) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(reqwest::Method::GET, "/destinations", None)
+            .await
+    }
+
+    pub async fn list_backup_runs(&self, job_id: i32) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::GET,
+            &format!("/jobs/{}/runs", job_id),
+            None,
+        )
+        .await
+    }
+
+    pub async fn trigger_backup_run(&self, job_id: i32) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::POST,
+            &format!("/jobs/{}/run", job_id),
+            Some(&serde_json::json!({})),
+        )
+        .await
+    }
+
+    pub async fn trigger_backup_restore(&self, run_id: i32) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::POST,
+            &format!("/runs/{}/restore", run_id),
+            Some(&serde_json::json!({})),
+        )
+        .await
+    }
+
     pub async fn resolve_handoff(
         base_url: &str,
         token: &str,
@@ -671,18 +804,17 @@ impl StackerClient {
     /// Find a project by name (case-insensitive).
     pub async fn find_project_by_name(&self, name: &str) -> Result<Option<ProjectInfo>, CliError> {
         let projects = self.list_projects().await?;
-        let lower = name.to_lowercase();
-        Ok(projects
-            .into_iter()
-            .find(|p| p.name.to_lowercase() == lower))
+        Ok(pick_project_by_name(&projects, name).cloned())
     }
 
     pub async fn find_project(&self, reference: &str) -> Result<Option<ProjectInfo>, CliError> {
         let projects = self.list_projects().await?;
-        let lower = reference.to_lowercase();
-        Ok(projects.into_iter().find(|project| {
-            project.id.to_string() == reference || project.name.to_lowercase() == lower
-        }))
+        if let Ok(id) = reference.parse::<i32>() {
+            if let Some(project) = projects.iter().find(|project| project.id == id) {
+                return Ok(Some(project.clone()));
+            }
+        }
+        Ok(pick_project_by_name(&projects, reference).cloned())
     }
 
     /// List all apps for a project owned by the authenticated user.
@@ -4281,6 +4413,23 @@ pub fn build_deploy_form_with_options(
     form
 }
 
+/// The `upstream` the proxy payload carries: bare `host[:port]`.
+///
+/// The consumer (tfa role `nginx_proxy_manager`) splits it into
+/// `forward_host`/`forward_port` with `rsplit(':', 1)`, so a scheme becomes
+/// part of the hostname — `http://n8n:5678` produced `forward_host
+/// "http://n8n"` and `proxy_pass http://http://n8n:5678`, an HTTP 500
+/// (BUGS.md #43). Both documented forms (`app:3000` and `http://web:8080`)
+/// must work, so the scheme is stripped here rather than rejected.
+fn bare_upstream(upstream: &str) -> String {
+    let trimmed = upstream.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    without_scheme.trim_end_matches('/').to_string()
+}
+
 pub fn build_deploy_form(config: &StackerConfig) -> serde_json::Value {
     let cloud = config.deploy.cloud.as_ref();
     let provider = cloud
@@ -4452,7 +4601,7 @@ pub fn build_deploy_form(config: &StackerConfig) -> serde_json::Value {
                 };
                 serde_json::json!({
                     "domain": d.domain,
-                    "upstream": d.upstream,
+                    "upstream": bare_upstream(&d.upstream),
                     "ssl": ssl,
                 })
             })
@@ -4687,6 +4836,64 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn project(id: i32, name: &str) -> ProjectInfo {
+        ProjectInfo {
+            id,
+            name: name.to_string(),
+            user_id: "test_user_id".to_string(),
+            metadata: serde_json::json!({}),
+            created_at: "2026-11-20T00:00:00Z".to_string(),
+            updated_at: "2026-11-20T00:00:00Z".to_string(),
+        }
+    }
+
+    /// The lookup must see through the spelling difference between the raw
+    /// `stacker.yml` name the CLI holds and the sanitized name the row
+    /// carries (`sanitize_project_name` maps both to `my_n8n`) — otherwise a
+    /// deploy misses the installed project and creates a second one.
+    #[test]
+    fn pick_project_by_name_matches_the_sanitized_name() {
+        let projects = vec![project(7, "my_n8n")];
+        assert_eq!(
+            pick_project_by_name(&projects, "My N8n").map(|p| p.id),
+            Some(7),
+            "raw and sanitized spellings of one name are one project"
+        );
+    }
+
+    /// Among legacy duplicates (nothing enforced uniqueness) every caller
+    /// must pick the same row — the newest — so the id the install printed is
+    /// the id the next lookup resolves (BUGS.md #28).
+    #[test]
+    fn pick_project_by_name_prefers_the_newest_of_legacy_duplicates() {
+        let projects = vec![
+            project(817, "n8n-video-demo"),
+            project(818, "n8n-video-demo"),
+            project(900, "other"),
+        ];
+        assert_eq!(
+            pick_project_by_name(&projects, "n8n-video-demo").map(|p| p.id),
+            Some(818),
+            "the newest row of a duplicated name wins"
+        );
+        // Deterministic regardless of the order the server returns them in.
+        let reversed = vec![
+            project(900, "other"),
+            project(818, "n8n-video-demo"),
+            project(817, "n8n-video-demo"),
+        ];
+        assert_eq!(
+            pick_project_by_name(&reversed, "n8n-video-demo").map(|p| p.id),
+            Some(818)
+        );
+    }
+
+    #[test]
+    fn pick_project_by_name_ignores_other_names() {
+        let projects = vec![project(1, "n8n-demo")];
+        assert!(pick_project_by_name(&projects, "n8n_other").is_none());
+    }
 
     #[test]
     fn stacker_api_failure_hides_endpoint_but_surfaces_body_for_4xx() {
@@ -5152,7 +5359,59 @@ mod tests {
         assert_eq!(domains[1]["ssl"], "off");
     }
 
+    /// BUGS.md #43: both documented upstream forms must work. The payload's
+    /// `upstream` is split by the proxy role into `forward_host`/`forward_port`
+    /// (`rsplit(':', 1)`), so a scheme inside it becomes part of the hostname
+    /// — `proxy_pass http://http://n8n:5678`, an HTTP 500 on every request.
     #[test]
+    fn bare_upstream_strips_schemes_and_trailing_slashes() {
+        assert_eq!(bare_upstream("http://n8n:5678"), "n8n:5678");
+        assert_eq!(bare_upstream("https://web:8443"), "web:8443");
+        assert_eq!(bare_upstream("http://n8n:5678/"), "n8n:5678");
+        assert_eq!(bare_upstream("n8n:5678"), "n8n:5678");
+        assert_eq!(bare_upstream("n8n"), "n8n");
+        assert_eq!(bare_upstream("  http://app:3000  "), "app:3000");
+    }
+
+    #[test]
+    fn test_build_deploy_form_proxy_domains_strip_scheme_from_upstream() {
+        let config = crate::cli::config_parser::ConfigBuilder::new()
+            .name("myproject")
+            .deploy_target(crate::cli::config_parser::DeployTarget::Cloud)
+            .proxy(crate::cli::config_parser::ProxyConfig {
+                proxy_type: crate::cli::config_parser::ProxyType::NginxProxyManager,
+                auto_detect: false,
+                domains: vec![
+                    crate::cli::config_parser::DomainConfig {
+                        domain: "n8n.example.com".to_string(),
+                        ssl: crate::cli::config_parser::SslMode::Auto,
+                        upstream: "http://n8n:5678".to_string(),
+                    },
+                    crate::cli::config_parser::DomainConfig {
+                        domain: "web.example.com".to_string(),
+                        ssl: crate::cli::config_parser::SslMode::Off,
+                        upstream: "https://web:8443".to_string(),
+                    },
+                    crate::cli::config_parser::DomainConfig {
+                        domain: "app.example.com".to_string(),
+                        ssl: crate::cli::config_parser::SslMode::Off,
+                        upstream: "app:3000".to_string(),
+                    },
+                ],
+                config: None,
+            })
+            .build()
+            .unwrap();
+
+        let form = build_deploy_form(&config);
+        let domains = form["proxy_domains"]
+            .as_array()
+            .expect("proxy_domains should be present in the deploy form");
+        assert_eq!(domains[0]["upstream"], "n8n:5678");
+        assert_eq!(domains[1]["upstream"], "web:8443");
+        assert_eq!(domains[2]["upstream"], "app:3000");
+    }
+
     fn test_build_deploy_form_drops_blank_proxy_domains() {
         // `${commonDomain}` that resolved to nothing leaves an entry whose domain
         // is empty. It reached the NPM role, which answered with a censored 4xx

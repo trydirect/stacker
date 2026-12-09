@@ -7,6 +7,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 
+/// Store the agent-reported stack compose location under the agent's
+/// `system_info` (only when it changed). Failures are logged, never returned:
+/// the report itself is already stored.
+async fn record_stack_compose(
+    pool: &sqlx::PgPool,
+    deployment_hash: &str,
+    location: &status_panel::StackComposeLocation,
+) {
+    let agent = match db::agent::fetch_by_deployment_hash(pool, deployment_hash).await {
+        Ok(Some(agent)) => agent,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%deployment_hash, %error, "Could not load agent to record stack compose location");
+            return;
+        }
+    };
+    let Some(system_info) = crate::services::stack_compose::merge_into_system_info(
+        agent.system_info.as_ref(),
+        location,
+        chrono::Utc::now(),
+    ) else {
+        return;
+    };
+    let mut agent = agent;
+    agent.system_info = Some(system_info);
+    if let Err(error) = db::agent::update(pool, agent).await {
+        tracing::warn!(%deployment_hash, %error, "Could not record stack compose location");
+    }
+}
+
 /// Event published to RabbitMQ when a command result is reported
 #[derive(Debug, Serialize)]
 pub struct CommandCompletedEvent {
@@ -174,6 +204,21 @@ pub async fn report_handler(
             // Remove from queue if still there (shouldn't be, but cleanup)
             let _ = db::command::remove_from_queue(agent_pool.as_ref(), &payload.command_id).await;
 
+            // Record where the stack's compose actually lives, as the agent
+            // found it, so deployment state stops guessing the path.
+            // Best-effort, like the bookkeeping below.
+            if status == models::CommandStatus::Completed
+                && matches!(command.r#type.as_str(), "health" | "deploy_app")
+            {
+                if let Some(location) = result_payload
+                    .as_ref()
+                    .and_then(crate::services::stack_compose::from_report)
+                {
+                    record_stack_compose(agent_pool.as_ref(), &payload.deployment_hash, &location)
+                        .await;
+                }
+            }
+
             // Record what the deployment is running. Membership of the
             // dashboard's container list comes from this table rather than from
             // whichever report happened to be newest, which is what stopped the
@@ -185,6 +230,16 @@ pub async fn report_handler(
                 if let Some(result) = result_payload.as_ref() {
                     let observed = crate::routes::agent::observed_containers_from_report(result);
                     if !observed.is_empty() {
+                        // WS-N N4: capture the previous state before the
+                        // upsert so a running -> exited/dead transition can be
+                        // reported as `container.down`.
+                        let previous = db::deployment_container::fetch_by_deployment(
+                            agent_pool.as_ref(),
+                            &payload.deployment_hash,
+                        )
+                        .await
+                        .unwrap_or_default();
+
                         // Best-effort: the report itself is already stored, and
                         // failing the agent's request because bookkeeping fell
                         // over would turn a display problem into a lost report.
@@ -200,6 +255,14 @@ pub async fn report_handler(
                                 error = %err,
                                 "Failed to record observed containers"
                             );
+                        } else {
+                            crate::services::notification::notify_container_down_transitions(
+                                agent_pool.as_ref(),
+                                &payload.deployment_hash,
+                                &previous,
+                                &observed,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -286,6 +349,79 @@ pub async fn report_handler(
                                     "Failed to fetch deployment for project_app cleanup"
                                 );
                             }
+                        }
+                    }
+                }
+            }
+
+            // Backup run lifecycle (WS-1 1.5): mark the run and emit an event.
+            if command.r#type == "backup" {
+                if let Some(run_id) = command
+                    .parameters
+                    .as_ref()
+                    .and_then(|p| p.get("run_id"))
+                    .and_then(|v| v.as_i64())
+                {
+                    let run_id = run_id as i32;
+                    let success = status == models::CommandStatus::Completed;
+                    let result = result_payload.as_ref();
+                    if success {
+                        let size = result
+                            .and_then(|r| r.get("size_bytes"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let checksum = result
+                            .and_then(|r| r.get("checksum"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let file_id = result
+                            .and_then(|r| r.get("remote_file_id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        if let Err(e) = db::backup::mark_run_uploaded(
+                            agent_pool.as_ref(),
+                            run_id,
+                            size,
+                            &checksum,
+                            &file_id,
+                        )
+                        .await
+                        {
+                            tracing::warn!(run_id, error = %e, "failed to mark backup run uploaded");
+                        }
+                    } else {
+                        let error = result
+                            .and_then(|r| r.get("error"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("backup failed")
+                            .to_string();
+                        if let Err(e) =
+                            db::backup::mark_run_failed(agent_pool.as_ref(), run_id, &error).await
+                        {
+                            tracing::warn!(run_id, error = %e, "failed to mark backup run failed");
+                        }
+                    }
+                    // Emit backup.succeeded / backup.failed to the project's channels.
+                    if let Ok(Some(run)) = db::backup::fetch_run(agent_pool.as_ref(), run_id).await
+                    {
+                        if let Ok(Some(job)) =
+                            db::backup::fetch_job(agent_pool.as_ref(), run.job_id).await
+                        {
+                            let detail = if success {
+                                "completed"
+                            } else {
+                                "see run error"
+                            };
+                            crate::services::notification::notify_backup_result(
+                                agent_pool.as_ref(),
+                                run.project_id,
+                                &job.name,
+                                success,
+                                detail,
+                            )
+                            .await;
                         }
                     }
                 }
