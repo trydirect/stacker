@@ -1,0 +1,18 @@
+[package]
+name = "stacker-plan"
+version = "0.1.0"
+edition = "2021"
+description = "Detect -> plan -> render engine for Stacker: turns a project directory into a Dockerfile + stacker.yml plan"
+license = "MIT"
+
+[lib]
+name = "stacker_plan"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+serde = ["dep:serde"]
+
+[dev-dependencies]
