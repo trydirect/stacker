@@ -930,7 +930,9 @@ fn collect_local_config_files_for_agent_deploy(
         // `deploy_app` recreates it from a new image.
         let generated = crate::cli::local_compose::generated_compose_path(project_dir);
         if generated.exists() {
-            result.compose_content = std::fs::read_to_string(&generated).ok();
+            if let Ok(content) = std::fs::read_to_string(&generated) {
+                result.compose_content = Some(attach_agent_network(&content)?);
+            }
         }
         return Ok(result);
     };
@@ -1043,11 +1045,12 @@ fn collect_local_config_files_for_agent_deploy(
         let project_id_label = lock
             .and_then(|lock| lock.project_id)
             .map(|project_id| project_id.to_string());
-        result.compose_content = Some(annotate_project_compose_with_stacker_labels(
+        let annotated = annotate_project_compose_with_stacker_labels(
             &compose_content,
             target_label.as_deref(),
             project_id_label.as_deref(),
-        )?);
+        )?;
+        result.compose_content = Some(attach_agent_network(&annotated)?);
     }
 
     let deploy_config_files: Vec<_> = bundle
@@ -1064,6 +1067,32 @@ fn collect_local_config_files_for_agent_deploy(
         result.config_files = Some(deploy_config_files);
     }
     Ok(result)
+}
+
+/// Put every service of a `deploy_app` compose on the shared external
+/// `default_network`, exactly as `stacker deploy` does for its bundle
+/// (`build_config_bundle(.., attach_agent_network: true)`).
+///
+/// Without it the agent recreates the container on the compose project's own
+/// `<project>_default` network only, while the proxy (traefik/NPM) and the
+/// agent live on `default_network`: the service drops out of the proxy (502)
+/// after every `deploy-app` / `secrets push` until someone runs
+/// `docker network connect` by hand (BUGS #58). Compose gives each service its
+/// name as an alias on every network it joins, so `<service>:<port>` upstreams
+/// resolve again. Idempotent; services with `network_mode` are left alone.
+fn attach_agent_network(compose_content: &str) -> Result<String, CliError> {
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(compose_content)?;
+    crate::cli::compose_service_sync::inject_shared_network_all_services(
+        &mut doc,
+        "default_network",
+    );
+    // Always re-render with quoted ports: the label annotation before this
+    // step already went through serde_yaml and lost the quotes.
+    let rendered = serde_yaml::to_string(&doc)
+        .map_err(|err| CliError::ConfigValidation(format!("failed to write compose: {err}")))?;
+    // serde_yaml drops the quotes around port mappings; Docker reads YAML 1.1
+    // and turns a bare `2222:22` into a base-60 number. See helpers::compose_yaml.
+    Ok(crate::helpers::compose_yaml::quote_port_entries(&rendered))
 }
 
 /// `deploy-app --image` is documented as "overrides compose file", but the
@@ -4512,6 +4541,76 @@ monitoring:
         let snap = serde_json::json!({ "agent": { "status": "offline" } });
         let item = snapshot_item(&snap);
         assert_eq!(item["agent"]["status"], "offline");
+    }
+    /// BUGS #58: a deploy-app compose must join the shared `default_network`
+    /// (as `stacker deploy` does), or the recreated container drops out of the
+    /// proxy and every request answers 502.
+    #[test]
+    fn deploy_app_compose_joins_the_agent_network() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docker/prod")).expect("docker prod");
+        std::fs::write(
+            root.join("docker/prod/compose.yml"),
+            "services:\n  previews:\n    image: optimum/previews:latest\n    ports:\n      - \"8100:8100\"\n  host-tool:\n    image: busybox\n    network_mode: host\n",
+        )
+        .expect("compose");
+        std::fs::write(
+            root.join("stacker.yml"),
+            r#"
+name: previews
+project:
+  identity: previews
+app:
+  image: optimum/previews:latest
+deploy:
+  target: server
+  environment: prod
+  server:
+    host: 203.0.113.10
+environments:
+  prod:
+    compose_file: docker/prod/compose.yml
+"#,
+        )
+        .expect("stacker config");
+
+        let config = local_config_files_for_agent_deploy(root, "previews", None, None).unwrap();
+        let compose = config.compose_content.expect("compose sent to the agent");
+        let doc: serde_yaml::Value = serde_yaml::from_str(&compose).unwrap();
+
+        let networks = doc["services"]["previews"]["networks"]
+            .as_sequence()
+            .expect("previews has networks");
+        assert!(
+            networks
+                .iter()
+                .any(|n| n.as_str() == Some("default_network")),
+            "{compose}"
+        );
+        assert_eq!(doc["networks"]["default_network"]["external"], true);
+        assert!(
+            doc["services"]["host-tool"].get("networks").is_none(),
+            "network_mode services must not get networks: {compose}"
+        );
+        assert!(
+            compose.contains("'8100:8100'") || compose.contains("\"8100:8100\""),
+            "port mappings stay quoted: {compose}"
+        );
+    }
+
+    #[test]
+    fn attach_agent_network_is_idempotent() {
+        let once = attach_agent_network("services:\n  app:\n    image: a\n").unwrap();
+        let twice = attach_agent_network(&once).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&twice).unwrap();
+        let count = doc["services"]["app"]["networks"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter(|n| n.as_str() == Some("default_network"))
+            .count();
+        assert_eq!(count, 1);
     }
 }
 
