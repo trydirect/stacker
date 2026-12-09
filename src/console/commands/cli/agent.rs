@@ -16,7 +16,9 @@ use crate::cli::debug::cli_debug_enabled;
 use crate::cli::error::CliError;
 use crate::cli::fmt;
 use crate::cli::generator::compose::ComposeDefinition;
-use crate::cli::install_runner::resolve_docker_registry_credentials;
+use crate::cli::install_runner::{
+    resolve_docker_registry_credentials, CommandExecutor, ShellExecutor,
+};
 use crate::cli::progress;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::stacker_client::{AgentCommandInfo, AgentEnqueueRequest};
@@ -221,11 +223,141 @@ fn npm_create_failed_guidance(result: Option<&serde_json::Value>) -> String {
     )
 }
 
+/// Mirrors the platform's staleness rule: an agent whose heartbeat is older
+/// than 5 minutes counts as `offline` (`src/routes/agent/snapshot.rs:531-543`,
+/// which overrides the stored status the same way).
+const AGENT_OFFLINE_AFTER_SECS: i64 = 300;
+
+/// Can this deployment's agent pick commands up at all?
+///
+/// Evidence, not impatience (BUGS.md #61): a slow but alive agent keeps its
+/// full wait window — a late answer must never be refused early. The fast
+/// refusal fires only where the answer cannot come at all: no agent
+/// registered for the deployment, or a heartbeat so stale the agent is not
+/// polling its queue (its commands sit `queued` forever).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentReachability {
+    /// Fresh heartbeat: the agent is polling. Wait normally.
+    Alive,
+    /// Registered but never reported — just installed, still starting. Wait.
+    Starting,
+    /// Nothing will pick the command up. Refuse before enqueueing.
+    Unreachable { reason: String },
+}
+
+/// `agent` is `None` when no agent is registered for the deployment,
+/// `Some(None)` when it registered but never reported, `Some(Some(hb))` when
+/// it has a heartbeat.
+fn agent_reachability(
+    agent: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AgentReachability {
+    match agent {
+        None => AgentReachability::Unreachable {
+            reason: "no agent is registered for it".to_string(),
+        },
+        Some(None) => AgentReachability::Starting,
+        Some(Some(heartbeat)) => {
+            let silence = now - heartbeat;
+            if silence > chrono::Duration::seconds(AGENT_OFFLINE_AFTER_SECS) {
+                AgentReachability::Unreachable {
+                    reason: format!(
+                        "its last heartbeat was {} ({} minutes ago)",
+                        heartbeat.format("%Y-%m-%d %H:%M:%S UTC"),
+                        silence.num_minutes()
+                    ),
+                }
+            } else {
+                AgentReachability::Alive
+            }
+        }
+    }
+}
+
+/// Refuse to enqueue when nothing can pick the command up (BUGS.md #61).
+///
+/// Any doubt — the snapshot cannot be fetched, the answer is malformed —
+/// falls through to the normal wait: this check may only *stop* a command
+/// that provably cannot run, never one that merely might not.
+async fn ensure_agent_reachable(ctx: &CliRuntime, deployment_hash: &str) -> Result<(), CliError> {
+    let snapshot = match ctx.client.agent_snapshot(deployment_hash).await {
+        Ok(snapshot) => snapshot,
+        Err(CliError::AgentNotFound { .. }) => {
+            return Err(agent_unreachable_error(
+                ctx,
+                deployment_hash,
+                None,
+                "no agent is registered for it",
+            )
+            .await);
+        }
+        Err(_) => return Ok(()),
+    };
+
+    let item = snapshot_item(&snapshot);
+    let project_id = item
+        .get("project_id")
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32);
+    let agent_field = item.get("agent");
+    let heartbeat = agent_field
+        .and_then(|a| a.get("last_heartbeat"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+    let agent = match agent_field {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) => Some(heartbeat),
+    };
+
+    match agent_reachability(agent, chrono::Utc::now()) {
+        AgentReachability::Alive | AgentReachability::Starting => Ok(()),
+        AgentReachability::Unreachable { reason } => {
+            Err(agent_unreachable_error(ctx, deployment_hash, project_id, &reason).await)
+        }
+    }
+}
+
+/// The refusal: the true cause, and the one command that fixes it — naming
+/// the newest deployment of the same project, so the line is copyable.
+async fn agent_unreachable_error(
+    ctx: &CliRuntime,
+    deployment_hash: &str,
+    project_id: Option<i32>,
+    reason: &str,
+) -> CliError {
+    let hint = match ctx.client.list_deployments(project_id, Some(3)).await {
+        Ok(deployments) => deployments
+            .into_iter()
+            .find(|d| d.deployment_hash != deployment_hash)
+            .map(|d| {
+                format!(
+                    "Your newest deployment is {} — pin it and retry:\n  stacker deployment use {}",
+                    d.deployment_hash, d.deployment_hash
+                )
+            })
+            .unwrap_or_else(|| {
+                "Find the one with the live agent in `stacker deployments`, then pin it:\n  \
+                 stacker deployment use <hash>"
+                    .to_string()
+            }),
+        Err(_) => "Find the one with the live agent in `stacker deployments`, then pin it:\n  \
+             stacker deployment use <hash>"
+            .to_string(),
+    };
+    CliError::AgentOffline {
+        deployment_hash: deployment_hash.to_string(),
+        reason: reason.to_string(),
+        hint,
+    }
+}
+
 async fn execute_agent_command(
     ctx: &CliRuntime,
     request: &AgentEnqueueRequest,
     timeout: u64,
 ) -> Result<AgentCommandInfo, CliError> {
+    ensure_agent_reachable(ctx, &request.deployment_hash).await?;
     let info = ctx.client.agent_enqueue(request).await?;
     let command_id = info.command_id.clone();
     let deployment_hash = request.deployment_hash.clone();
@@ -233,6 +365,7 @@ async fn execute_agent_command(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
     let interval = std::time::Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS);
     let mut last_status = "pending".to_string();
+    let mut next_probe = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
 
     loop {
         tokio::time::sleep(interval).await;
@@ -244,6 +377,16 @@ async fn execute_agent_command(
                 last_status,
                 deployment_hash,
             });
+        }
+
+        // Nothing has picked the command up and the agent went quiet: stop
+        // early with the truth. Once a command is *running* we never cut it
+        // off — a late answer is still an answer (BUGS.md #61).
+        if matches!(last_status.as_str(), "pending" | "queued")
+            && tokio::time::Instant::now() >= next_probe
+        {
+            next_probe = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            ensure_agent_reachable(ctx, &deployment_hash).await?;
         }
 
         let status = ctx
@@ -286,6 +429,7 @@ pub(crate) fn run_agent_command(
     let pb = progress::spinner(spinner_msg);
 
     let result = ctx.block_on(async {
+        ensure_agent_reachable(ctx, &request.deployment_hash).await?;
         let info = ctx.client.agent_enqueue(request).await?;
         let command_id = info.command_id.clone();
         let deployment_hash = request.deployment_hash.clone();
@@ -293,6 +437,7 @@ pub(crate) fn run_agent_command(
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
         let interval = std::time::Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS);
         let mut last_status = "pending".to_string();
+        let mut next_probe = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
 
         loop {
             tokio::time::sleep(interval).await;
@@ -304,6 +449,15 @@ pub(crate) fn run_agent_command(
                     last_status,
                     deployment_hash,
                 });
+            }
+
+            // As above: stop early only while nothing has picked the command
+            // up (BUGS.md #61).
+            if matches!(last_status.as_str(), "pending" | "queued")
+                && tokio::time::Instant::now() >= next_probe
+            {
+                next_probe = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                ensure_agent_reachable(ctx, &deployment_hash).await?;
             }
 
             let status = ctx
@@ -509,11 +663,17 @@ fn check_active_connections(ctx: &CliRuntime, hash: &str, force: bool) -> Result
         }
         Err(err) => {
             // Non-fatal: if the check times out or fails we warn but proceed.
+            // Name the true cause (BUGS.md #60): a wrong cause in a warning
+            // sends the reader looking at the network when the agent simply
+            // refused the command.
             progress::finish_warning(&pb, "Checking active connections — skipped");
-            let reason = if matches!(err, CliError::AgentCommandTimeout { .. }) {
-                "agent did not respond in time"
-            } else {
-                "agent could not verify active connections"
+            let reason = match &err {
+                CliError::AgentCommandTimeout { .. } => "agent did not respond in time".to_string(),
+                CliError::AgentCommandFailed { error, .. } => {
+                    format!("the agent refused the command: {error}")
+                }
+                CliError::AgentOffline { reason, .. } => reason.clone(),
+                other => other.to_string(),
             };
             eprintln!("\x1b[33m⚠ Connection check skipped ({})\x1b[0m", reason);
             return Ok(());
@@ -648,7 +808,7 @@ impl CallableTrait for AgentHealthCommand {
 
 // ── Logs ─────────────────────────────────────────────
 
-/// `stacker agent logs [app] [--limit N] [--json] [--deployment <hash>]`
+/// `stacker agent logs [app] [--limit|--lines|--tail N] [--json] [--deployment <hash>]`
 pub struct AgentLogsCommand {
     pub app_code: Option<String>,
     pub limit: Option<i32>,
@@ -753,7 +913,7 @@ impl CallableTrait for AgentRestartCommand {
 
 // ── Deploy App ───────────────────────────────────────
 
-/// `stacker agent deploy-app <app> [--image <img>] [--force] [--runtime <rt>] [--json] [--deployment <hash>]`
+/// `stacker agent deploy <app> [--image <img>] [--force] [--runtime <rt>] [--json] [--deployment <hash>]`
 pub struct AgentDeployAppCommand {
     pub app_code: String,
     pub image: Option<String>,
@@ -764,6 +924,10 @@ pub struct AgentDeployAppCommand {
     pub environment: Option<String>,
     pub plan: bool,
     pub apply_plan: Option<String>,
+    /// Which verb the caller used (BUGS.md #58): `deploy` = create-or-update
+    /// with `--new-app` as its add opt-in, `add` = must not exist yet,
+    /// `update` = must already exist.
+    pub intent: AppIntent,
 }
 
 impl AgentDeployAppCommand {
@@ -786,7 +950,13 @@ impl AgentDeployAppCommand {
             environment,
             plan: false,
             apply_plan: None,
+            intent: AppIntent::Deploy { new_app: false },
         }
+    }
+
+    pub fn with_intent(mut self, intent: AppIntent) -> Self {
+        self.intent = intent;
+        self
     }
 
     pub fn with_plan(mut self, plan: bool) -> Self {
@@ -846,6 +1016,15 @@ impl CallableTrait for AgentDeployAppCommand {
         }
 
         let project_dir = std::env::current_dir().map_err(CliError::Io)?;
+
+        // A name this deployment does not know would make the agent build a
+        // second compose project on the same machine - see ensure_known_app.
+        if let Ok(snapshot) = ctx.block_on(ctx.client.agent_snapshot(&hash)) {
+            let item = snapshot_item(&snapshot);
+            if let Some(apps) = item.get("apps").and_then(|v| v.as_array()) {
+                ensure_known_app(&self.app_code, apps, self.intent)?;
+            }
+        }
 
         check_active_connections(&ctx, &hash, self.force_recreate)?;
         let local_config = local_config_files_for_agent_deploy(
@@ -941,7 +1120,7 @@ fn collect_local_config_files_for_agent_deploy(
         if let Some(active_target) = active_target.as_deref() {
             if active_target != "local" && environment == "local" {
                 result.notices.push(format!(
-                    "Active target is '{}', but resolved environment is 'local'; use `stacker agent deploy-app {} --env prod` or `stacker env prod` if this should use production config.",
+                    "Active target is '{}', but resolved environment is 'local'; use `stacker agent deploy {} --env prod` or `stacker env prod` if this should use production config.",
                     active_target, app_code
                 ));
             }
@@ -986,16 +1165,14 @@ fn collect_local_config_files_for_agent_deploy(
     }
 
     let bundle = if compose_path == configured_compose_path.as_path() {
-        let reference_base = configured_compose_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| project_dir.to_path_buf());
+        // The project compose is project-root-relative, like on `stacker
+        // deploy` (deploy.rs); the agent runs it from the project root.
         let mut bundle = build_config_bundle(
             project_dir,
             &environment,
             &configured_compose_path,
             config.env_file.as_deref(),
-            &reference_base,
+            project_dir,
             false,
         )?;
         if materialize_stacker_service_in_bundle(&mut bundle, &config, app_code)? {
@@ -1799,8 +1976,460 @@ impl CallableTrait for AgentStatusCommand {
     }
 }
 
+// ── `stacker apps` / `stacker services` — deployment inventory ────────────
+//
+// The inventory of a deployment ("what is in my stack"), as opposed to the
+// template catalogs (`stacker templates`, `stacker service list`) which list
+// what can be added. `apps` shows the same list the `agent add`/`agent
+// update` guards check against (BUGS.md #57/58); `services` shows the docker
+// services of the stack with their container state, including stopped and
+// not-created ones.
+
+/// `stacker apps` — the apps of a deployment.
+pub struct AppsCommand {
+    pub json: bool,
+    pub deployment: Option<String>,
+}
+
+/// `stacker services` — the docker services of a deployment.
+pub struct ServicesCommand {
+    pub json: bool,
+    pub deployment: Option<String>,
+}
+
+struct ServiceRow {
+    service: String,
+    container: String,
+    state: String,
+    ports: String,
+}
+
+impl AppsCommand {
+    pub fn new(json: bool, deployment: Option<String>) -> Self {
+        Self { json, deployment }
+    }
+
+    /// Apps from the agent snapshot (remote stacks).
+    fn remote_apps(&self) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        let ctx = CliRuntime::new("apps")?;
+        let hash = resolve_deployment_hash(&self.deployment, &ctx)?;
+        let snap = ctx.block_on(ctx.client.agent_snapshot(&hash))?;
+        let item = snapshot_item(&snap);
+        Ok(item
+            .get("apps")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+impl CallableTrait for AppsCommand {
+    fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let apps = match self.remote_apps() {
+            Ok(apps) => apps,
+            // No agent snapshot (a local stack): the compose file is the app
+            // registry of a local deployment.
+            Err(remote_err) => {
+                let project_dir = std::env::current_dir().map_err(CliError::Io)?;
+                local_app_entries(&project_dir).map_err(|_| remote_err.to_string())?
+            }
+        };
+        if self.json {
+            println!("{}", fmt::pretty_json(&serde_json::Value::Array(apps)));
+            return Ok(());
+        }
+        print_apps_summary(&apps);
+        Ok(())
+    }
+}
+
+impl ServicesCommand {
+    pub fn new(json: bool, deployment: Option<String>) -> Self {
+        Self { json, deployment }
+    }
+
+    /// Services with container state from the agent snapshot (remote stacks).
+    fn remote_rows(&self) -> Result<Vec<ServiceRow>, Box<dyn std::error::Error>> {
+        let ctx = CliRuntime::new("services")?;
+        let hash = resolve_deployment_hash(&self.deployment, &ctx)?;
+        let snap = ctx.block_on(ctx.client.agent_snapshot(&hash))?;
+        let item = snapshot_item(&snap);
+        let apps = item
+            .get("apps")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        // Live containers first; the snapshot copy is the offline fallback
+        // (same shape as `agent status`).
+        let mut containers = fetch_live_containers(&ctx, &hash)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if containers.is_empty() {
+            containers = item
+                .get("containers")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+        }
+        Ok(service_rows(&apps, &containers))
+    }
+}
+
+impl CallableTrait for ServicesCommand {
+    fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let rows = match self.remote_rows() {
+            Ok(rows) => rows,
+            Err(remote_err) => {
+                let project_dir = std::env::current_dir().map_err(CliError::Io)?;
+                local_service_rows(&project_dir).map_err(|_| remote_err.to_string())?
+            }
+        };
+        if self.json {
+            let entries: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "service": r.service,
+                        "container": r.container,
+                        "state": r.state,
+                        "ports": r.ports,
+                    })
+                })
+                .collect();
+            println!("{}", fmt::pretty_json(&serde_json::Value::Array(entries)));
+            return Ok(());
+        }
+        if rows.is_empty() {
+            println!("Services: none");
+            return Ok(());
+        }
+        println!(
+            "{:<18} {:<24} {:<12} {}",
+            "SERVICE", "CONTAINER", "STATE", "PORTS"
+        );
+        for row in &rows {
+            let icon = if row.state == "not created" {
+                " "
+            } else {
+                progress::status_icon(&row.state)
+            };
+            println!(
+                "{:<18} {:<24} {} {:<10} {}",
+                fmt::truncate(&row.service, 16),
+                fmt::truncate(&row.container, 22),
+                icon,
+                row.state,
+                fmt::truncate(&row.ports, 28),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The app a container belongs to: exact name, then `<project>-<service>-<n>`
+/// infix, then `<service>-<n>` prefix. Best (longest, most specific) match
+/// wins, so `cache-proxy-1` is the service `cache-proxy`, never `cache`.
+fn best_service_for_container<'a>(name: &str, codes: &[&'a str]) -> Option<&'a str> {
+    let mut best: Option<((u8, usize), &str)> = None;
+    for code in codes {
+        let score = if name == *code {
+            3u8
+        } else if name.contains(&format!("-{}-", code)) {
+            2
+        } else if name.starts_with(&format!("{}-", code)) {
+            1
+        } else {
+            continue;
+        };
+        let rank = (score, code.len());
+        if best.map(|(b, _)| rank > b).unwrap_or(true) {
+            best = Some((rank, code));
+        }
+    }
+    best.map(|(_, code)| code)
+}
+
+/// One row per service container; services without a container get a
+/// "not created" row, so stopped and absent services stay visible. Every
+/// container is assigned to at most one service (its best match).
+fn service_rows(
+    apps: &[serde_json::Value],
+    containers: &[serde_json::Value],
+) -> Vec<ServiceRow> {
+    let port_lookup = build_app_port_lookup(apps);
+    let codes: Vec<&str> = apps
+        .iter()
+        .filter_map(|a| a.get("code").and_then(|v| v.as_str()))
+        .collect();
+    let mut assigned: std::collections::HashMap<&str, Vec<&serde_json::Value>> =
+        std::collections::HashMap::new();
+    for c in containers {
+        let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(code) = best_service_for_container(name, &codes) {
+            assigned.entry(code).or_default().push(c);
+        }
+    }
+    let mut rows = Vec::new();
+    for code in codes {
+        let Some(matched) = assigned.get(code) else {
+            rows.push(ServiceRow {
+                service: code.to_string(),
+                container: "-".to_string(),
+                state: "not created".to_string(),
+                ports: String::new(),
+            });
+            continue;
+        };
+        for c in matched {
+            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("-");
+            let state = c
+                .get("state")
+                .or_else(|| c.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            rows.push(ServiceRow {
+                service: code.to_string(),
+                container: name.to_string(),
+                state: state.to_string(),
+                ports: format_container_ports_with_lookup(c, name, &port_lookup),
+            });
+        }
+    }
+    rows
+}
+
+/// Compose services of a local stack with container state (stopped and
+/// not-created included).
+fn local_service_rows(project_dir: &Path) -> Result<Vec<ServiceRow>, CliError> {
+    let compose_path = crate::cli::local_compose::resolve_local_compose_path(project_dir)?;
+    let project_name = crate::cli::local_compose::resolve_local_compose_project_name(project_dir)?;
+    let services = crate::cli::local_compose::compose_services(&compose_path)?;
+
+    let executor = ShellExecutor;
+    let output = executor.execute(
+        "docker",
+        &[
+            "compose",
+            "-p",
+            &project_name,
+            "-f",
+            &compose_path.to_string_lossy(),
+            "ps",
+            "--all",
+            "--format",
+            "json",
+        ],
+    )?;
+    let containers = parse_compose_ps_json(&output.stdout);
+
+    let mut rows = Vec::new();
+    for (code, _image) in &services {
+        let matched: Vec<&serde_json::Value> = containers
+            .iter()
+            .filter(|c| {
+                c.get("Service")
+                    .or_else(|| c.get("service"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s == code)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if matched.is_empty() {
+            rows.push(ServiceRow {
+                service: code.clone(),
+                container: "-".to_string(),
+                state: "not created".to_string(),
+                ports: String::new(),
+            });
+            continue;
+        }
+        for c in matched {
+            rows.push(ServiceRow {
+                service: code.clone(),
+                container: c
+                    .get("Name")
+                    .or_else(|| c.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+                state: c
+                    .get("State")
+                    .or_else(|| c.get("state"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+                ports: format_compose_ps_ports(c),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Parse `docker compose ps --format json` output: an array or one JSON
+/// object per line, depending on the compose version.
+fn parse_compose_ps_json(stdout: &str) -> Vec<serde_json::Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(serde_json::Value::Array(items)) = serde_json::from_str(trimmed) {
+        return items;
+    }
+    trimmed
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect()
+}
+
+/// Best-effort ports for a `docker compose ps --format json` entry.
+fn format_compose_ps_ports(entry: &serde_json::Value) -> String {
+    if let Some(s) = entry.get("ports").or_else(|| entry.get("Ports")).and_then(|v| v.as_str()) {
+        return s.to_string();
+    }
+    if let Some(publishers) = entry.get("Publishers").and_then(|v| v.as_array()) {
+        return publishers
+            .iter()
+            .filter_map(|p| {
+                let url = p.get("URL").and_then(|v| v.as_str())?;
+                let target = p.get("TargetPort").and_then(|v| v.as_u64())?;
+                let proto = p.get("Protocol").and_then(|v| v.as_str()).unwrap_or("tcp");
+                Some(format!("{}->{}{}", url, target, format!("/{proto}")))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    String::new()
+}
+
+/// App-shaped entries for a local stack, from its compose services.
+fn local_app_entries(project_dir: &Path) -> Result<Vec<serde_json::Value>, CliError> {
+    let compose_path = crate::cli::local_compose::resolve_local_compose_path(project_dir)?;
+    let services = crate::cli::local_compose::compose_services(&compose_path)?;
+    Ok(services
+        .into_iter()
+        .map(|(name, image)| {
+            serde_json::json!({
+                "code": name,
+                "name": name,
+                "image": image.unwrap_or_default(),
+                "enabled": true,
+            })
+        })
+        .collect())
+}
+
 fn snapshot_item<'a>(snap: &'a serde_json::Value) -> &'a serde_json::Value {
     snap.get("item").unwrap_or(snap)
+}
+
+/// The app codes an agent reports for a deployment.
+fn known_app_codes(apps: &[serde_json::Value]) -> Vec<String> {
+    apps.iter()
+        .filter_map(|a| a.get("code").and_then(|v| v.as_str()))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Ask for confirmation before an app command touches a name this deployment
+/// does not know.
+///
+/// Adding a service with `deploy <new-name>` is a real use; what is not
+/// is reaching that path by guessing. The agent names the remote stack's
+/// directory - and therefore its compose project - after the app code it is
+/// given, so an unintended name stands up a *second* compose project beside
+/// the running one. The two cannot see or replace each other, they collide on
+/// their published ports, and the first is left orphaned where no command can
+/// reach it (BUGS.md #57, found on a recorded walkthrough, where the name was
+/// guessed after `no such service: hello` named no alternative).
+///
+/// Each verb owns the case the other forbids (BUGS.md #58): `add` must not
+/// exist yet, `update` must already exist, `deploy` keeps the
+/// create-or-update behaviour with `--new-app` as its explicit opt-in. An
+/// empty app list means the snapshot told us nothing, so the check stays out
+/// of the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppIntent {
+    /// `deploy`: create or update, whichever applies. Unknown names still
+    /// need the explicit `--new-app` opt-in.
+    Deploy { new_app: bool },
+    /// `add`: the app must NOT exist yet.
+    Add,
+    /// `update`: the app must already exist.
+    Update,
+}
+
+fn ensure_known_app(
+    app_code: &str,
+    apps: &[serde_json::Value],
+    intent: AppIntent,
+) -> Result<(), CliError> {
+    let codes = known_app_codes(apps);
+    let known = codes.iter().any(|c| c == app_code);
+    match intent {
+        AppIntent::Add => {
+            if known {
+                return Err(CliError::ConfigValidation(format!(
+                    "'{app}' is already an app of this deployment. Apps here: {list}.\n\
+                     Use `stacker agent update {app}` to update it.",
+                    app = app_code,
+                    list = codes.join(", ")
+                )));
+            }
+            if !codes.is_empty() {
+                eprintln!(
+                    "  ℹ adding '{app}' as a new app of this deployment (existing: {list})",
+                    app = app_code,
+                    list = codes.join(", ")
+                );
+            }
+            Ok(())
+        }
+        AppIntent::Update => {
+            if known || codes.is_empty() {
+                Ok(())
+            } else {
+                Err(CliError::ConfigValidation(format!(
+                    "'{app}' is not an app of this deployment. Apps here: {list}.\n\
+                     To add it, `stacker agent add {app}`.",
+                    app = app_code,
+                    list = codes.join(", ")
+                )))
+            }
+        }
+        AppIntent::Deploy { new_app } => {
+            if known {
+                eprintln!(
+                    "  ℹ '{app}' is an existing app - `stacker agent update {app}` says this directly",
+                    app = app_code
+                );
+                return Ok(());
+            }
+            if codes.is_empty() {
+                return Ok(());
+            }
+            if new_app {
+                eprintln!(
+                    "  ℹ adding '{app}' as a new app of this deployment (existing: {list})",
+                    app = app_code,
+                    list = codes.join(", ")
+                );
+                return Ok(());
+            }
+            Err(CliError::ConfigValidation(format!(
+                "'{app}' is not an app of this deployment. Apps here: {list}.\n\
+                 Deploying an unknown name adds a second stack on the server beside \
+                 the running one; the two cannot replace each other and will fight \
+                 over the same published ports.\n\
+                 If you meant to update an existing app, use one of the names above - \
+                 `stacker apps` lists them with their images.\n\
+                 If you meant to add a new one, `stacker agent add {app}` \
+                 (or repeat with --new-app).",
+                app = app_code,
+                list = codes.join(", ")
+            )))
+        }
+    }
 }
 
 fn print_apps_summary(apps: &[serde_json::Value]) {
@@ -2461,6 +3090,10 @@ pub struct AgentInstallCommand {
     pub json: bool,
     /// Force the local-SSH path even for public-IP servers.
     pub local: bool,
+    /// Force the deploy path — install through a new deployment even when the
+    /// project already has one (BUGS.md #59: the default re-registers the
+    /// agent on the existing deployment instead).
+    pub new_deployment: bool,
 }
 
 impl AgentInstallCommand {
@@ -2470,6 +3103,7 @@ impl AgentInstallCommand {
             persist_config,
             json,
             local: false,
+            new_deployment: false,
         }
     }
 
@@ -2477,6 +3111,29 @@ impl AgentInstallCommand {
         self.local = local;
         self
     }
+
+    pub fn with_new_deployment(mut self, new_deployment: bool) -> Self {
+        self.new_deployment = new_deployment;
+        self
+    }
+}
+
+/// The SSH key for a server, `~` expanded, when it exists on disk.
+///
+/// Shared by `install_agent_via_local_ssh` (which errors without it) and by
+/// the install path decision: the CLI can only re-register the agent itself
+/// when it can reach the server.
+fn resolved_ssh_key_path(
+    server_cfg: &crate::cli::config_parser::ServerConfig,
+) -> Option<std::path::PathBuf> {
+    let key = server_cfg.ssh_key.as_ref()?;
+    let path = if key.to_string_lossy().starts_with("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        std::path::PathBuf::from(home).join(&key.to_string_lossy()[2..])
+    } else {
+        key.clone()
+    };
+    path.exists().then_some(path)
 }
 
 use crate::helpers::ip::is_private_host;
@@ -2496,32 +3153,14 @@ async fn install_agent_via_local_ssh(
     ctx: &CliRuntime,
     stacker_url: &str,
 ) -> Result<(), CliError> {
-    let key_path = server_cfg
-        .ssh_key
-        .as_ref()
-        .map(|p| {
-            let s = p.to_string_lossy();
-            if s.starts_with("~/") {
-                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-                std::path::PathBuf::from(home).join(&s[2..])
-            } else {
-                p.clone()
-            }
-        })
-        .ok_or_else(|| {
-            CliError::ConfigValidation(
-                "deploy.server.ssh_key is required for local agent install.\n\
-                 Set it in stacker.yml or run `stacker config setup server`."
-                    .to_string(),
-            )
-        })?;
-
-    if !key_path.exists() {
-        return Err(CliError::ConfigValidation(format!(
-            "SSH key not found: {}",
-            key_path.display()
-        )));
-    }
+    let key_path = resolved_ssh_key_path(server_cfg).ok_or_else(|| {
+        CliError::ConfigValidation(
+            "deploy.server.ssh_key is required for local agent install.\n\
+             Set it in stacker.yml or run `stacker config setup server`, or re-run with\n\
+             --new-deployment to install through a deploy."
+                .to_string(),
+        )
+    })?;
 
     let user_at_host = format!("{}@{}", server_cfg.user, server_cfg.host);
     let ssh_args = [
@@ -2538,7 +3177,7 @@ async fn install_agent_via_local_ssh(
     // Helper: run a command on the remote, stream output, return exit code.
     let ssh_run = |cmd: &str| -> Result<std::process::Output, CliError> {
         std::process::Command::new("ssh")
-            .args(&ssh_args)
+            .args(ssh_args)
             .arg(&user_at_host)
             .arg(cmd)
             .output()
@@ -2625,6 +3264,34 @@ async fn install_agent_via_local_ssh(
     eprintln!("  Run `stacker agent status` to verify connectivity.");
 
     Ok(())
+}
+
+/// The effective `deploy.server` for agent install (BUGS.md #29): a blank
+/// `deploy.server.host` is what a cloud deploy leaves behind — the host does
+/// not exist until the deploy makes it — and the real host lives in the
+/// deployment lock. Fill it from there before giving up.
+fn effective_server_config(
+    config_server: Option<&crate::cli::config_parser::ServerConfig>,
+    lock: Option<&crate::cli::deployment_lock::DeploymentLock>,
+) -> Option<crate::cli::config_parser::ServerConfig> {
+    if let Some(server) = config_server {
+        if !server.host.trim().is_empty() {
+            return Some(server.clone());
+        }
+    }
+    let host = lock?.server_ip.as_deref()?.trim();
+    // A local deploy's lock records the loopback — no remote host to install to.
+    if host.is_empty() || host == "127.0.0.1" {
+        return None;
+    }
+    Some(crate::cli::config_parser::ServerConfig {
+        host: host.to_string(),
+        user: lock
+            .and_then(|lock| lock.ssh_user.clone())
+            .unwrap_or_else(|| "root".to_string()),
+        ssh_key: lock.and_then(|lock| lock.ssh_key.clone()),
+        port: lock.and_then(|lock| lock.ssh_port).unwrap_or(22),
+    })
 }
 
 fn fallback_server_config_for_agent_install(
@@ -2766,7 +3433,7 @@ fn select_server_for_agent_install(
         .filter(|s| s.project_id == project_id)
         .collect();
 
-    if let Some(server_cfg) = configured_server {
+    if let Some(server_cfg) = configured_server.filter(|server| !server.host.trim().is_empty()) {
         matching_by_project
             .into_iter()
             .find(|s| s.srv_ip.as_deref() == Some(server_cfg.host.as_str()))
@@ -2779,6 +3446,9 @@ fn select_server_for_agent_install(
                 ))
             })
     } else {
+        // BUGS.md #29: a blank `deploy.server.host` is what a cloud deploy
+        // leaves behind — fall back to the project's server instead of
+        // refusing on a host that does not exist yet.
         matching_by_project.into_iter().next().ok_or_else(|| {
             CliError::ConfigValidation(format!(
                 "No server found for project '{}' (id={}).\n\
@@ -2799,7 +3469,15 @@ fn build_agent_install_deploy_request(
         || server.cloud_id.is_none();
 
     if server_target {
-        let server_cfg = match config.deploy.server.as_ref() {
+        // BUGS.md #29: a blank `deploy.server.host` must not reach the deploy
+        // form — fall back to the platform's server record, same as when no
+        // `deploy.server` exists at all.
+        let server_cfg = match config
+            .deploy
+            .server
+            .as_ref()
+            .filter(|server_cfg| !server_cfg.host.trim().is_empty())
+        {
             Some(server_cfg) => server_cfg.clone(),
             None => fallback_server_config_for_agent_install(server)?,
         };
@@ -2925,71 +3603,33 @@ impl CallableTrait for AgentInstallCommand {
             .clone()
             .unwrap_or_else(|| config.name.clone());
 
-        // Detect intranet server: use local SSH path when the host is a private IP
-        // (or --local is explicitly set) so the cloud install service is bypassed.
-        // If there's no deploy.server at all (e.g. cloud-deployed project), always
-        // use the cloud install path.
-        let use_local_ssh = match config.deploy.server.as_ref() {
-            Some(s) => self.local || is_private_host(s.host.as_str()),
-            None => self.local,
-        };
+        // BUGS.md #29: after a cloud deploy `deploy.server.host` is empty by
+        // design — the host does not exist until the deploy makes it, and the
+        // real address lives in the deployment lock. Resolve it before
+        // deciding anything, the way `agent status` resolves the deployment.
+        let lock = crate::cli::deployment_lock::DeploymentLock::load_active(&project_dir)?;
+        let effective_server =
+            effective_server_config(config.deploy.server.as_ref(), lock.as_ref());
 
         let ctx = CliRuntime::new("agent install")?;
 
-        if use_local_ssh {
-            let server_cfg = config.deploy.server.clone().ok_or_else(|| {
-                CliError::ConfigValidation(
-                    "deploy.server must be configured for local agent install.\n\
-                     Run `stacker config setup server` first."
-                        .to_string(),
-                )
-            })?;
-
-            let stacker_url = ctx
-                .creds
-                .server_url
-                .clone()
-                .or_else(|| std::env::var("STACKER_URL").ok())
-                .unwrap_or_else(|| stacker_client::DEFAULT_STACKER_URL.to_string());
-
-            eprintln!(
-                "Server {} is on a private network — using local SSH to install agent.",
-                server_cfg.host
-            );
-            eprintln!("(Use --local to force this path for public-IP servers.)");
-            eprintln!();
-
-            // Find the deployment hash for this project
-            let pb = progress::spinner("Resolving deployment...");
-            let lock_for_local =
-                crate::cli::deployment_lock::DeploymentLock::load_active(&project_dir)?;
-            let deployment_hash: Result<String, CliError> = ctx.block_on(async {
-                let project = if let Some(lock) = lock_for_local.as_ref() {
-                    if let Some(pid) = lock.project_id {
-                        ctx.client
-                            .list_projects()
-                            .await?
-                            .into_iter()
-                            .find(|p| p.id == pid as i32)
-                            .ok_or_else(|| {
-                                CliError::ConfigValidation(format!(
-                                    "Project ID {} from lock file not found.\n\
-                                     Deploy the project first with: stacker deploy --target server",
-                                    pid
-                                ))
-                            })?
-                    } else {
-                        ctx.client
-                            .find_project_by_name(&project_name)
-                            .await?
-                            .ok_or_else(|| {
-                                CliError::ConfigValidation(format!(
-                                    "Project '{}' not found on the Stacker server.\n\
-                                     Deploy the project first with: stacker deploy --target server",
-                                    project_name
-                                ))
-                            })?
-                    }
+        // Find the deployment this agent will belong to (best effort).
+        let pb = progress::spinner("Resolving deployment...");
+        let resolved_deployment: Result<String, CliError> = ctx.block_on(async {
+            let project = if let Some(lock) = lock.as_ref() {
+                if let Some(pid) = lock.project_id {
+                    ctx.client
+                        .list_projects()
+                        .await?
+                        .into_iter()
+                        .find(|p| p.id == pid as i32)
+                        .ok_or_else(|| {
+                            CliError::ConfigValidation(format!(
+                                "Project ID {} from lock file not found.\n\
+                                 Deploy the project first with: stacker deploy --target server",
+                                pid
+                            ))
+                        })?
                 } else {
                     ctx.client
                         .find_project_by_name(&project_name)
@@ -3001,34 +3641,106 @@ impl CallableTrait for AgentInstallCommand {
                                 project_name
                             ))
                         })?
-                };
-
-                let deployments = ctx
-                    .client
-                    .list_deployments(Some(project.id), Some(1))
-                    .await?;
-                deployments
-                    .into_iter()
-                    .next()
-                    .map(|d| d.deployment_hash)
+                }
+            } else {
+                ctx.client
+                    .find_project_by_name(&project_name)
+                    .await?
                     .ok_or_else(|| {
                         CliError::ConfigValidation(format!(
-                            "No active deployment found for project '{}'.\n\
-                             Deploy first with: stacker deploy --target server",
+                            "Project '{}' not found on the Stacker server.\n\
+                             Deploy the project first with: stacker deploy --target server",
                             project_name
                         ))
-                    })
-            });
-            progress::finish_success(&pb, "Deployment resolved");
+                    })?
+            };
 
-            let deployment_hash = deployment_hash?;
+            let deployments = ctx
+                .client
+                .list_deployments(Some(project.id), Some(1))
+                .await?;
+            deployments
+                .into_iter()
+                .next()
+                .map(|d| d.deployment_hash)
+                .ok_or_else(|| {
+                    CliError::ConfigValidation(format!(
+                        "No active deployment found for project '{}'.\n\
+                         Deploy first with: stacker deploy --target server",
+                        project_name
+                    ))
+                })
+        });
 
+        match &resolved_deployment {
+            Ok(hash) => progress::finish_success(&pb, &format!("Deployment resolved: {}", hash)),
+            Err(_) => progress::finish_warning(&pb, "No existing deployment found"),
+        }
+
+        // `agent install` means "make sure an agent is here", not "cut a new
+        // release" (BUGS.md #59): when the project already has a deployment and
+        // this machine can reach the server, the agent is (re)registered on it —
+        // `POST /api/v1/agent/link` creates or returns the registration
+        // (`src/routes/agent/link.rs:89-127`) — and the deployment hash does
+        // not change, so every later command keeps working. The deploy path
+        // stays for the first install, for servers this machine cannot reach,
+        // and for `--new-deployment`.
+        let has_deployment = resolved_deployment.is_ok();
+        let use_local_ssh = if self.new_deployment {
+            false
+        } else {
+            match effective_server.as_ref() {
+                Some(s) => {
+                    self.local
+                        || is_private_host(s.host.as_str())
+                        || (has_deployment && resolved_ssh_key_path(s).is_some())
+                }
+                None => self.local,
+            }
+        };
+
+        if use_local_ssh {
+            let server_cfg = effective_server.clone().ok_or_else(|| {
+                CliError::ConfigValidation(
+                    "deploy.server must be configured for local agent install.\n\
+                     Run `stacker config setup server` first, or deploy once — the host \
+                     is then read from the deployment lock."
+                        .to_string(),
+                )
+            })?;
+
+            let stacker_url = ctx
+                .creds
+                .server_url
+                .clone()
+                .or_else(|| std::env::var("STACKER_URL").ok())
+                .unwrap_or_else(|| stacker_client::DEFAULT_STACKER_URL.to_string());
+
+            if self.local || is_private_host(server_cfg.host.as_str()) {
+                eprintln!(
+                    "Server {} is on a private network — using local SSH to install agent.",
+                    server_cfg.host
+                );
+                eprintln!("(Use --local to force this path for public-IP servers.)");
+            } else {
+                eprintln!(
+                    "An agent install re-registers on the existing deployment — no new deployment.\n\
+                     (Use --new-deployment to install through a deploy instead.)"
+                );
+            }
+            eprintln!();
+
+            let deployment_hash = resolved_deployment?;
             ctx.block_on(install_agent_via_local_ssh(
                 &server_cfg,
                 &deployment_hash,
                 &ctx,
                 &stacker_url,
             ))?;
+            eprintln!(
+                "  Agent is registered on deployment {} — the deployment is unchanged.",
+                deployment_hash
+            );
 
             // Persist the deployment hash into stacker.yml so that subsequent
             // `stacker agent status/logs` commands can find it without --deployment.
@@ -3053,8 +3765,8 @@ impl CallableTrait for AgentInstallCommand {
         // ── Cloud install path (public-IP servers) ────────────────────────────
         let pb = progress::spinner("Installing Status Panel agent");
 
-        // Load deployment lock to get the correct project_id (avoids name collision)
-        let lock = crate::cli::deployment_lock::DeploymentLock::load_active(&project_dir)?;
+        // (The deployment lock was loaded above — it seeds the project id and
+        // the blank-host resolution, BUGS.md #29.)
 
         let result: Result<stacker_client::DeployResponse, CliError> = ctx.block_on(async {
             let target_label = config.deploy.target.to_string();
@@ -3127,6 +3839,7 @@ impl CallableTrait for AgentInstallCommand {
         match result {
             Ok(resp) => {
                 progress::finish_success(&pb, "Status Panel agent installation triggered");
+                record_installed_deployment(&ctx, &resp, &project_name, &config, &project_dir);
                 let persistence =
                     persist_agent_install_config_if_requested(&config_path, self.persist_config)?;
 
@@ -3164,6 +3877,102 @@ impl CallableTrait for AgentInstallCommand {
         }
 
         Ok(())
+    }
+}
+
+/// Record the deployment `agent install` created (BUGS.md #59).
+///
+/// An install that creates a deployment writes the lock for it, the way a
+/// deploy does. Otherwise the very next `stacker agent status` resolves the
+/// *previous* deployment and waits out its timeout against an agent that no
+/// longer runs — the install printed `Deployment ID: 1547` while the lock
+/// kept naming 1546. The existing lock is updated, not replaced: its
+/// server/ssh fields came from the deploy and are still true.
+///
+/// The pin in `stacker.yml` is never rewritten — pinning is the user's
+/// deliberate act (BUGS.md #55) — but when it points at the previous
+/// deployment, that is said out loud, with the one command that moves it.
+fn record_installed_deployment(
+    ctx: &CliRuntime,
+    resp: &crate::cli::stacker_client::DeployResponse,
+    project_name: &str,
+    config: &crate::cli::config_parser::StackerConfig,
+    project_dir: &Path,
+) {
+    let Some(deployment_id) = resp
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("deployment_id"))
+        .and_then(|v| v.as_i64())
+    else {
+        return;
+    };
+
+    let deployment_hash = ctx.block_on(async {
+        ctx.client
+            .get_deployment_status(deployment_id as i32)
+            .await
+            .ok()
+            .flatten()
+            .map(|d| d.deployment_hash)
+    });
+    let Some(deployment_hash) = deployment_hash else {
+        eprintln!(
+            "  Deployment #{} was created — name its hash with: stacker deployments",
+            deployment_id
+        );
+        return;
+    };
+
+    let target = config.deploy.target.to_string();
+    let mut lock =
+        crate::cli::deployment_lock::DeploymentLock::load_for_target(project_dir, &target)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| crate::cli::deployment_lock::DeploymentLock {
+                target: target.clone(),
+                server_ip: None,
+                ssh_user: None,
+                ssh_port: None,
+                ssh_key: None,
+                server_name: None,
+                cloud_id: None,
+                deployment_id: None,
+                deployment_hash: None,
+                project_id: None,
+                project_name: None,
+                stacker_email: None,
+                deployed_at: String::new(),
+                progress: None,
+            });
+    lock.deployment_id = Some(deployment_id);
+    lock.deployment_hash = Some(deployment_hash.clone());
+    if let Some(project_id) = resp.id {
+        lock.project_id = Some(project_id as i64);
+    }
+    lock.project_name = Some(project_name.to_string());
+    lock.deployed_at = chrono::Utc::now().to_rfc3339();
+
+    match lock.save(project_dir) {
+        Ok(path) => eprintln!(
+            "  Deployment context saved to {} (deployment {})",
+            path.display(),
+            deployment_hash
+        ),
+        Err(err) => {
+            eprintln!("  Could not save the deployment lock: {err}");
+            return;
+        }
+    }
+
+    if let Some(pin) = config.deploy.deployment_hash.as_deref() {
+        if pin != deployment_hash {
+            eprintln!(
+                "  Note: your pin points at {pin}, but this install created {deployment_hash}.\n\
+                 Commands follow the pin — move it with:\n\
+                   stacker deployment use {deployment_hash}"
+            );
+        }
     }
 }
 
@@ -3322,6 +4131,68 @@ mod tests {
         assert!(err.to_string().contains("No server found for project"));
     }
 
+    // BUGS.md #29: `stacker agent install` refused right after a cloud deploy
+    // because `deploy.server.host` is empty — by design for a cloud deploy,
+    // where the host does not exist until the deploy makes it. A blank host
+    // must behave like "not configured": fall back to the project's server.
+    #[test]
+    fn select_server_for_agent_install_ignores_a_blank_configured_host() {
+        let servers = vec![crate::cli::stacker_client::ServerInfo {
+            srv_ip: Some("198.51.100.1".to_string()),
+            ..sample_server_info()
+        }];
+        let server_cfg = crate::cli::config_parser::ServerConfig {
+            host: String::new(),
+            user: "root".to_string(),
+            ssh_key: None,
+            port: 22,
+        };
+
+        let selected =
+            select_server_for_agent_install(servers, 42, Some(&server_cfg), "demo", "cloud")
+                .expect("a blank deploy.server.host must not refuse the install");
+        assert_eq!(selected.srv_ip.as_deref(), Some("198.51.100.1"));
+    }
+
+    #[test]
+    fn effective_server_config_fills_a_blank_host_from_the_deployment_lock() {
+        use crate::cli::deployment_lock::DeploymentLock;
+
+        let mut lock = DeploymentLock::for_local();
+        lock.server_ip = Some("198.51.100.7".to_string());
+        lock.ssh_user = Some("admin".to_string());
+        lock.ssh_port = Some(2222);
+
+        let blank = crate::cli::config_parser::ServerConfig {
+            host: String::new(),
+            user: "root".to_string(),
+            ssh_key: None,
+            port: 22,
+        };
+        let resolved = effective_server_config(Some(&blank), Some(&lock))
+            .expect("the lock fills the blank host");
+        assert_eq!(resolved.host, "198.51.100.7");
+        assert_eq!(resolved.user, "admin");
+        assert_eq!(resolved.port, 2222);
+
+        let explicit = crate::cli::config_parser::ServerConfig {
+            host: "203.0.113.9".to_string(),
+            user: "root".to_string(),
+            ssh_key: None,
+            port: 22,
+        };
+        let resolved =
+            effective_server_config(Some(&explicit), Some(&lock)).expect("configured host");
+        assert_eq!(resolved.host, "203.0.113.9");
+
+        let mut empty_lock = DeploymentLock::for_local();
+        empty_lock.server_ip = None;
+        assert!(effective_server_config(None, Some(&empty_lock)).is_none());
+        // A local deploy's lock (127.0.0.1) is not a remote host either.
+        assert!(effective_server_config(None, Some(&DeploymentLock::for_local())).is_none());
+        assert!(effective_server_config(None, None).is_none());
+    }
+
     fn stack_var_value<'a>(deploy_form: &'a serde_json::Value, key: &str) -> Option<&'a str> {
         deploy_form["stack"]["vars"]
             .as_array()?
@@ -3459,7 +4330,7 @@ environments:
         std::fs::create_dir_all(root.join("docker/prod")).expect("project compose dir");
         std::fs::write(
             root.join("docker/prod/compose.yml"),
-            "services:\n  upload:\n    image: syncopia/upload:prod\n    env_file: .env\n",
+            "services:\n  upload:\n    image: syncopia/upload:prod\n    env_file: docker/prod/.env\n",
         )
         .expect("project compose");
         std::fs::write(
@@ -3506,6 +4377,70 @@ environments:
                     .map(|content| content.contains("UPLOAD_IMAGE=syncopia/upload:prod"))
                     .unwrap_or(false)
         }));
+    }
+
+    fn project_compose_root(env_file: &str) -> TempDir {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docker/prod")).expect("project compose dir");
+        std::fs::create_dir_all(root.join("database/docker/prod")).expect("service dir");
+        std::fs::write(root.join("docker/prod/.env"), "IMAGE=x\n").expect("project env");
+        std::fs::write(root.join("database/docker/prod/.env"), "PGDATA=/d\n").expect("svc env");
+        std::fs::write(
+            root.join("docker/prod/compose.yml"),
+            format!("services:\n  database:\n    image: postgres\n    env_file: {env_file}\n"),
+        )
+        .expect("project compose");
+        std::fs::write(
+            root.join("stacker.yml"),
+            r#"
+name: syncopia
+project:
+  identity: syncopia
+app:
+  image: syncopia/website:latest
+deploy:
+  target: server
+  environment: prod
+environments:
+  prod:
+    compose_file: docker/prod/compose.yml
+    env_file: docker/prod/.env
+"#,
+        )
+        .expect("stacker config");
+        dir
+    }
+
+    /// A service without its own `<app>/docker/<env>/compose.yml` ships the
+    /// project compose; its paths are project-root-relative, as on `stacker
+    /// deploy`. Resolving them from docker/prod/ used to fail the push.
+    #[test]
+    fn local_config_files_resolve_project_compose_refs_from_project_root() {
+        let dir = project_compose_root("database/docker/prod/.env");
+
+        let config =
+            local_config_files_for_agent_deploy(dir.path(), "database", None, None).unwrap();
+
+        let config_files = config.config_files.expect("config files");
+        assert!(config_files.iter().any(|file| {
+            file.get("destination_path").and_then(|path| path.as_str())
+                == Some("database/docker/prod/.env")
+        }));
+    }
+
+    #[test]
+    fn local_config_files_name_the_root_relative_path_for_compose_relative_refs() {
+        let dir = project_compose_root(".env");
+
+        let message = local_config_files_for_agent_deploy(dir.path(), "database", None, None)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            message.contains("write it as 'docker/prod/.env'"),
+            "{message}"
+        );
     }
 
     /// A template-based project resolves no environment at all - no
@@ -3807,6 +4742,46 @@ environments:
                 .map(|path| path.ends_with("/docker/prod/upload.env"))
                 .unwrap_or(false)
         }));
+    }
+
+    /// Evidence, not impatience (BUGS.md #61): the fast refusal fires only
+    /// where an answer cannot come. The threshold is the platform's own
+    /// 5-minute staleness rule (`src/routes/agent/snapshot.rs:531-543`).
+    #[test]
+    fn reachability_refuses_only_what_cannot_answer() {
+        use chrono::TimeZone;
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 22, 12, 0, 0)
+            .unwrap();
+
+        // Fresh heartbeat: alive — a slow but live agent keeps its full wait.
+        assert_eq!(
+            agent_reachability(Some(Some(now - chrono::Duration::seconds(10))), now),
+            AgentReachability::Alive
+        );
+        // Just inside the staleness rule: still alive.
+        assert_eq!(
+            agent_reachability(Some(Some(now - chrono::Duration::seconds(299))), now),
+            AgentReachability::Alive
+        );
+        // Past the rule: its commands would sit queued forever — refuse.
+        match agent_reachability(Some(Some(now - chrono::Duration::seconds(301))), now) {
+            AgentReachability::Unreachable { reason } => {
+                assert!(reason.contains("minutes ago"), "{reason}");
+            }
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
+        // Registered but never reported: just installed, still starting —
+        // refusing here would break a fresh install on purpose.
+        assert_eq!(
+            agent_reachability(Some(None), now),
+            AgentReachability::Starting
+        );
+        // No agent at all: nothing could ever answer.
+        assert!(matches!(
+            agent_reachability(None, now),
+            AgentReachability::Unreachable { .. }
+        ));
     }
 
     #[test]
@@ -4524,6 +5499,126 @@ monitoring:
             .and_then(|s| s.as_str())
             .unwrap_or("unknown");
         assert_eq!(status, "unknown");
+    }
+
+    fn app(code: &str) -> serde_json::Value {
+        serde_json::json!({ "code": code, "name": code, "image": "img:1" })
+    }
+
+    #[test]
+    fn deploying_a_name_the_deployment_does_not_know_is_refused() {
+        // The exact shape of BUGS.md #57: the deployment knows `hello`, the
+        // user tries `app`, and the agent would quietly build a second stack.
+        let apps = vec![app("hello")];
+        let err = ensure_known_app("app", &apps, AppIntent::Deploy { new_app: false })
+            .expect_err("must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("'app' is not an app of this deployment"),
+            "{msg}"
+        );
+        assert!(msg.contains("Apps here: hello"), "{msg}");
+        assert!(
+            msg.contains("second"),
+            "the reason must be in the message: {msg}"
+        );
+    }
+
+    #[test]
+    fn adding_a_new_app_is_allowed_when_it_is_meant() {
+        // Adding a service is a real use of deploy; only the blind guess
+        // is not. --new-app is how the caller says which one this is.
+        let apps = vec![app("hello")];
+        assert!(ensure_known_app("redis", &apps, AppIntent::Deploy { new_app: true }).is_ok());
+    }
+
+    #[test]
+    fn the_refusal_points_at_both_ways_out() {
+        let apps = vec![app("hello")];
+        let msg = ensure_known_app("app", &apps, AppIntent::Deploy { new_app: false })
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("--new-app"), "the way to add one: {msg}");
+        assert!(
+            msg.contains("stacker agent add app"),
+            "the verb that says this directly: {msg}"
+        );
+        assert!(
+            msg.contains("stacker apps"),
+            "the way to see existing ones: {msg}"
+        );
+    }
+
+    #[test]
+    fn add_refuses_an_app_that_already_exists() {
+        // `add` owns the case `update` needs (BUGS.md #58).
+        let apps = vec![app("hello"), app("postgres")];
+        let msg = ensure_known_app("hello", &apps, AppIntent::Add)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("already an app of this deployment"), "{msg}");
+        assert!(
+            msg.contains("stacker agent update hello"),
+            "the verb that says this directly: {msg}"
+        );
+    }
+
+    #[test]
+    fn add_allows_an_app_the_deployment_does_not_have() {
+        let apps = vec![app("hello")];
+        assert!(ensure_known_app("redis", &apps, AppIntent::Add).is_ok());
+        assert!(ensure_known_app("redis", &[], AppIntent::Add).is_ok());
+    }
+
+    #[test]
+    fn update_refuses_an_app_the_deployment_does_not_have() {
+        let apps = vec![app("hello"), app("postgres")];
+        let msg = ensure_known_app("app", &apps, AppIntent::Update)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("Apps here: hello, postgres"), "{msg}");
+        assert!(
+            msg.contains("stacker agent add app"),
+            "the way to add it: {msg}"
+        );
+    }
+
+    #[test]
+    fn update_allows_an_existing_app_and_stays_quiet_without_a_snapshot() {
+        let apps = vec![app("hello")];
+        assert!(ensure_known_app("hello", &apps, AppIntent::Update).is_ok());
+        // No snapshot data is not evidence of a wrong name.
+        assert!(ensure_known_app("whatever", &[], AppIntent::Update).is_ok());
+    }
+
+    #[test]
+    fn deploying_a_known_app_passes() {
+        let apps = vec![app("hello"), app("postgres")];
+        assert!(ensure_known_app("hello", &apps, AppIntent::Deploy { new_app: false }).is_ok());
+        assert!(ensure_known_app("postgres", &apps, AppIntent::Deploy { new_app: false }).is_ok());
+    }
+
+    #[test]
+    fn an_empty_app_list_does_not_block_anything() {
+        // No snapshot data is not evidence of a wrong name.
+        assert!(ensure_known_app("whatever", &[], AppIntent::Deploy { new_app: false }).is_ok());
+    }
+
+    #[test]
+    fn the_refusal_lists_every_app_it_knows() {
+        let apps = vec![app("hello"), app("postgres"), app("redis")];
+        let msg = ensure_known_app("app", &apps, AppIntent::Deploy { new_app: false })
+            .unwrap_err()
+            .to_string();
+        for code in ["hello", "postgres", "redis"] {
+            assert!(msg.contains(code), "{code} missing from: {msg}");
+        }
+    }
+
+    #[test]
+    fn known_app_codes_ignores_entries_without_a_code() {
+        let apps = vec![app("hello"), serde_json::json!({ "name": "nameless" })];
+        assert_eq!(known_app_codes(&apps), vec!["hello".to_string()]);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use tokio::sync::OnceCell;
 static APP: OnceCell<common::TestAppWithVaultShared> = OnceCell::const_new();
 static VAULT_MOCK_READY: OnceCell<()> = OnceCell::const_new();
 
+#[allow(dead_code)]
 async fn app() -> common::TestAppWithVaultFresh {
     // Agent authentication reads the token back from Vault, so these tests
     // need a Vault that answers. `get_or_init_vault_app_fresh` keeps the
@@ -103,7 +104,7 @@ async fn register_test_agent(
     });
 
     let register_response = client
-        .post(format!("{}/api/v1/agent/register", &app.address))
+        .post(format!("{}/api/v1/agent/register", app.address))
         .header("X-Internal-Key", common::TEST_INTERNAL_KEY)
         .json(&register_payload)
         .send()
@@ -231,7 +232,7 @@ async fn wait_for_command(
     client
         .get(format!(
             "{}/api/v1/agent/commands/wait/{}",
-            &app.address, deployment_hash
+            app.address, deployment_hash
         ))
         .header("X-Agent-Id", agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
@@ -311,7 +312,7 @@ async fn test_agent_command_flow() {
     });
 
     let register_response = client
-        .post(format!("{}/api/v1/agent/register", &app.address))
+        .post(format!("{}/api/v1/agent/register", app.address))
         .header("X-Internal-Key", common::TEST_INTERNAL_KEY)
         .json(&register_payload)
         .send()
@@ -362,7 +363,7 @@ async fn test_agent_command_flow() {
 
     // Use a test Bearer token - the mock auth server will validate any token
     let create_command_response = client
-        .post(format!("{}/api/v1/commands", &app.address))
+        .post(format!("{}/api/v1/commands", app.address))
         .header("Authorization", "Bearer test_token_12345")
         .json(&command_payload)
         .send()
@@ -406,7 +407,7 @@ async fn test_agent_command_flow() {
     let wait_response = client
         .get(format!(
             "{}/api/v1/agent/commands/wait/{}",
-            &app.address, deployment_hash
+            app.address, deployment_hash
         ))
         .header("X-Agent-Id", &agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
@@ -461,7 +462,7 @@ async fn test_agent_command_flow() {
     });
 
     let report_response = client
-        .post(format!("{}/api/v1/agent/commands/report", &app.address))
+        .post(format!("{}/api/v1/agent/commands/report", app.address))
         .header("X-Agent-Id", &agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
         .json(&report_payload)
@@ -574,7 +575,7 @@ async fn test_trigger_pipe_report_persists_execution_history() {
     });
 
     let register_response = client
-        .post(format!("{}/api/v1/agent/register", &app.address))
+        .post(format!("{}/api/v1/agent/register", app.address))
         .header("X-Internal-Key", common::TEST_INTERNAL_KEY)
         .json(&register_payload)
         .send()
@@ -625,7 +626,7 @@ async fn test_trigger_pipe_report_persists_execution_history() {
     let wait_response = client
         .get(format!(
             "{}/api/v1/agent/commands/wait/{}",
-            &app.address, deployment_hash
+            app.address, deployment_hash
         ))
         .header("X-Agent-Id", &agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
@@ -670,7 +671,7 @@ async fn test_trigger_pipe_report_persists_execution_history() {
     });
 
     let report_response = client
-        .post(format!("{}/api/v1/agent/commands/report", &app.address))
+        .post(format!("{}/api/v1/agent/commands/report", app.address))
         .header("X-Agent-Id", &agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
         .json(&report_payload)
@@ -798,7 +799,7 @@ async fn test_agent_heartbeat() {
     });
 
     let register_response = client
-        .post(format!("{}/api/v1/agent/register", &app.address))
+        .post(format!("{}/api/v1/agent/register", app.address))
         .header("X-Internal-Key", common::TEST_INTERNAL_KEY)
         .json(&register_payload)
         .send()
@@ -832,7 +833,7 @@ async fn test_agent_heartbeat() {
     let wait_response = client
         .get(format!(
             "{}/api/v1/agent/commands/wait/{}?timeout=5",
-            &app.address, deployment_hash
+            app.address, deployment_hash
         ))
         .header("X-Agent-Id", agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
@@ -871,7 +872,7 @@ async fn test_command_priority_ordering() {
     });
 
     let register_response = client
-        .post(format!("{}/api/v1/agent/register", &app.address))
+        .post(format!("{}/api/v1/agent/register", app.address))
         .header("X-Internal-Key", common::TEST_INTERNAL_KEY)
         .json(&register_payload)
         .send()
@@ -900,7 +901,7 @@ async fn test_command_priority_ordering() {
         });
 
         client
-            .post(format!("{}/api/v1/commands", &app.address))
+            .post(format!("{}/api/v1/commands", app.address))
             .json(&cmd_payload)
             .send()
             .await
@@ -911,7 +912,7 @@ async fn test_command_priority_ordering() {
     let wait_response = client
         .get(format!(
             "{}/api/v1/agent/commands/wait/{}",
-            &app.address, deployment_hash
+            app.address, deployment_hash
         ))
         .header("X-Agent-Id", agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
@@ -984,7 +985,7 @@ async fn test_authenticated_command_creation() {
     {
         let anon_client = reqwest::Client::new();
         let response_no_auth = anon_client
-            .post(format!("{}/api/v1/commands", &app.address))
+            .post(format!("{}/api/v1/commands", app.address))
             .json(&cmd_payload)
             .send()
             .await
@@ -1000,7 +1001,7 @@ async fn test_authenticated_command_creation() {
 
     println!("\n=== Test 2: Command creation with authentication (should succeed) ===");
     let response_with_auth = client
-        .post(format!("{}/api/v1/commands", &app.address))
+        .post(format!("{}/api/v1/commands", app.address))
         .header("Authorization", "Bearer test_token_authenticated")
         .json(&cmd_payload)
         .send()
@@ -1032,7 +1033,7 @@ async fn test_authenticated_command_creation() {
     let list_response = client
         .get(format!(
             "{}/api/v1/commands/{}",
-            &app.address, deployment_hash
+            app.address, deployment_hash
         ))
         .header("Authorization", "Bearer test_token_authenticated")
         .send()
@@ -1110,7 +1111,7 @@ async fn test_command_priorities_and_permissions() {
         });
 
         let response = client
-            .post(format!("{}/api/v1/commands", &app.address))
+            .post(format!("{}/api/v1/commands", app.address))
             .header("Authorization", "Bearer test_token")
             .json(&payload)
             .send()
@@ -1139,7 +1140,7 @@ async fn test_command_priorities_and_permissions() {
     });
 
     let register_response = client
-        .post(format!("{}/api/v1/agent/register", &app.address))
+        .post(format!("{}/api/v1/agent/register", app.address))
         .header("X-Internal-Key", common::TEST_INTERNAL_KEY)
         .json(&register_payload)
         .send()
@@ -1159,7 +1160,7 @@ async fn test_command_priorities_and_permissions() {
     let wait_response = client
         .get(format!(
             "{}/api/v1/agent/commands/wait/{}",
-            &app.address, deployment_hash
+            app.address, deployment_hash
         ))
         .header("X-Agent-Id", agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
@@ -1236,7 +1237,7 @@ async fn test_trigger_pipe_failed_report_persists_execution_history() {
     });
 
     let report_response = client
-        .post(format!("{}/api/v1/agent/commands/report", &app.address))
+        .post(format!("{}/api/v1/agent/commands/report", app.address))
         .header("X-Agent-Id", &agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
         .json(&report_payload)
@@ -1359,7 +1360,7 @@ async fn test_replay_trigger_pipe_report_updates_existing_replay_execution() {
     });
 
     let report_response = client
-        .post(format!("{}/api/v1/agent/commands/report", &app.address))
+        .post(format!("{}/api/v1/agent/commands/report", app.address))
         .header("X-Agent-Id", &agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
         .json(&report_payload)
@@ -1448,7 +1449,7 @@ async fn test_activate_pipe_report_accepts_runtime_lifecycle_shape() {
     });
 
     let report_response = client
-        .post(format!("{}/api/v1/agent/commands/report", &app.address))
+        .post(format!("{}/api/v1/agent/commands/report", app.address))
         .header("X-Agent-Id", &agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
         .json(&report_payload)
@@ -1473,6 +1474,73 @@ async fn test_activate_pipe_report_accepts_runtime_lifecycle_shape() {
     assert_eq!(stored_result["active"], true);
     assert_eq!(stored_result["trigger_type"], "webhook");
     assert_eq!(stored_result["lifecycle"]["state"], "active");
+}
+
+#[tokio::test]
+async fn test_health_report_records_the_stack_compose_location_on_the_agent() {
+    // The agent reports where the stack's compose lives; deployment state reads
+    // it from agents.system_info instead of guessing /home/trydirect/<name>-<id>.
+    let app = app().await;
+    let client = reqwest::Client::new();
+    let deployment_hash = format!("test_stack_compose_deployment_{}", uuid::Uuid::new_v4());
+
+    create_test_deployment(&app, "test_stack_compose_project", &deployment_hash).await;
+    let (agent_id, agent_token) = register_test_agent(&client, &app, &deployment_hash).await;
+    let command_id =
+        queue_pipe_command(&app, &deployment_hash, "health", json!({"app_code": "all"})).await;
+    let wait_result =
+        wait_for_command(&client, &app, &deployment_hash, &agent_id, &agent_token).await;
+    assert_eq!(
+        wait_result["item"]["command_id"].as_str(),
+        Some(command_id.as_str())
+    );
+
+    let mut report_result: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/agent-contract/health.all_health.report.json"
+    ))
+    .expect("all_health fixture");
+    report_result["deployment_hash"] = json!(deployment_hash.clone());
+
+    let report_response = client
+        .post(format!("{}/api/v1/agent/commands/report", app.address))
+        .header("X-Agent-Id", &agent_id)
+        .header("Authorization", format!("Bearer {}", agent_token))
+        .json(&json!({
+            "command_id": command_id,
+            "deployment_hash": deployment_hash,
+            "status": "completed",
+            "executed_by": "compose_agent",
+            "started_at": Utc::now(),
+            "completed_at": Utc::now(),
+            "result": report_result
+        }))
+        .send()
+        .await
+        .expect("Failed to report health command");
+    assert!(
+        report_response.status().is_success(),
+        "health report failed: {}",
+        report_response.text().await.unwrap_or_default()
+    );
+
+    let system_info: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT system_info FROM agents WHERE deployment_hash = $1")
+            .bind(&deployment_hash)
+            .fetch_one(&app.db_pool)
+            .await
+            .expect("Failed to fetch agent system_info");
+    let system_info = system_info.expect("system_info should be set");
+    assert_eq!(
+        system_info["stack_compose"]["dir"],
+        "/home/trydirect/project"
+    );
+    assert_eq!(
+        system_info["stack_compose"]["file"],
+        "/home/trydirect/project/docker-compose.yml"
+    );
+    // What the agent registered with is kept.
+    assert_eq!(system_info["os"], "linux");
+    assert_eq!(system_info["arch"], "x86_64");
 }
 
 #[tokio::test]
@@ -1521,7 +1589,7 @@ async fn test_deactivate_pipe_report_accepts_runtime_lifecycle_shape() {
     });
 
     let report_response = client
-        .post(format!("{}/api/v1/agent/commands/report", &app.address))
+        .post(format!("{}/api/v1/agent/commands/report", app.address))
         .header("X-Agent-Id", &agent_id)
         .header("Authorization", format!("Bearer {}", agent_token))
         .json(&report_payload)
@@ -1575,7 +1643,7 @@ async fn register_with_owner(
         payload["user_id"] = json!(user_id);
     }
     client
-        .post(format!("{}/api/v1/agent/register", &app.address))
+        .post(format!("{}/api/v1/agent/register", app.address))
         .header("X-Internal-Key", common::TEST_INTERNAL_KEY)
         .json(&payload)
         .send()

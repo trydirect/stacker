@@ -19,6 +19,34 @@ pub fn lockfile_name_for_target(target: &str) -> String {
     format!("deployment-{}.lock", target)
 }
 
+/// Resume-progress slot of the most recent run — the middle ground between a
+/// stateless CLI and a full step journal (see TODO.md "resumable
+/// deployments"). Deliberately a **single slot**, not a step matrix: progress
+/// is only meaningful for "continue the run that just stopped". History/audit
+/// belongs to the `deployment_step` journal (feature-resume Phase A).
+///
+/// Keyed by an **input fingerprint**, NOT by `deployment_hash`: every deploy
+/// mints a new hash, so hash-keyed progress would be invalidated exactly when
+/// it becomes useful. The hash is kept alongside for `--deployment` lookups
+/// only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StepProgress {
+    /// Hash of the run's inputs (stacker.yml + env file + hooks). A
+    /// continuation hint is only offered while this matches the current
+    /// inputs — earlier steps' outputs are valid only if their inputs are
+    /// unchanged.
+    pub fingerprint: String,
+    /// Informational: the deployment record this run produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_hash: Option<String>,
+    /// Last pipeline step that completed successfully (kebab-case name), or
+    /// nothing when the run stopped before completing anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completed_step: Option<String>,
+    /// When the slot was last written (RFC3339).
+    pub at: String,
+}
+
 /// Persisted deployment context written after a successful deploy.
 ///
 /// Lives in `.stacker/deployment.lock` and allows subsequent deploys
@@ -68,6 +96,9 @@ pub struct DeploymentLock {
 
     /// ISO 8601 timestamp of the deployment.
     pub deployed_at: String,
+    /// Resume-progress slot of the most recent run (see [`StepProgress`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<StepProgress>,
 }
 
 /// A deployment lock candidate together with the lockfile it was read from.
@@ -96,6 +127,63 @@ fn deployed_at(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(value.trim()).ok()
 }
 
+/// Hash of a run's deploy inputs: stacker.yml + env file + user-supplied
+/// compose + hook scripts. Two runs over the same inputs are interchangeable —
+/// exactly the condition under which continuing from a saved step is safe.
+/// The deployment hash is deliberately excluded: every deploy mints a new one,
+/// so it would invalidate progress the moment it becomes useful.
+pub fn input_fingerprint(config_path: &Path, project_dir: &Path, config: &StackerConfig) -> String {
+    use sha2::{Digest, Sha256};
+
+    let config_dir = config_path.parent().unwrap_or(project_dir);
+    let resolve = |p: &PathBuf| -> PathBuf {
+        if p.is_absolute() {
+            p.clone()
+        } else {
+            project_dir.join(p)
+        }
+    };
+
+    let mut inputs: Vec<PathBuf> = vec![config_path.to_path_buf()];
+    if let Some(ref env_file) = config.env_file {
+        // The env file resolves relative to the config file's directory
+        // (same base as `load_env_file_vars_from_yaml`).
+        inputs.push(if env_file.is_absolute() {
+            env_file.clone()
+        } else {
+            config_dir.join(env_file)
+        });
+    }
+    if let Some(ref compose) = config.deploy.compose_file {
+        inputs.push(resolve(compose));
+    }
+    for hook in [
+        &config.hooks.pre_build,
+        &config.hooks.post_deploy,
+        &config.hooks.on_failure,
+    ] {
+        if let Some(script) = hook {
+            inputs.push(resolve(script));
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    for path in &inputs {
+        // A missing input hashes as its name: the *absence* of an input is
+        // part of the input set.
+        hasher.update(path.to_string_lossy().as_bytes());
+        if let Ok(bytes) = std::fs::read(path) {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
 impl DeploymentLock {
     // ── Constructors ─────────────────────────────────
 
@@ -115,6 +203,7 @@ impl DeploymentLock {
             project_name: None,
             stacker_email: None,
             deployed_at: Utc::now().to_rfc3339(),
+            progress: None,
         }
     }
 
@@ -134,6 +223,7 @@ impl DeploymentLock {
             project_name: None,
             stacker_email: None,
             deployed_at: Utc::now().to_rfc3339(),
+            progress: None,
         }
     }
 
@@ -153,6 +243,7 @@ impl DeploymentLock {
             project_name: None,
             stacker_email: None,
             deployed_at: Utc::now().to_rfc3339(),
+            progress: None,
         }
     }
 
@@ -237,6 +328,32 @@ impl DeploymentLock {
         std::fs::write(&path, &content).map_err(CliError::Io)?;
 
         Ok(path)
+    }
+
+    /// Record the resume-progress slot after a pipeline step completed.
+    ///
+    /// Read-modify-write: every other lock field is preserved. When no lock
+    /// exists yet (first deploy, before `save_deployment_lock` ran) the write
+    /// is skipped on purpose — progress annotates a known deployment and must
+    /// never create a placeholder lock that would shadow a real one in target
+    /// resolution.
+    pub fn record_step_progress(
+        project_dir: &Path,
+        target: &str,
+        fingerprint: &str,
+        last_completed_step: &str,
+    ) -> Result<(), CliError> {
+        let Some(mut lock) = Self::load_for_target(project_dir, target)? else {
+            return Ok(());
+        };
+        lock.progress = Some(StepProgress {
+            fingerprint: fingerprint.to_string(),
+            deployment_hash: lock.deployment_hash.clone(),
+            last_completed_step: Some(last_completed_step.to_string()),
+            at: Utc::now().to_rfc3339(),
+        });
+        lock.save(project_dir)?;
+        Ok(())
     }
 
     /// Load a deployment lock for a specific target.
@@ -586,10 +703,10 @@ impl DeploymentLock {
     pub fn remove_deploy_server(config_path: &Path) -> Result<(), CliError> {
         Self::edit_config_value(config_path, |root| {
             if let Some(deploy) = root
-                .get_mut(&yaml_key("deploy"))
+                .get_mut(yaml_key("deploy"))
                 .and_then(|value| value.as_mapping_mut())
             {
-                deploy.remove(&yaml_key("server"));
+                deploy.remove(yaml_key("server"));
             }
             Ok(())
         })
@@ -687,9 +804,9 @@ fn yaml_key(key: &str) -> serde_yaml::Value {
 /// Read `parent[section][field]` as a string, if present.
 fn child_string(parent: &serde_yaml::Mapping, section: &str, field: &str) -> Option<String> {
     parent
-        .get(&yaml_key(section))
+        .get(yaml_key(section))
         .and_then(|value| value.as_mapping())
-        .and_then(|map| map.get(&yaml_key(field)))
+        .and_then(|map| map.get(yaml_key(field)))
         .and_then(|value| value.as_str())
         .map(|value| value.to_string())
 }
@@ -761,6 +878,7 @@ mod tests {
             project_name: Some("my-project".to_string()),
             stacker_email: Some("owner@example.com".to_string()),
             deployed_at: "2026-03-06T12:00:00+00:00".to_string(),
+            progress: None,
         }
     }
 

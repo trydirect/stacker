@@ -3,6 +3,11 @@
 Branch: `feature/immutable-deploy` (worktree `.claude/worktrees/immutable-deploy`).
 Full plan: `docs/ONE_CLICK_DEPLOY.md`.
 
+> **resumable deployments** (step journal / checkpoints / `stacker resume`):
+> план — в TODO.md ветки `feature-resume` (раздел «Planned Feature: resumable
+> deployments from the last checkpoint»). Ссылки вида `TODO.md "resumable
+> deployments"` из сообщений коммитов указывают туда.
+
 ## 1. Public validate endpoint — `POST /api/v1/deploy/validate`
 - [x] Create `src/routes/oneclick_deploy/mod.rs` with `validate` handler.
 - [x] Handler: read raw YAML body → `StackerConfig::from_str` → `validate_semantics`.

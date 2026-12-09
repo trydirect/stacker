@@ -16,7 +16,7 @@ use actix_web::{post, web, Responder, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
@@ -629,6 +629,7 @@ pub(crate) async fn enrich_deploy_app_with_compose(
         "Looking up .env file in Vault"
     );
 
+    let mut emitted_runtime_env_destination: Option<String> = None;
     if let Some((env_config, _config_hash)) = render_project_env_for_deploy_app(
         pg_pool,
         project_id,
@@ -644,14 +645,16 @@ pub(crate) async fn enrich_deploy_app_with_compose(
             destination = %env_config.destination_path,
             "Enriched deploy_app command with freshly rendered runtime env"
         );
-        let merged_into_bundle = merge_rendered_env_into_app_env_files(
+        let merged_into_bundle = merge_and_emit_runtime_env(
             &mut config_files,
             params
                 .get("compose_content")
                 .and_then(|value| value.as_str()),
             &app_code,
-            &env_config.content,
+            &env_config,
+            force_config_overwrite,
         );
+        emitted_runtime_env_destination = Some(env_config.destination_path.clone());
         if merged_into_bundle > 0 {
             tracing::info!(
                 deployment_hash = %deployment_hash,
@@ -659,22 +662,6 @@ pub(crate) async fn enrich_deploy_app_with_compose(
                 merged_file_count = merged_into_bundle,
                 "Merged rendered runtime env into deploy_app config bundle env files"
             );
-        } else {
-            // No existing .env entry to merge into — add as a new config file
-            let env_file = json!({
-                "content": env_config.content,
-                "content_type": env_config.content_type,
-                "destination_path": env_config.destination_path,
-                "file_mode": env_config.file_mode,
-                "owner": env_config.owner,
-                "group": env_config.group,
-                "force_overwrite": force_config_overwrite,
-                "drift_check": {
-                    "enabled": true,
-                    "hash_source": "stacker-render-header"
-                },
-            });
-            config_files.push(env_file);
         }
     } else {
         match vault.fetch_app_config(deployment_hash, &env_key).await {
@@ -725,7 +712,211 @@ pub(crate) async fn enrich_deploy_app_with_compose(
         }
     }
 
+    // Compose `${VAR...}` interpolation is fed from the `.env` next to the
+    // compose file (env_file: never feeds interpolation) — the agent writes
+    // params.env_vars there on deploy. The whole compose is interpolated at
+    // once, so an aggregated stack needs every service's environment, not
+    // just the target app's.
+    if let Some(project_id) = project_id {
+        let command_config_files = params.get("config_files").cloned();
+        match render_project_runtime_env(
+            pg_pool,
+            project_id,
+            deployment_hash,
+            vault_settings,
+            command_config_files.as_ref(),
+        )
+        .await
+        {
+            Ok(project_env) => {
+                if insert_project_runtime_env_vars(&mut params, &project_env) {
+                    tracing::info!(
+                        deployment_hash = %deployment_hash,
+                        app_code = %app_code,
+                        env_var_count = project_env.len(),
+                        "Enriched deploy_app command with project runtime env for compose interpolation"
+                    );
+                    if let Some(destination) = emitted_runtime_env_destination.as_deref() {
+                        if drop_superseded_runtime_env_file(&mut params, destination) {
+                            tracing::info!(
+                                deployment_hash = %deployment_hash,
+                                app_code = %app_code,
+                                destination = %destination,
+                                "Dropped the single-app runtime env file; the agent writes the project runtime env from env_vars"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
     Ok(Some(params))
+}
+
+/// Merge the rendered runtime env into any referenced app `env_file` **and**
+/// always emit it as `project/.env`. Both are needed: the env_file merge feeds
+/// the container, but `${VAR:?…}` interpolation only reads `project/.env` — so
+/// the runtime env must land there regardless of the merge. Returns how many
+/// env_files received the merge.
+fn merge_and_emit_runtime_env(
+    config_files: &mut Vec<serde_json::Value>,
+    compose_content: Option<&str>,
+    app_code: &str,
+    env_config: &AppConfig,
+    force_overwrite: bool,
+) -> usize {
+    let merged = merge_rendered_env_into_app_env_files(
+        config_files,
+        compose_content,
+        app_code,
+        &env_config.content,
+    );
+    // Always emit the runtime env as its own config file (destination_path =
+    // project/.env). Without this push the secrets never reach the `${VAR}`
+    // interpolation source. Reserved-prefix keys are stripped here: the union
+    // must not carry infra reserved keys, while the per-app env_file merge
+    // above keeps them (e.g. VAULT_DEV_ROOT_TOKEN_ID → vault/docker/prod/.env).
+    config_files.push(json!({
+        "content": crate::services::config_renderer::strip_reserved_env_keys(&env_config.content),
+        "content_type": env_config.content_type,
+        "destination_path": env_config.destination_path,
+        "file_mode": env_config.file_mode,
+        "owner": env_config.owner,
+        "group": env_config.group,
+        "force_overwrite": force_overwrite,
+        "drift_check": {
+            "enabled": true,
+            "hash_source": "stacker-render-header"
+        },
+    }));
+    merged
+}
+
+/// Insert the project runtime env union into `params.env_vars` so the agent
+/// writes it to the `.env` next to the compose file — the only file compose
+/// `${VAR}` interpolation reads. A non-empty caller-provided `env_vars` wins
+/// (a present but empty object counts as not provided); an empty union is
+/// ignored.
+fn insert_project_runtime_env_vars(
+    params: &mut serde_json::Value,
+    env: &HashMap<String, String>,
+) -> bool {
+    let has_env_vars = params
+        .get("env_vars")
+        .and_then(|value| value.as_object())
+        .map(|map| !map.is_empty())
+        .unwrap_or(false);
+    if has_env_vars || env.is_empty() {
+        return false;
+    }
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("env_vars".to_string(), json!(env));
+        return true;
+    }
+    false
+}
+
+/// Remove the single-app runtime env file `merge_and_emit_runtime_env` emitted
+/// to `destination` (`remote_runtime_env_path_for(stack_code)`) once the
+/// project union is delivered as `env_vars`. The agent writes `env_vars` to
+/// the `.env` next to the compose it actually runs (it resolves that directory
+/// itself), so the emitted file is either overwritten right away (same path)
+/// or lands in a directory Stacker only guessed — e.g.
+/// `/home/trydirect/<name>-<id>/.env` while the stack runs in
+/// `/home/trydirect/project` — where every app overwrites it and the drift
+/// guard rejects the next app's push. Only a file carrying the stacker-render
+/// drift check is removed; anything else at that path is left alone.
+fn drop_superseded_runtime_env_file(params: &mut serde_json::Value, destination: &str) -> bool {
+    let Some(files) = params
+        .get_mut("config_files")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return false;
+    };
+    let before = files.len();
+    files.retain(|file| {
+        let rendered_here = file
+            .get("destination_path")
+            .and_then(serde_json::Value::as_str)
+            == Some(destination)
+            && file
+                .pointer("/drift_check/hash_source")
+                .and_then(serde_json::Value::as_str)
+                == Some("stacker-render-header");
+        !rendered_here
+    });
+    files.len() != before
+}
+
+/// The project env file to layer into the runtime env union: the `.env` this
+/// deploy_app carries (fresh from the CLI) or, when it carries none — an app
+/// with its own compose ships only its own files — the copy `stacker deploy`
+/// stored in the deployment record's metadata (`config_files`).
+fn project_env_file_for_union(
+    command_config_files: Option<&serde_json::Value>,
+    deployment_metadata: Option<&serde_json::Value>,
+) -> Option<String> {
+    use crate::services::config_renderer::project_env_file_content;
+    command_config_files
+        .and_then(project_env_file_content)
+        .or_else(|| {
+            deployment_metadata
+                .and_then(|metadata| metadata.get("config_files"))
+                .and_then(project_env_file_content)
+        })
+        .map(str::to_string)
+}
+
+/// Render the project-level runtime env union (all enabled apps) for compose
+/// interpolation. Mirrors `render_project_env_for_deploy_app`'s setup.
+async fn render_project_runtime_env(
+    pg_pool: &PgPool,
+    project_id: i32,
+    deployment_hash: &str,
+    vault_settings: &crate::configuration::VaultSettings,
+    command_config_files: Option<&serde_json::Value>,
+) -> Result<HashMap<String, String>, String> {
+    let project = match db::project::fetch(pg_pool, project_id).await {
+        Ok(Some(project)) => project,
+        Ok(None) => {
+            tracing::warn!(
+                project_id,
+                "Cannot render project runtime env because project was not found"
+            );
+            return Ok(HashMap::new());
+        }
+        Err(error) => {
+            return Err(format!(
+                "failed to render project runtime env: project fetch failed: {error}"
+            ));
+        }
+    };
+
+    let vault = VaultService::from_settings(vault_settings)
+        .map_err(|error| format!("failed to initialize Vault for project runtime env: {error}"))?;
+    let renderer = ConfigRenderer::with_vault(vault).map_err(|error| {
+        format!("failed to initialize ConfigRenderer for project runtime env: {error}")
+    })?;
+
+    let deployment_metadata = match command_config_files
+        .and_then(crate::services::config_renderer::project_env_file_content)
+    {
+        Some(_) => None,
+        None => db::deployment::fetch_by_deployment_hash(pg_pool, deployment_hash)
+            .await
+            .map_err(|error| {
+                format!("failed to render project runtime env: deployment fetch failed: {error}")
+            })?
+            .map(|deployment| deployment.metadata),
+    };
+    let project_env_file =
+        project_env_file_for_union(command_config_files, deployment_metadata.as_ref());
+    renderer
+        .resolve_project_runtime_env(pg_pool, &project, project_env_file.as_deref())
+        .await
+        .map_err(|error| format!("failed to render project runtime env: {error}"))
 }
 
 fn merge_rendered_env_into_app_env_files(
@@ -1275,6 +1466,79 @@ mod tests {
     }
 
     #[test]
+    fn insert_project_runtime_env_vars_feeds_aggregated_compose_interpolation() {
+        // Regression: an interpolated compose resolves ${VAR} for the whole
+        // file at once (services.database.environment.POSTGRES_PASSWORD was
+        // failing while only one service's env was delivered), so params must
+        // receive the union of every service's environment.
+        let mut params = serde_json::json!({ "app_code": "upload", "pull": true });
+        let union = HashMap::from([
+            ("S3_TEST_MARKER".to_string(), "test-123".to_string()),
+            ("POSTGRES_PASSWORD".to_string(), "pg-secret".to_string()),
+            ("ZITADEL_MASTERKEY".to_string(), "z-secret".to_string()),
+        ]);
+
+        assert!(insert_project_runtime_env_vars(&mut params, &union));
+
+        let env_vars = params.get("env_vars").expect("env_vars inserted");
+        assert_eq!(env_vars.get("S3_TEST_MARKER").unwrap(), "test-123");
+        assert_eq!(env_vars.get("POSTGRES_PASSWORD").unwrap(), "pg-secret");
+        assert_eq!(env_vars.get("ZITADEL_MASTERKEY").unwrap(), "z-secret");
+        assert_eq!(params.get("pull").unwrap(), true, "other params survive");
+    }
+
+    #[test]
+    fn insert_project_runtime_env_vars_keeps_caller_provided_env_vars() {
+        let mut params = serde_json::json!({ "env_vars": { "CALLER": "wins" } });
+        let union = HashMap::from([("OTHER".to_string(), "value".to_string())]);
+
+        assert!(!insert_project_runtime_env_vars(&mut params, &union));
+        assert_eq!(params["env_vars"]["CALLER"], "wins");
+        assert!(params["env_vars"].get("OTHER").is_none());
+    }
+
+    #[test]
+    fn insert_project_runtime_env_vars_ignores_empty_union() {
+        let mut params = serde_json::json!({ "app_code": "upload" });
+
+        assert!(!insert_project_runtime_env_vars(
+            &mut params,
+            &HashMap::new()
+        ));
+        assert!(params.get("env_vars").is_none());
+    }
+
+    #[test]
+    fn project_env_file_for_union_prefers_the_file_the_cli_just_sent() {
+        let sent = serde_json::json!([{"destination_path": ".env", "content": "FRESH=1\n"}]);
+        let metadata = serde_json::json!({
+            "config_files": [{"destination_path": ".env", "content": "STORED=1\n"}]
+        });
+
+        assert_eq!(
+            project_env_file_for_union(Some(&sent), Some(&metadata)).as_deref(),
+            Some("FRESH=1\n")
+        );
+    }
+
+    #[test]
+    fn project_env_file_for_union_falls_back_to_the_last_stacker_deploy() {
+        // `stacker secrets push` for an app with its own compose sends no
+        // project `.env`; the copy `stacker deploy` stored in the deployment keeps
+        // keys like GRAFANA_ADMIN_PASSWORD in the union.
+        let sent = serde_json::json!([{"destination_path": "upload/docker/prod/.env", "content": "A=1\n"}]);
+        let metadata = serde_json::json!({
+            "config_files": [{"destination_path": ".env", "content": "STORED=1\n"}]
+        });
+
+        assert_eq!(
+            project_env_file_for_union(Some(&sent), Some(&metadata)).as_deref(),
+            Some("STORED=1\n")
+        );
+        assert_eq!(project_env_file_for_union(None, None), None);
+    }
+
+    #[test]
     fn merge_rendered_env_updates_app_local_compose_env_file() {
         let compose_content = r#"
 services:
@@ -1513,5 +1777,194 @@ services:
 
         assert!(destinations
             .contains("/opt/stacker/deployments/prod/files/device-api/docker/prod/.env"));
+    }
+
+    // ── merge_and_emit_runtime_env: project/.env is ALWAYS emitted (AND) ──
+
+    fn sample_env_config() -> crate::services::vault_service::AppConfig {
+        crate::services::vault_service::AppConfig {
+            content: "POSTGRES_PASSWORD=secret\nGRAFANA_ADMIN_PASSWORD=g\n".to_string(),
+            content_type: "env".to_string(),
+            destination_path: "/home/trydirect/project/.env".to_string(),
+            file_mode: "0600".to_string(),
+            owner: None,
+            group: None,
+        }
+    }
+
+    #[test]
+    fn runtime_env_is_emitted_even_when_merged_into_an_env_file() {
+        // Case 1: compose references an env_file → merge succeeds (merged=1),
+        // but project/.env (the ${VAR} interpolation source) must STILL be
+        // emitted — this is the regression the AND-fix guards.
+        let compose = r#"
+services:
+  device-api:
+    env_file:
+      - /opt/stacker/deployments/prod/files/device-api/docker/prod/.env
+"#;
+        let mut config_files = vec![json!({
+            "content": "OLD=1\n",
+            "destination_path": "/opt/stacker/deployments/prod/files/device-api/docker/prod/.env",
+        })];
+        let merged = merge_and_emit_runtime_env(
+            &mut config_files,
+            Some(compose),
+            "device-api",
+            &sample_env_config(),
+            false,
+        );
+        assert_eq!(merged, 1, "the env_file should receive the merge");
+        assert!(
+            config_files
+                .iter()
+                .any(|f| f["destination_path"] == "/home/trydirect/project/.env"),
+            "project/.env must be emitted even when the env_file merge happened"
+        );
+    }
+
+    fn destinations(params: &serde_json::Value) -> Vec<String> {
+        params["config_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["destination_path"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn single_app_runtime_env_file_is_dropped_once_the_union_is_delivered() {
+        // Live failure (2026-11-27): the single-app render went to
+        // /home/trydirect/<name>-<id>/.env while the stack runs in
+        // /home/trydirect/project. One file for every app: pushing upload
+        // after device-api hit the drift guard ("expected hash <upload's
+        // render>, found <device-api's>"). With the union in env_vars the
+        // agent writes the real compose-dir .env itself.
+        let mut config = sample_env_config();
+        config.destination_path = "/home/trydirect/syncopia-823/.env".to_string();
+        let mut config_files = vec![
+            json!({"destination_path": ".env", "content": "PROJECT=1\n"}),
+            json!({"destination_path": "upload/docker/prod/.env", "content": "A=1\n"}),
+        ];
+        merge_and_emit_runtime_env(&mut config_files, None, "upload", &config, false);
+        let mut params = json!({ "config_files": config_files });
+        assert!(insert_project_runtime_env_vars(
+            &mut params,
+            &HashMap::from([("S3_BUCKET".to_string(), "b".to_string())])
+        ));
+
+        assert!(drop_superseded_runtime_env_file(
+            &mut params,
+            &config.destination_path
+        ));
+        assert_eq!(
+            destinations(&params),
+            vec![".env".to_string(), "upload/docker/prod/.env".to_string()]
+        );
+    }
+
+    #[test]
+    fn drop_superseded_runtime_env_file_keeps_files_it_did_not_render() {
+        // Same destination but no stacker-render drift check: not ours.
+        let mut params = json!({
+            "config_files": [
+                {"destination_path": "/home/trydirect/project/.env", "content": "X=1\n"}
+            ]
+        });
+
+        assert!(!drop_superseded_runtime_env_file(
+            &mut params,
+            "/home/trydirect/project/.env"
+        ));
+        assert_eq!(destinations(&params).len(), 1);
+    }
+
+    #[test]
+    fn runtime_env_is_emitted_without_an_env_file() {
+        // Case 2: no env_file → merge=0, project/.env still emitted.
+        let compose = r#"
+services:
+  device-api:
+    image: x
+"#;
+        let mut config_files = Vec::new();
+        let merged = merge_and_emit_runtime_env(
+            &mut config_files,
+            Some(compose),
+            "device-api",
+            &sample_env_config(),
+            false,
+        );
+        assert_eq!(merged, 0);
+        assert!(
+            config_files
+                .iter()
+                .any(|f| f["destination_path"] == "/home/trydirect/project/.env"),
+            "project/.env must be emitted"
+        );
+    }
+
+    #[test]
+    fn env_file_keeps_reserved_keys_and_project_env_strips_them() {
+        // VAULT_DEV_ROOT_TOKEN_ID (reserved) must land in the vault env_file
+        // with its VAULT_ prefix intact, while the project/.env union drops it.
+        let env_config = crate::services::vault_service::AppConfig {
+            content: "POSTGRES_PASSWORD=secret\nVAULT_DEV_ROOT_TOKEN_ID=root\n".to_string(),
+            content_type: "env".to_string(),
+            destination_path: "/home/trydirect/project/.env".to_string(),
+            file_mode: "0600".to_string(),
+            owner: None,
+            group: None,
+        };
+        let compose = r#"
+services:
+  vault:
+    env_file:
+      - /opt/stacker/deployments/prod/files/vault/docker/prod/.env
+"#;
+        let mut config_files = vec![json!({
+            "content": "OLD=1\n",
+            "destination_path": "/opt/stacker/deployments/prod/files/vault/docker/prod/.env",
+        })];
+        let merged = merge_and_emit_runtime_env(
+            &mut config_files,
+            Some(compose),
+            "vault",
+            &env_config,
+            false,
+        );
+        assert_eq!(merged, 1, "the vault env_file should receive the merge");
+
+        // env_file keeps the reserved key (with prefix).
+        let vault_env = config_files
+            .iter()
+            .find(|f| {
+                f["destination_path"]
+                    == "/opt/stacker/deployments/prod/files/vault/docker/prod/.env"
+            })
+            .expect("vault env_file present");
+        assert!(
+            vault_env["content"]
+                .as_str()
+                .unwrap()
+                .contains("VAULT_DEV_ROOT_TOKEN_ID=root"),
+            "env_file must keep the reserved key with its VAULT_ prefix; got:\n{}",
+            vault_env["content"]
+        );
+
+        // project/.env (union) drops reserved but keeps non-reserved secrets.
+        let project_env = config_files
+            .iter()
+            .find(|f| f["destination_path"] == "/home/trydirect/project/.env")
+            .expect("project/.env emitted");
+        let project_content = project_env["content"].as_str().unwrap();
+        assert!(
+            !project_content.contains("VAULT_DEV_ROOT_TOKEN_ID"),
+            "project/.env union must drop reserved keys; got:\n{project_content}"
+        );
+        assert!(
+            project_content.contains("POSTGRES_PASSWORD=secret"),
+            "project/.env must keep non-reserved secrets; got:\n{project_content}"
+        );
     }
 }

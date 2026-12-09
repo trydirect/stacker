@@ -132,11 +132,20 @@ pub struct SuspensionHints {
     pub reason: String,
 }
 
-/// The role Casbin checks. `root` is the User Service role that grants admin
-/// access, so a user who has it is an admin whichever role `role` carries.
+/// The role Casbin checks. `/me` carries one role in `role` in no fixed order
+/// (User Service `me_roles`), and only some role names map onto Casbin groups:
+/// a user who also holds `suspended` (account deletion) or another unmapped
+/// role could come out as that role and be refused every route. So the access
+/// role is the first role Casbin knows, in a fixed order — `root` is the User
+/// Service role that grants admin access, so a user who has it is an admin
+/// whichever role `role` carries.
+const ACCESS_ROLES: [&str; 4] = ["root", "vendor", "creator", "user"];
+
 fn access_role(role: String, roles: &[String]) -> String {
-    if roles.iter().any(|r| r == "root") {
-        return "root".to_string();
+    for candidate in ACCESS_ROLES {
+        if roles.iter().any(|r| r == candidate) {
+            return candidate.to_string();
+        }
     }
     role
 }
@@ -189,5 +198,31 @@ mod tests {
             "creator",
             "an older /me without `roles`"
         );
+    }
+
+    #[test]
+    fn a_role_casbin_does_not_know_never_wins_the_access_role() {
+        // Regression: a user holding `suspended` (account deletion) alongside
+        // `user` was refused every route — including DELETE /cloud/:id —
+        // whenever the User Service listed the unmapped role first. The access
+        // role must come from the roles Casbin maps, whichever order /me lists.
+        // `listed` mirrors the User Service: `role` is the first of `roles`.
+        fn listed(roles: &[&str]) -> UserModel {
+            let mut user = serde_json::json!({
+                "_id": "u1", "email": "u@example.com", "email_confirmed": true,
+                "deployments_left": 1, "role": roles[0], "currency": null,
+                "password_change_required": false,
+                "billing_first_name": null, "billing_last_name": null
+            });
+            user["roles"] = serde_json::json!(roles);
+            let form: UserForm =
+                serde_json::from_value(serde_json::json!({ "user": user })).unwrap();
+            form.try_into().unwrap()
+        }
+
+        assert_eq!(listed(&["suspended", "user"]).role, "user");
+        assert_eq!(listed(&["user", "suspended"]).role, "user");
+        assert_eq!(listed(&["delete_requested", "creator"]).role, "creator");
+        assert_eq!(listed(&["guest", "vendor"]).role, "vendor");
     }
 }
