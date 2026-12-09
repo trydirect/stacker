@@ -271,7 +271,7 @@ pub async fn get_public_key(
 
     if server.vault_key_path.is_none() {
         return Err(JsonResponse::<PublicKeyResponse>::build()
-            .bad_request("SSH key is not stored in Vault (Vault was unavailable when the key was generated). Please delete this key and generate a new one."));
+            .bad_request("No SSH key for this server is stored in Vault: it was generated while Vault was unavailable, or the server was created by a Quick Deploy clone before clone keys were stored (the private key went only to the caller). Delete this key and generate a new one."));
     }
 
     let public_key = vault_client
@@ -573,7 +573,7 @@ pub async fn validate_key(
             valid: false,
             server_id,
             srv_ip: server.srv_ip.clone(),
-            message: "SSH key is not stored in Vault (Vault was unavailable when the key was generated). Please delete this key and generate a new one.".to_string(),
+            message: "No SSH key for this server is stored in Vault: it was generated while Vault was unavailable, or the server was created by a Quick Deploy clone before clone keys were stored (the private key went only to the caller). Delete this key and generate a new one.".to_string(),
             ..Default::default()
         };
         return Ok(JsonResponse::build()
