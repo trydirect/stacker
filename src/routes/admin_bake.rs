@@ -36,7 +36,8 @@ use crate::models;
 pub struct BakeRequest {
     /// The build box's deployment (from the CLI deployment lock).
     pub deployment_id: i32,
-    /// Approved marketplace template slug; its latest version is baked.
+    /// Approved marketplace template slug; its latest version is baked. For a
+    /// platform-internal stack (see `internal`) the stack's own name.
     pub stack: String,
     /// The stack's health endpoint on the build box.
     pub health_url: String,
@@ -45,6 +46,60 @@ pub struct BakeRequest {
     /// `deploy --force-new` adds one, and Hetzner reuses IPs.
     #[serde(default)]
     pub server_id: Option<i64>,
+    /// A platform-internal stack that is not sold in the marketplace (the
+    /// previews `preview-base`, for example): its version and config_contract
+    /// come from the stack's own `stacker.yml`, sent by the admin, instead of
+    /// an approved marketplace version. See [`contract_source`].
+    #[serde(default)]
+    pub internal: Option<InternalStack>,
+}
+
+/// Version and contract of a platform-internal stack, taken from its
+/// `stacker.yml` (`version:` and `config_contract:` as JSON).
+#[derive(Debug, Clone, Deserialize)]
+pub struct InternalStack {
+    pub version: String,
+    pub config_contract: serde_json::Value,
+}
+
+/// Where a bake takes its version and contract from.
+///
+/// - No `internal`: the latest approved marketplace version (unchanged).
+/// - `internal`: the stack's own stacker.yml - but only when the marketplace
+///   has no approved *version* of that slug. A sold template's contract is the
+///   one buyers were promised; an admin request must not replace it. A
+///   template row without any version (no contract at all) does not count.
+///
+/// `marketplace_version` is the latest approved version, if the slug has one.
+pub fn contract_source(
+    internal: Option<&InternalStack>,
+    marketplace_version: Option<String>,
+) -> Result<Option<(String, serde_json::Value)>, String> {
+    let Some(internal) = internal else {
+        return Ok(None);
+    };
+    if let Some(version) = marketplace_version {
+        return Err(format!(
+            "this stack has an approved marketplace version ({version}); its contract is \
+             authoritative - bake it without `internal`"
+        ));
+    }
+    let version = internal.version.trim();
+    let valid = !version.is_empty()
+        && version.len() <= 64
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !valid {
+        return Err(
+            "internal.version must be 1-64 characters of letters, digits, '.', '-' or '_'"
+                .to_string(),
+        );
+    }
+    Ok(Some((
+        version.to_string(),
+        internal.config_contract.clone(),
+    )))
 }
 
 /// What the job needs, all resolved and checked before it starts.
@@ -109,16 +164,29 @@ async fn prepare(
     }
 
     // The latest approved version: the contract describes it, so version and
-    // contract cannot disagree.
-    let (template, version) = db::marketplace::get_by_slug_with_latest(pool, &form.stack)
-        .await
-        .map_err(|_| JsonResponse::not_found("no approved template with this slug"))?;
-    let version = version
-        .map(|v| v.version)
-        .ok_or_else(|| JsonResponse::<()>::build().conflict("the template has no version"))?;
-    let contract = db::marketplace::get_config_contract(pool, template.id)
-        .await
-        .map_err(JsonResponse::internal_server_error)?;
+    // contract cannot disagree. A platform-internal stack brings both from its
+    // stacker.yml instead (`internal`, see `contract_source`).
+    let marketplace = db::marketplace::get_by_slug_with_latest(pool, &form.stack).await;
+    let marketplace_version = marketplace
+        .as_ref()
+        .ok()
+        .and_then(|(_, version)| version.as_ref().map(|v| v.version.clone()));
+    let (version, contract) = match contract_source(form.internal.as_ref(), marketplace_version)
+        .map_err(|e| JsonResponse::<()>::build().conflict(e))?
+    {
+        Some(internal) => internal,
+        None => {
+            let (template, version) = marketplace
+                .map_err(|_| JsonResponse::not_found("no approved template with this slug"))?;
+            let version = version.map(|v| v.version).ok_or_else(|| {
+                JsonResponse::<()>::build().conflict("the template has no version")
+            })?;
+            let contract = db::marketplace::get_config_contract(pool, template.id)
+                .await
+                .map_err(JsonResponse::internal_server_error)?;
+            (version, contract)
+        }
+    };
     if contract.is_null() {
         return Err(JsonResponse::<()>::build()
             .conflict("the template declares no config_contract; nothing would be sanitized"));
@@ -424,4 +492,83 @@ pub async fn promote_handler(
             "stable": state.stable,
         }))
         .ok("OK"))
+}
+
+#[cfg(test)]
+mod internal_contract_tests {
+    use super::*;
+
+    /// The contract `stacker.daemon.yml` (previews) declares, as JSON.
+    fn daemon_contract() -> serde_json::Value {
+        serde_json::json!({
+            "services": {"app": {"fields": {"DAEMON_AUTH_TOKEN": {"mutability": "provided"}}}}
+        })
+    }
+
+    fn internal(version: &str) -> InternalStack {
+        InternalStack {
+            version: version.to_string(),
+            config_contract: daemon_contract(),
+        }
+    }
+
+    #[test]
+    fn without_internal_the_marketplace_stays_the_source() {
+        assert_eq!(contract_source(None, Some("1.0".into())).unwrap(), None);
+        assert_eq!(contract_source(None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn an_internal_stack_brings_its_own_version_and_contract() {
+        let (version, contract) = contract_source(Some(&internal(" v3 ")), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(version, "v3");
+        assert_eq!(contract, daemon_contract());
+    }
+
+    #[test]
+    fn a_sold_template_cannot_be_overridden() {
+        let err = contract_source(Some(&internal("v3")), Some("2.1".into())).unwrap_err();
+        assert!(err.contains("authoritative"), "{err}");
+    }
+
+    #[test]
+    fn internal_versions_are_validated() {
+        for bad in ["", "   ", "v 1", "v1;rm", &"x".repeat(65)] {
+            assert!(
+                contract_source(Some(&internal(bad)), None).is_err(),
+                "{bad:?}"
+            );
+        }
+        for good in ["v1", "1.2.3", "preview-base_v4"] {
+            assert!(
+                contract_source(Some(&internal(good)), None).is_ok(),
+                "{good}"
+            );
+        }
+    }
+
+    /// The previews contract passes the same checks the bake applies to a
+    /// marketplace contract: it parses, and `provided` counts as protected,
+    /// so the bake sanitizes DAEMON_AUTH_TOKEN instead of refusing.
+    #[test]
+    fn the_previews_daemon_contract_is_usable_for_a_bake() {
+        let contract = daemon_contract();
+        let _: crate::cli::config_parser::ConfigContract =
+            serde_json::from_value(contract.clone()).expect("parses as ConfigContract");
+        let protected = crate::helpers::bake_finalize::protected_keys_from_contract(&contract);
+        assert!(protected.contains("DAEMON_AUTH_TOKEN"), "{protected:?}");
+        crate::helpers::bake_finalize::check_contract_usable(&protected, false)
+            .expect("a provided field makes the contract usable");
+    }
+
+    #[test]
+    fn requests_without_internal_still_parse() {
+        let req: BakeRequest = serde_json::from_value(serde_json::json!({
+            "deployment_id": 1, "stack": "s", "health_url": "http://1.2.3.4/health"
+        }))
+        .unwrap();
+        assert!(req.internal.is_none());
+    }
 }
