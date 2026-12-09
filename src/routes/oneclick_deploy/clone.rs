@@ -98,6 +98,7 @@ pub async fn clone_server(
     form: web::Json<CloneRequest>,
     pg_pool: Data<PgPool>,
     user_service: Data<Arc<dyn UserServiceConnector>>,
+    vault_client: Data<VaultClient>,
 ) -> impl Responder {
     tracing::debug!(
         user_id = %user.id,
@@ -661,11 +662,43 @@ pub async fn clone_server(
         ..Default::default()
     };
 
-    if let Err(err) = crate::db::server::insert(&pg_pool, server_model).await {
-        tracing::warn!(
-            error = %err,
-            "failed to register server in inventory — secrets and agent features may not work"
-        );
+    match crate::db::server::insert(&pg_pool, server_model).await {
+        Ok(server) => {
+            // Keep the clone's key where every other server's key lives, so
+            // `stacker ssh-key`, backups and validation work for clones too.
+            // Without this the row said key_status=active with no Vault path,
+            // and `ssh-key show` blamed a Vault outage that never happened.
+            if let Some(vault_path) = store_clone_ssh_key(
+                vault_client.get_ref(),
+                &user.id,
+                server.id,
+                &public_key,
+                &private_key,
+            )
+            .await
+            {
+                if let Err(err) = crate::db::server::update_ssh_key_status(
+                    &pg_pool,
+                    server.id,
+                    Some(vault_path),
+                    "active",
+                )
+                .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        server_id = server.id,
+                        "clone ssh key stored in Vault, but the server row was not updated"
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to register server in inventory — secrets and agent features may not work"
+            );
+        }
     }
 
     // Create a cloud firewall and attach it to the server so the app is
@@ -703,6 +736,33 @@ pub async fn clone_server(
         ssh_private_key: private_key,
         authorization_id: None,
     })
+}
+
+/// Store a cloned server's SSH keypair in Vault (`users/{user}/ssh_keys/{server}`,
+/// the path every server key uses). Returns the Vault path, or `None` when
+/// Vault refused: the clone still succeeds - the caller already receives the
+/// private key in the response - and the row keeps no Vault path.
+async fn store_clone_ssh_key(
+    vault: &VaultClient,
+    user_id: &str,
+    server_id: i32,
+    public_key: &str,
+    private_key: &str,
+) -> Option<String> {
+    match vault
+        .store_ssh_key(user_id, server_id, public_key, private_key)
+        .await
+    {
+        Ok(path) => Some(path),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                server_id,
+                "could not store the clone's SSH key in Vault; only the caller holds it"
+            );
+            None
+        }
+    }
 }
 
 /// Whether a Quick Deploy may start, and at what rate its Managed server is
@@ -1167,6 +1227,61 @@ mod tests {
         })
     }
 
+    fn test_vault_settings(address: &str) -> crate::configuration::VaultSettings {
+        crate::configuration::VaultSettings {
+            address: address.to_string(),
+            token: "dev-token".to_string(),
+            agent_path_prefix: "agent".to_string(),
+            api_prefix: "v1".to_string(),
+            ssh_key_path_prefix: None,
+            client_cert: None,
+            client_key: None,
+            ca_cert: None,
+        }
+    }
+
+    #[actix_web::test]
+    async fn the_clone_key_is_stored_in_vault_under_the_server_path() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let vault = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/v1/secret/.*/user-7/ssh_keys/970$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&vault)
+            .await;
+        let client = VaultClient::new(&test_vault_settings(&vault.uri()));
+
+        let path = store_clone_ssh_key(&client, "user-7", 970, "test-public-key", "PRIV")
+            .await
+            .expect("stored");
+        assert!(path.ends_with("/user-7/ssh_keys/970"), "{path}");
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&vault.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(body["public_key"], "test-public-key");
+        assert_eq!(body["server_id"], 970);
+    }
+
+    #[actix_web::test]
+    async fn a_vault_failure_does_not_fail_the_clone() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let vault = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&vault)
+            .await;
+        let client = VaultClient::new(&test_vault_settings(&vault.uri()));
+        assert_eq!(
+            store_clone_ssh_key(&client, "user-7", 970, "pub", "priv").await,
+            None
+        );
+    }
+
     async fn call_clone(user: Arc<User>) -> actix_web::http::StatusCode {
         let pg_pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://postgres:postgres@localhost/stacker_test")
@@ -1178,6 +1293,9 @@ mod tests {
             actix_web::App::new()
                 .app_data(web::Data::new(pg_pool))
                 .app_data(web::Data::new(user_service))
+                .app_data(web::Data::new(VaultClient::new(&test_vault_settings(
+                    "http://127.0.0.1:1",
+                ))))
                 .service(clone_server),
         )
         .await;
