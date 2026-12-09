@@ -222,6 +222,15 @@ pub fn env_scan_warning(
 /// `~/.docker/config.json`, which holds base64 registry credentials whenever the
 /// build performed a `docker login`.
 ///
+/// **The build box's status-panel agent.** The agent runs on the build box as a
+/// platform service and is kept in the image, but its identity is the build
+/// box's: the mTLS client certificate and key it uses to reach Vault
+/// (`/home/trydirect/.vault/certs/client.*`, written by the tfa `statuspanel`
+/// role) and a self-registration file, if one was saved. Left in place, every
+/// buyer's disk carries the build box's Vault client credential. The CA
+/// certificate is public and stays. A clone's agent gets its own identity at
+/// first boot, never the build box's.
+///
 /// `/etc/stacker/env` is deliberately absent from this list: cloud-init
 /// overwrites it wholesale on the buyer's first boot (see `helpers::cloud_init`),
 /// and the co-located `.env` is cleared separately by [`scrub_env_file`].
@@ -236,6 +245,10 @@ pub fn identity_reset_commands() -> Vec<String> {
         "rm -f /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys".to_string(),
         "rm -f /root/.ssh/id_* /home/*/.ssh/id_*".to_string(),
         "rm -f /root/.ssh/known_hosts /home/*/.ssh/known_hosts".to_string(),
+        // The build box's status-panel agent identity (see above).
+        "rm -f /home/trydirect/.vault/certs/client.crt /home/trydirect/.vault/certs/client.key"
+            .to_string(),
+        "rm -f /etc/status-panel/registration.json".to_string(),
         // Registry credentials left by a `docker login` during the build.
         "rm -f /root/.docker/config.json /home/*/.docker/config.json".to_string(),
         // Traces of the build itself.
@@ -1306,6 +1319,30 @@ mod tests {
         assert!(
             cmds.contains("known_hosts"),
             "known_hosts is author-specific: {cmds}"
+        );
+    }
+
+    /// The status-panel agent is kept in the image as a platform service, but
+    /// its Vault client credential and registration belong to the build box:
+    /// every buyer's disk would otherwise carry them.
+    #[test]
+    fn identity_reset_removes_the_build_box_agent_identity() {
+        let cmds = identity_reset_commands().join(" ; ");
+        assert!(
+            cmds.contains("/home/trydirect/.vault/certs/client.key"),
+            "agent mTLS key: {cmds}"
+        );
+        assert!(
+            cmds.contains("/home/trydirect/.vault/certs/client.crt"),
+            "agent mTLS certificate: {cmds}"
+        );
+        assert!(
+            cmds.contains("/etc/status-panel/registration.json"),
+            "agent registration: {cmds}"
+        );
+        assert!(
+            !cmds.contains("ca.crt"),
+            "the public CA certificate stays: {cmds}"
         );
     }
 
