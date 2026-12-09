@@ -15,6 +15,6 @@ pub mod detect;
 pub mod plan;
 
 pub use detect::{
-    detect, Confidence, Detection, FileSource, Framework, Kind, MemSource, PackageManager,
+    detect, Confidence, Detection, FileSource, Framework, FsSource, Kind, MemSource, PackageManager,
 };
 pub use plan::{node_image_tag, plan, BuildPlan, DOCKERIGNORE};
