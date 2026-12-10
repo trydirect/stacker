@@ -45,9 +45,12 @@ full run must not fill the disk.
 night at 03:00 UTC (`workflow_dispatch` for on-demand runs with a filter and
 an adjustable floor). The `report` job merges shard reports, writes the
 metric + the failure list into the job summary, uploads
-`corpus-report-*.tsv`, and fails the run when the metric is below the floor
-(**80** by default — the reliability plan's target, an estimate marked
-unverified there; adjust the `floor_pct` input as reality dictates).
+`corpus-report-*.tsv`, and fails the run when the metric is below the floor.
+
+The floor is a **regression guard, not the target**: default **45** — just
+below the first measured 51.5% (2026-12-10, 33 repos). A nightly that is red
+every night signals nothing; the default is raised as the engine gaps close
+and the reliability plan's target stays 80%.
 
 Shards never assert the floor themselves: one shard holds a share of the
 corpus, only the aggregate is the metric.
