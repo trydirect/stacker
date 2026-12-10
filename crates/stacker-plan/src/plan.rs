@@ -121,8 +121,13 @@ fn static_dockerfile() -> String {
 }
 
 /// Python: a slim image, dependencies installed by the detected package
-/// manager, and a server bound to `0.0.0.0:$PORT` - a server listening on
-/// 127.0.0.1 (gunicorn's default) is unreachable from outside the container.
+/// manager, and a server bound to `0.0.0.0:$PORT` explicitly. The explicit
+/// bind is required for uvicorn (verified 2026-12-10 in a container of the
+/// generated plan: `uvicorn main:app` without `--host` listens on 127.0.0.1
+/// and the published port cannot reach it, curl exit 56) and belt-and-braces
+/// for gunicorn (gunicorn 27 binds `0.0.0.0:$PORT` when the image's `PORT`
+/// is set - `gunicorn --print-config`, `env -u PORT` flips it to 127.0.0.1 -
+/// but the plan must not rely on one version's env behavior).
 /// `PORT` lives in the image env, so a `Procfile` command referencing `$PORT`
 /// works unchanged. Returns the Dockerfile and the port to publish.
 fn python_dockerfile(d: &Detection) -> (String, u16) {
