@@ -106,7 +106,7 @@ jobs:
           floor = float(os.environ["FLOOR"])
 
           summary = [
-              f"## Corpus: {len(up)}/{len(rows)} came up without edits ({metric:.1}%)",
+              f"## Corpus: {len(up)}/{len(rows)} came up without edits ({metric:.1f}%)",
               "",
               f"Floor: {floor}% - " + ("OK" if metric >= floor else "BELOW THE FLOOR"),
               "",
