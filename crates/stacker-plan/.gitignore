@@ -1,0 +1,3 @@
+# Local corpus runs write their report next to the package (CI sets its own
+# CORPUS_RESULTS path); never commit a run's output.
+corpus-results*.tsv
