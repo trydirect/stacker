@@ -231,6 +231,19 @@ pub fn env_scan_warning(
 /// certificate is public and stays. A clone's agent gets its own identity at
 /// first boot, never the build box's.
 ///
+/// The same role writes the agent's
+/// `/home/trydirect/statuspanel/.env`, which holds six values that belong to
+/// the build box: `AGENT_ID`, `AGENT_TOKEN`, `DEPLOYMENT_HASH`,
+/// `STACKER_SERVER_ID` (its identity), `VAULT_TOKEN` (Vault access) and
+/// `STATUS_PANEL_PASSWORD` (the panel's admin password — identical on every
+/// clone otherwise). Those values are **blanked**, and the keys and every
+/// other line survive: the file also carries the panel's ordinary settings
+/// (addresses, timeouts, paths). The file itself is kept — a clone's
+/// bootstrap (`helpers::clone_agent`) writes the clone's own identity into it.
+/// Whether the build box's `AGENT_TOKEN` / `VAULT_TOKEN` need revoking is an
+/// operator decision (config `SECURITY-ISSUES.md`); this step only stops the
+/// next clone from inheriting them.
+///
 /// `/etc/stacker/env` is deliberately absent from this list: cloud-init
 /// overwrites it wholesale on the buyer's first boot (see `helpers::cloud_init`),
 /// and the co-located `.env` is cleared separately by [`scrub_env_file`].
@@ -249,6 +262,12 @@ pub fn identity_reset_commands() -> Vec<String> {
         "rm -f /home/trydirect/.vault/certs/client.crt /home/trydirect/.vault/certs/client.key"
             .to_string(),
         "rm -f /etc/status-panel/registration.json".to_string(),
+        // The identity and credentials baked into the agent's .env (see
+        // above): blank the six values, keep the keys and the file.
+        "test ! -f /home/trydirect/statuspanel/.env || sed -i -E \
+         's/^(AGENT_ID|AGENT_TOKEN|DEPLOYMENT_HASH|STACKER_SERVER_ID|VAULT_TOKEN|STATUS_PANEL_PASSWORD)=.*/\\1=/' \
+         /home/trydirect/statuspanel/.env"
+            .to_string(),
         // Registry credentials left by a `docker login` during the build.
         "rm -f /root/.docker/config.json /home/*/.docker/config.json".to_string(),
         // Traces of the build itself.
@@ -1434,6 +1453,33 @@ mod tests {
         assert!(
             !cmds.contains("ca.crt"),
             "the public CA certificate stays: {cmds}"
+        );
+    }
+
+    /// The agent's `.env` holds the build box's identity and credentials:
+    /// the six values are blanked, the keys and the file are kept (the panel's
+    /// ordinary settings live there too), and a clone's bootstrap writes its
+    /// own identity into the same file later.
+    #[test]
+    fn identity_reset_blanks_the_statuspanel_env_identity_values() {
+        let cmds = identity_reset_commands().join(" ; ");
+        assert!(
+            cmds.contains("/home/trydirect/statuspanel/.env"),
+            "the agent .env is not sanitized: {cmds}"
+        );
+        for key in [
+            "AGENT_ID",
+            "AGENT_TOKEN",
+            "DEPLOYMENT_HASH",
+            "STACKER_SERVER_ID",
+            "VAULT_TOKEN",
+            "STATUS_PANEL_PASSWORD",
+        ] {
+            assert!(cmds.contains(key), "{key} is not blanked: {cmds}");
+        }
+        assert!(
+            !cmds.contains("rm -f /home/trydirect/statuspanel/.env"),
+            "the .env must be kept, only its values blanked: {cmds}"
         );
     }
 

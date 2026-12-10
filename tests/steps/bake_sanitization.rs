@@ -312,6 +312,25 @@ async fn then_commands_remove(world: &mut StepWorld, path: String) {
     );
 }
 
+#[then(regex = r#"^the commands blank the values of "([^"]*)"$"#)]
+async fn then_commands_blank(world: &mut StepWorld, keys_csv: String) {
+    for key in keys_csv.split(',').map(|key| key.trim()) {
+        assert!(
+            world.bake.identity_commands.contains(key),
+            "expected `{key}` to be blanked; commands: {}",
+            world.bake.identity_commands
+        );
+    }
+    assert!(
+        !world
+            .bake
+            .identity_commands
+            .contains("rm -f /home/trydirect/statuspanel/.env"),
+        "the agent .env must be kept, only its values blanked: {}",
+        world.bake.identity_commands
+    );
+}
+
 // ─── a bake that cannot sanitize ─────────────────────────────────
 
 #[given(regex = r#"^unsanitized snapshots are explicitly allowed$"#)]

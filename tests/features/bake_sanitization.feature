@@ -201,6 +201,10 @@ Feature: Bake-time sanitization of a build box
       When the identity reset commands are built
       Then the commands remove "/root/.docker/config.json"
 
+    Scenario: The build box's agent identity is blanked in the agent .env
+      When the identity reset commands are built
+      Then the commands blank the values of "AGENT_ID,AGENT_TOKEN,DEPLOYMENT_HASH,STACKER_SERVER_ID,VAULT_TOKEN,STATUS_PANEL_PASSWORD"
+
     Scenario: Machine identity is still stripped
       When the identity reset commands are built
       Then the commands remove "/etc/ssh/ssh_host_*"
