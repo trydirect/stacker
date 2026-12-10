@@ -40,6 +40,7 @@ pub mod bake;
 pub mod bake_finalize;
 pub mod bake_job;
 pub mod bake_registry;
+pub mod clone_agent;
 pub mod cloud_init;
 pub mod compose_yaml;
 pub mod field_policy_backfill;

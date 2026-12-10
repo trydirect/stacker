@@ -1,4 +1,5 @@
 pub mod agent_dispatcher;
+pub mod agent_registration;
 pub mod agent_sweeper;
 pub mod agent_token;
 pub mod backup;

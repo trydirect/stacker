@@ -232,6 +232,21 @@ mod tests {
         assert_eq!(render_user_data(&sample()), render_user_data(&sample()));
     }
 
+    /// The clone's agent credentials are delivered over SSH after boot, never
+    /// through user-data (config SECURITY-ISSUES.md S4: Hetzner serves
+    /// user-data to anything inside the VM). Pin that the rendered document
+    /// carries no agent identity whatever the input.
+    #[test]
+    fn user_data_carries_no_agent_identity() {
+        let mut cfg = sample();
+        cfg.regen
+            .push(("APP_SECRET".to_string(), "openssl rand -hex 32".to_string()));
+        let out = render_user_data(&cfg);
+        for key in ["AGENT_TOKEN", "AGENT_ID", "DEPLOYMENT_HASH", "VAULT_TOKEN"] {
+            assert!(!out.contains(key), "user-data leaked {key}: {out}");
+        }
+    }
+
     #[test]
     fn env_file_is_sorted_and_newline_terminated() {
         let mut env = BTreeMap::new();

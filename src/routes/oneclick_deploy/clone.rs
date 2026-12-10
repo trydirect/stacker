@@ -767,8 +767,10 @@ pub async fn clone_server(
         ..Default::default()
     };
 
+    let mut bootstrap_server_id: Option<i32> = None;
     match crate::db::server::insert(&pg_pool, server_model).await {
         Ok(server) => {
+            bootstrap_server_id = Some(server.id);
             // Keep the clone's key where every other server's key lives, so
             // `stacker ssh-key`, backups and validation work for clones too.
             // Without this the row said key_status=active with no Vault path,
@@ -821,6 +823,34 @@ pub async fn clone_server(
         tracing::warn!(
             error = %err,
             "failed to create cloud firewall — ports may be unreachable"
+        );
+    }
+
+    // Register the status-panel agent on the new VM in the background: the
+    // buyer's response must not wait for SSH and the agent's first boot
+    // (config SECURITY-ISSUES.md S4 - the clone's credentials are delivered
+    // over SSH after boot, never through user-data). The task takes the SSH
+    // key from Vault, where `store_clone_ssh_key` put it above; if it is not
+    // there the task ends with "агент: нет ключа" on the deployment record.
+    if let (Some(server_row_id), Some(host)) =
+        (bootstrap_server_id, provisioned.public_ipv4.clone())
+    {
+        crate::helpers::clone_agent::spawn_clone_agent_bootstrap(
+            crate::helpers::clone_agent::CloneAgentBootstrap {
+                pg_pool: pg_pool.get_ref().clone(),
+                vault: vault_client.clone().into_inner(),
+                user_id: user.id.clone(),
+                server_id: server_row_id,
+                host,
+                deployment_hash: deployment_hash.clone(),
+            },
+        );
+    } else {
+        tracing::warn!(
+            deployment_hash = %deployment_hash,
+            server_row_saved = bootstrap_server_id.is_some(),
+            has_public_ipv4 = provisioned.public_ipv4.is_some(),
+            "clone agent bootstrap not started"
         );
     }
 
