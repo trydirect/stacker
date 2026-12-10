@@ -509,6 +509,7 @@ mod tests {
             project_name: Some("demo".to_string()),
             stacker_email: Some("owner@example.com".to_string()),
             deployed_at: Utc::now().to_rfc3339(),
+            progress: None,
         }
         .save(dir.path())
         .unwrap();

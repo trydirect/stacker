@@ -470,7 +470,7 @@ impl CallableTrait for MarketplaceInstallCommand {
                      be used inside an existing project directory.\n\n\
                      To extend your current project, use:\n  \
                      stacker service add <service>\n  \
-                     stacker agent deploy-app <stack_code>\n\n\
+                     stacker agent deploy <stack_code>\n\n\
                      To create a new project, run 'stacker install' in an empty directory."
                         .to_string(),
                 )));
@@ -722,6 +722,7 @@ impl CallableTrait for MarketplaceInstallCommand {
                     project_name: Some(response.project.name.clone()),
                     stacker_email: None,
                     deployed_at: chrono::Utc::now().to_rfc3339(),
+                    progress: None,
                 };
                 let _ = lock.save(project_dir);
 

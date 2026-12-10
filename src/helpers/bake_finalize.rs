@@ -222,6 +222,15 @@ pub fn env_scan_warning(
 /// `~/.docker/config.json`, which holds base64 registry credentials whenever the
 /// build performed a `docker login`.
 ///
+/// **The build box's status-panel agent.** The agent runs on the build box as a
+/// platform service and is kept in the image, but its identity is the build
+/// box's: the mTLS client certificate and key it uses to reach Vault
+/// (`/home/trydirect/.vault/certs/client.*`, written by the tfa `statuspanel`
+/// role) and a self-registration file, if one was saved. Left in place, every
+/// buyer's disk carries the build box's Vault client credential. The CA
+/// certificate is public and stays. A clone's agent gets its own identity at
+/// first boot, never the build box's.
+///
 /// `/etc/stacker/env` is deliberately absent from this list: cloud-init
 /// overwrites it wholesale on the buyer's first boot (see `helpers::cloud_init`),
 /// and the co-located `.env` is cleared separately by [`scrub_env_file`].
@@ -236,6 +245,10 @@ pub fn identity_reset_commands() -> Vec<String> {
         "rm -f /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys".to_string(),
         "rm -f /root/.ssh/id_* /home/*/.ssh/id_*".to_string(),
         "rm -f /root/.ssh/known_hosts /home/*/.ssh/known_hosts".to_string(),
+        // The build box's status-panel agent identity (see above).
+        "rm -f /home/trydirect/.vault/certs/client.crt /home/trydirect/.vault/certs/client.key"
+            .to_string(),
+        "rm -f /etc/status-panel/registration.json".to_string(),
         // Registry credentials left by a `docker login` during the build.
         "rm -f /root/.docker/config.json /home/*/.docker/config.json".to_string(),
         // Traces of the build itself.
@@ -551,11 +564,60 @@ pub async fn finalize_build_box(
             done.push(FinalizeStage::ClearEnv);
         }
 
-        // 7. Strip machine identity last.
+        // 7. Install the unit a clone's first boot restarts (cloud_init.rs).
+        //    The deploy does not reliably ship it (the tfa role only runs
+        //    when the install service passes its tag, and it does not), and
+        //    without it a clone boots with the stack stopped: step 2 tore it
+        //    down and nothing brings it back.
+        if !run(COMPOSE_UNIT_PRECHECK.to_string())
+            .await
+            .map_err(|e| fail("boot unit", e))?
+            .trim()
+            .is_empty()
+        {
+            return Err(BakeError::Finalize(
+                "boot unit: /usr/bin/docker with the compose plugin is required on the build \
+                 box (the unit runs `/usr/bin/docker compose up`)"
+                    .to_string(),
+            ));
+        }
+        write_remote_file(
+            &run,
+            COMPOSE_UNIT_PATH,
+            &compose_unit_file(&ctx.project_dir),
+        )
+        .await
+        .map_err(|e| fail("boot unit", e))?;
+        for cmd in compose_unit_enable_commands() {
+            run(cmd).await.map_err(|e| fail("boot unit", e))?;
+        }
+        let enabled = run(format!("systemctl is-enabled {COMPOSE_UNIT_NAME} || true"))
+            .await
+            .map_err(|e| fail("boot unit", e))?;
+        if enabled.trim() != "enabled" {
+            return Err(BakeError::Finalize(format!(
+                "boot unit: {COMPOSE_UNIT_NAME} is `{}` after enabling it, so a clone would \
+                 boot with the stack stopped",
+                enabled.trim()
+            )));
+        }
+        done.push(FinalizeStage::BootUnit);
+
+        // 8. Strip machine identity last.
         for cmd in identity_reset_commands() {
             run(cmd).await.map_err(|e| fail("identity reset", e))?;
         }
         done.push(FinalizeStage::StripIdentity);
+
+        // 9. Flush to disk. The snapshot follows within seconds and images a
+        //    running disk, so it holds what a power cut would leave: ext4
+        //    writes file contents back seconds after the call that wrote them.
+        //    Without this, the boot unit written in step 7 reached the image
+        //    as an empty file, which systemd treats as masked (preview-base
+        //    v4, 2026-12-10), and the clone booted with the stack stopped.
+        for cmd in flush_commands() {
+            run(cmd).await.map_err(|e| fail("flush to disk", e))?;
+        }
 
         Ok(FinalizeOutcome { required_env_keys })
     }
@@ -569,6 +631,12 @@ pub async fn finalize_build_box(
         }
         other => other,
     })
+}
+
+/// The last commands of finalize: write everything back to disk before the
+/// snapshot. `sync` waits until dirty pages of every filesystem are written.
+pub fn flush_commands() -> Vec<String> {
+    vec!["sync".to_string()]
 }
 
 /// A step of [`finalize_build_box`], in the order they run.
@@ -585,6 +653,8 @@ pub enum FinalizeStage {
     RewriteCompose,
     /// Write the cleared `.env` back.
     ClearEnv,
+    /// Install and enable the unit that starts the stack on a clone's boot.
+    BootUnit,
     /// Remove machine identity and the author's access.
     StripIdentity,
 }
@@ -596,6 +666,7 @@ impl FinalizeStage {
             FinalizeStage::Teardown => "stopped the stack and dropped its data volumes",
             FinalizeStage::RewriteCompose => "rewrote the compose file",
             FinalizeStage::ClearEnv => "cleared the .env",
+            FinalizeStage::BootUnit => "installed and enabled the boot unit",
             FinalizeStage::StripIdentity => "stripped machine identity and the author's access",
         }
     }
@@ -653,6 +724,55 @@ pub fn recovery_advice(completed: &[FinalizeStage]) -> String {
     }
 
     lines.join("\n")
+}
+
+/// The unit a clone's cloud-init restarts after writing `/etc/stacker/env`
+/// (`cloud_init.rs`, `regen_runcmds`). The name is the boot contract.
+pub const COMPOSE_UNIT_NAME: &str = "stacker-compose.service";
+const COMPOSE_UNIT_PATH: &str = "/etc/systemd/system/stacker-compose.service";
+/// Prints nothing when the unit's ExecStart can run on this box.
+const COMPOSE_UNIT_PRECHECK: &str =
+    "test -x /usr/bin/docker && /usr/bin/docker compose version >/dev/null 2>&1 || echo missing";
+
+/// The boot unit for the stack in `project_dir`. Same shape as tfa's
+/// `roles/stacker_compose_unit` template: copy the buyer's env into the
+/// compose's `.env`, then `docker compose up -d`.
+///
+/// The env copy is what puts the buyer's values into the stack: Compose reads
+/// `./.env`, cloud-init writes only `/etc/stacker/env`. Enabled, not started:
+/// the stack was just torn down for the snapshot and must stay down.
+pub fn compose_unit_file(project_dir: &str) -> String {
+    format!(
+        "# Installed by the Stacker bake (bake_finalize.rs). Do not edit on the host.\n\
+         # A clone's cloud-init writes /etc/stacker/env, then restarts this unit.\n\
+         [Unit]\n\
+         Description=Stacker baked application stack (docker compose)\n\
+         Requires=docker.service\n\
+         After=docker.service network-online.target\n\
+         Wants=network-online.target\n\
+         ConditionPathIsDirectory={project_dir}\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         RemainAfterExit=yes\n\
+         WorkingDirectory={project_dir}\n\
+         ExecStartPre=/bin/sh -c 'test -f /etc/stacker/env && install -o root -g root -m 0600 /etc/stacker/env ./.env || true'\n\
+         ExecStart=/usr/bin/docker compose up -d --remove-orphans\n\
+         ExecStop=/usr/bin/docker compose down\n\
+         TimeoutStartSec=0\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+/// Make the written unit known to systemd and start it on every boot.
+pub fn compose_unit_enable_commands() -> Vec<String> {
+    vec![
+        format!("chmod 0644 {COMPOSE_UNIT_PATH}"),
+        "systemctl daemon-reload".to_string(),
+        format!("systemctl enable {COMPOSE_UNIT_NAME}"),
+    ]
 }
 
 /// A command shortened for an error message. A file write carries the file's
@@ -1309,6 +1429,30 @@ mod tests {
         );
     }
 
+    /// The status-panel agent is kept in the image as a platform service, but
+    /// its Vault client credential and registration belong to the build box:
+    /// every buyer's disk would otherwise carry them.
+    #[test]
+    fn identity_reset_removes_the_build_box_agent_identity() {
+        let cmds = identity_reset_commands().join(" ; ");
+        assert!(
+            cmds.contains("/home/trydirect/.vault/certs/client.key"),
+            "agent mTLS key: {cmds}"
+        );
+        assert!(
+            cmds.contains("/home/trydirect/.vault/certs/client.crt"),
+            "agent mTLS certificate: {cmds}"
+        );
+        assert!(
+            cmds.contains("/etc/status-panel/registration.json"),
+            "agent registration: {cmds}"
+        );
+        assert!(
+            !cmds.contains("ca.crt"),
+            "the public CA certificate stays: {cmds}"
+        );
+    }
+
     #[test]
     fn identity_reset_covers_host_keys_machine_id_and_cloud_init() {
         let cmds = identity_reset_commands().join(" ; ");
@@ -1430,5 +1574,64 @@ mod tests {
         let empty = crate::cli::config_parser::ConfigContract::default();
         assert!(volumes_to_keep(&empty).is_empty());
         assert!(check_volume_declarations(&empty).is_ok());
+    }
+
+    #[test]
+    fn the_boot_unit_runs_the_baked_stack_with_the_buyers_env() {
+        let unit = compose_unit_file("/home/trydirect/project");
+        assert!(
+            unit.contains("WorkingDirectory=/home/trydirect/project\n"),
+            "{unit}"
+        );
+        assert!(unit.contains("ConditionPathIsDirectory=/home/trydirect/project\n"));
+        // The buyer's values reach Compose only through ./.env.
+        assert!(
+            unit.contains("install -o root -g root -m 0600 /etc/stacker/env ./.env"),
+            "{unit}"
+        );
+        assert!(unit.contains("ExecStart=/usr/bin/docker compose up -d --remove-orphans\n"));
+        assert!(unit.contains("WantedBy=multi-user.target"));
+    }
+
+    /// The unit lands where the deploy put the stack, not at a default path:
+    /// a CLI deploy uses /home/trydirect/<identity>.
+    #[test]
+    fn the_boot_unit_follows_the_project_dir() {
+        let unit = compose_unit_file("/home/trydirect/preview-daemon");
+        assert!(unit.contains("WorkingDirectory=/home/trydirect/preview-daemon\n"));
+        assert!(!unit.contains("/home/trydirect/project"));
+    }
+
+    /// Enabled for boot, never started: the stack was just torn down for the
+    /// snapshot.
+    #[test]
+    fn the_boot_unit_is_enabled_not_started() {
+        let cmds = compose_unit_enable_commands();
+        assert!(cmds.contains(&"systemctl daemon-reload".to_string()));
+        assert!(cmds.contains(&format!("systemctl enable {COMPOSE_UNIT_NAME}")));
+        assert!(cmds
+            .iter()
+            .all(|c| !c.contains("--now") && !c.contains("start") && !c.contains("restart")));
+    }
+
+    #[test]
+    fn a_failure_after_the_boot_unit_says_so() {
+        let advice = recovery_advice(&[
+            FinalizeStage::Read,
+            FinalizeStage::Teardown,
+            FinalizeStage::BootUnit,
+        ]);
+        assert!(
+            advice.contains("installed and enabled the boot unit"),
+            "{advice}"
+        );
+        assert!(advice.contains("Deploy a fresh build box"), "{advice}");
+    }
+
+    /// Finalize ends by flushing: a boot unit written seconds before the
+    /// snapshot reached preview-base v4 as an empty (masked) file.
+    #[test]
+    fn finalize_flushes_the_disk_before_the_snapshot() {
+        assert_eq!(flush_commands(), vec!["sync".to_string()]);
     }
 }

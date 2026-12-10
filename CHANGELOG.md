@@ -4,7 +4,70 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-<!-- next release notes go here -->
+### Fixed — a baked snapshot starts its stack on a clone's first boot
+
+- The bake now installs and enables `stacker-compose.service` on the build
+  box before the snapshot (finalize step "boot unit"), with its working
+  directory set to where the deploy put the stack. A clone's cloud-init
+  restarts that unit to copy `/etc/stacker/env` into the compose's `.env` and
+  run `docker compose up -d`. Before, the unit came only from an Ansible role
+  the install flow did not run, so a clone booted with the stack stopped
+  (the bake tears it down) while the bake reported success.
+- The bake fails before the snapshot when the unit cannot be enabled or the
+  box has no `/usr/bin/docker` with the compose plugin.
+- Finalize ends with `sync`. The snapshot images the running disk seconds
+  later, and without a flush the freshly written unit reached the image as an
+  empty file, which systemd treats as masked.
+
+### Added — Deploy pipeline step selection: `--only` / `--from`
+
+- `stacker deploy --only <step>` runs a single pipeline step — `validate`,
+  `generate`, `pre-build`, `deploy` or `post-deploy` — instead of the full
+  deploy; `stacker deploy --from <step>` runs from that step through the end
+  of the pipeline (`prebuild`/`postdeploy` spellings are accepted).
+  `--only-step` is a visible alias of `--only`.
+- A failed deploy prints its own resume command —
+  `deploy failed at step 'X' — continue with: stacker deploy --from X` —
+  and `stacker status` shows the same line while a step is pending. Step
+  progress is keyed on the deploy's input fingerprint (stacker.yml, env
+  file, compose file and hooks), not on the per-run deployment hash, so
+  re-running unchanged inputs resumes instead of starting over.
+
+### Added — `stacker apps` and `stacker services`: the deployment's own inventory
+
+- `stacker apps` (alias `list-apps`) lists the apps of the deployment — the
+  same list the `stacker agent add`/`update` guards check. Remote stacks
+  read the agent snapshot; a local stack falls back to its compose
+  services.
+- `stacker services` (alias `list-services`) lists the docker services of
+  the deployment with container state — including stopped and
+  not-created ones.
+- Inventory ("what is in my stack") is now distinct from the catalogs of
+  what can be added: `stacker templates` (alias `catalog`) lists
+  marketplace application templates, `stacker service list` lists service
+  templates.
+
+### Added — `stacker agent add`, `update`, `deploy`: verb triad for apps
+
+- `stacker agent add <app>` adds an app this deployment does not have yet
+  and refuses an existing name (listing the apps it knows).
+- `stacker agent update <app>` updates an app this deployment already has
+  and refuses an unknown name (listing the apps it knows).
+- `stacker agent deploy <app>` is the create-or-update default and the
+  canonical command; `--new-app` keeps its explicit add opt-in.
+
+### Improved — Aliases and naming
+
+- `stacker agent deploy-app` is now a hidden compatibility alias of
+  `stacker agent deploy`.
+- `--env` accepts the visible alias `--environment` everywhere it selects
+  an environment/profile: `deploy`, `sync`, `service deploy`,
+  `secrets push`, `agent deploy|add|update`.
+- `stacker templates` no longer answers to the `apps` alias — that name is
+  the deployment's inventory now (`catalog` remains).
+- Hints that pointed at `stacker agent deploy-app`, or at a
+  `stacker agent apps` command that never existed, now say
+  `stacker agent deploy` and `stacker apps`.
 
 ## [0.3.9] — 2026-11-16
 

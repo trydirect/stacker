@@ -57,6 +57,7 @@ async fn test_deployment_free_template_allowed() {
         seed_jobs: serde_json::json!([]),
         post_deploy_hooks: serde_json::json!([]),
         update_mode_capabilities: None,
+        source_project_id: None,
     };
 
     // Should allow deployment of free template
@@ -110,6 +111,7 @@ async fn test_deployment_plan_requirement_validated() {
         seed_jobs: serde_json::json!([]),
         post_deploy_hooks: serde_json::json!([]),
         update_mode_capabilities: None,
+        source_project_id: None,
     };
 
     // Should allow deployment (mock user has professional plan)
@@ -167,6 +169,7 @@ async fn test_deployment_owned_paid_template_allowed() {
         seed_jobs: serde_json::json!([]),
         post_deploy_hooks: serde_json::json!([]),
         update_mode_capabilities: None,
+        source_project_id: None,
     };
 
     // The validator passes template.id to user_owns_template, but mock checks the string representation
@@ -405,6 +408,7 @@ async fn test_deployment_validation_flow_with_connector() {
         seed_jobs: serde_json::json!([]),
         post_deploy_hooks: serde_json::json!([]),
         update_mode_capabilities: None,
+        source_project_id: None,
     };
 
     let result = validator
@@ -450,6 +454,7 @@ async fn test_deployment_validation_flow_with_connector() {
         seed_jobs: serde_json::json!([]),
         post_deploy_hooks: serde_json::json!([]),
         update_mode_capabilities: None,
+        source_project_id: None,
     };
 
     let result = validator
@@ -576,6 +581,7 @@ async fn test_multiple_deployments_mixed_templates() {
         seed_jobs: serde_json::json!([]),
         post_deploy_hooks: serde_json::json!([]),
         update_mode_capabilities: None,
+        source_project_id: None,
     };
 
     let result = validator
@@ -621,6 +627,7 @@ async fn test_multiple_deployments_mixed_templates() {
         seed_jobs: serde_json::json!([]),
         post_deploy_hooks: serde_json::json!([]),
         update_mode_capabilities: None,
+        source_project_id: None,
     };
 
     let result = validator
@@ -671,6 +678,7 @@ async fn test_multiple_deployments_mixed_templates() {
         seed_jobs: serde_json::json!([]),
         post_deploy_hooks: serde_json::json!([]),
         update_mode_capabilities: None,
+        source_project_id: None,
     };
 
     // The result will depend on whether the validator can verify ownership
@@ -738,6 +746,7 @@ fn test_template_status_values() {
         seed_jobs: serde_json::json!([]),
         post_deploy_hooks: serde_json::json!([]),
         update_mode_capabilities: None,
+        source_project_id: None,
     };
 
     assert_eq!(template.status, "approved");

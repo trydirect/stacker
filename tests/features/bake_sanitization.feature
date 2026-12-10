@@ -284,6 +284,33 @@ Feature: Bake-time sanitization of a build box
       Then the advice mentions "no longer accepts"
       And the advice asks for a fresh build box
 
+    Scenario: A failure after the boot unit still asks for a fresh box
+      Given the finalize completed "read, teardown, boot unit"
+      When the recovery advice is produced
+      Then the advice mentions "boot unit"
+      And the advice asks for a fresh build box
+
+  Rule: a clone starts the baked stack on its first boot
+
+    # The bake tears the stack down before the snapshot. A clone's cloud-init
+    # writes /etc/stacker/env and restarts stacker-compose.service; without
+    # that unit in the image the clone boots with the stack stopped
+    # (preview-base v3, 2026-12-10).
+
+    Scenario: The unit runs the stack where the deploy put it
+      When the boot unit is rendered for "/home/trydirect/preview-daemon"
+      Then the unit runs "/usr/bin/docker compose up -d --remove-orphans" in "/home/trydirect/preview-daemon"
+      And the unit copies "/etc/stacker/env" to the compose's .env before starting
+      And the unit is started at boot
+
+    Scenario: What finalize wrote is on disk before the snapshot
+      # The snapshot images a running disk seconds after finalize. ext4
+      # writes file contents back later than the call that wrote them, so
+      # without a flush the boot unit reached preview-base v4 empty, and
+      # systemd treated it as masked.
+      When the finalize flush commands are produced
+      Then they include "sync"
+
   Rule: values a buyer would silently lose stop the bake
 
     Scenario: A service reading through env_file loses its non-contract values

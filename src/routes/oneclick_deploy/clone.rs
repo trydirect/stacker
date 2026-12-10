@@ -49,6 +49,103 @@ pub struct CloneRequest {
     /// a bake not yet promoted. Buyers omit it and get `latest`/`stable`.
     #[serde(default)]
     pub channel: Option<String>,
+    /// Extra inbound ports on the server's cloud firewall, on top of the
+    /// public 22/80/443 - each open only to the listed sources (for example a
+    /// management port reachable from the caller's control plane alone).
+    /// Validated by [`validate_extra_inbound`] before anything is created.
+    #[serde(default)]
+    pub extra_inbound: Vec<ExtraInbound>,
+}
+
+/// One extra inbound firewall rule (TCP).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExtraInbound {
+    pub port: u16,
+    /// CIDRs allowed to reach `port`. Narrow on purpose: see
+    /// [`validate_extra_inbound`].
+    pub source_ips: Vec<String>,
+}
+
+/// Ports every clone opens to the world.
+const PUBLIC_PORTS: [&str; 3] = ["22", "80", "443"];
+const MAX_EXTRA_INBOUND_RULES: usize = 4;
+const MAX_SOURCES_PER_RULE: usize = 8;
+/// The widest source allowed for an extra port: a host or a small network,
+/// never the internet (an extra port open to the world would be one more
+/// public attack surface nobody reviewed).
+const MIN_IPV4_PREFIX: u8 = 24;
+const MIN_IPV6_PREFIX: u8 = 48;
+
+/// Reject extra inbound rules that would open more than a narrow path.
+pub fn validate_extra_inbound(rules: &[ExtraInbound]) -> Result<(), String> {
+    if rules.len() > MAX_EXTRA_INBOUND_RULES {
+        return Err(format!(
+            "at most {MAX_EXTRA_INBOUND_RULES} extra_inbound rules are allowed"
+        ));
+    }
+    for rule in rules {
+        if rule.port == 0 {
+            return Err("extra_inbound port must be 1-65535".to_string());
+        }
+        if PUBLIC_PORTS.contains(&rule.port.to_string().as_str()) {
+            return Err(format!("port {} is already open on every clone", rule.port));
+        }
+        if rule.source_ips.is_empty() || rule.source_ips.len() > MAX_SOURCES_PER_RULE {
+            return Err(format!(
+                "extra_inbound port {} needs 1-{MAX_SOURCES_PER_RULE} source_ips",
+                rule.port
+            ));
+        }
+        for source in &rule.source_ips {
+            let (addr, prefix) = source
+                .split_once('/')
+                .ok_or_else(|| format!("source '{source}' must be a CIDR (address/prefix)"))?;
+            let addr: std::net::IpAddr = addr
+                .parse()
+                .map_err(|_| format!("source '{source}' is not an IP address"))?;
+            let prefix: u8 = prefix
+                .parse()
+                .map_err(|_| format!("source '{source}' has an invalid prefix"))?;
+            let (min, max) = match addr {
+                std::net::IpAddr::V4(_) => (MIN_IPV4_PREFIX, 32),
+                std::net::IpAddr::V6(_) => (MIN_IPV6_PREFIX, 128),
+            };
+            if prefix > max {
+                return Err(format!("source '{source}' has an invalid prefix"));
+            }
+            if prefix < min {
+                return Err(format!(
+                    "source '{source}' is too wide: extra ports are for specific hosts \
+                     (IPv4 /{MIN_IPV4_PREFIX} or narrower, IPv6 /{MIN_IPV6_PREFIX} or narrower)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The clone's firewall: the public ports for everyone, extra ports for their
+/// sources only.
+pub fn clone_firewall_rules(
+    extra: &[ExtraInbound],
+) -> Vec<crate::connectors::hetzner::HetznerFirewallRule> {
+    let public = PUBLIC_PORTS
+        .iter()
+        .map(|port| crate::connectors::hetzner::HetznerFirewallRule {
+            direction: "in".to_string(),
+            protocol: "tcp".to_string(),
+            port: port.to_string(),
+            source_ips: vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
+        });
+    let restricted = extra
+        .iter()
+        .map(|rule| crate::connectors::hetzner::HetznerFirewallRule {
+            direction: "in".to_string(),
+            protocol: "tcp".to_string(),
+            port: rule.port.to_string(),
+            source_ips: rule.source_ips.clone(),
+        });
+    public.chain(restricted).collect()
 }
 
 fn default_provider() -> String {
@@ -98,6 +195,7 @@ pub async fn clone_server(
     form: web::Json<CloneRequest>,
     pg_pool: Data<PgPool>,
     user_service: Data<Arc<dyn UserServiceConnector>>,
+    vault_client: Data<VaultClient>,
 ) -> impl Responder {
     tracing::debug!(
         user_id = %user.id,
@@ -120,6 +218,14 @@ pub async fn clone_server(
         return HttpResponse::Unauthorized().json(json!({
             "error": "Unauthorized",
             "details": "User access token is missing",
+        }));
+    }
+
+    // Extra firewall ports: validated before anything is created or billed.
+    if let Err(details) = validate_extra_inbound(&form.extra_inbound) {
+        return HttpResponse::BadRequest().json(json!({
+            "error": "Invalid extra_inbound",
+            "details": details,
         }));
     }
 
@@ -661,25 +767,50 @@ pub async fn clone_server(
         ..Default::default()
     };
 
-    if let Err(err) = crate::db::server::insert(&pg_pool, server_model).await {
-        tracing::warn!(
-            error = %err,
-            "failed to register server in inventory — secrets and agent features may not work"
-        );
+    match crate::db::server::insert(&pg_pool, server_model).await {
+        Ok(server) => {
+            // Keep the clone's key where every other server's key lives, so
+            // `stacker ssh-key`, backups and validation work for clones too.
+            // Without this the row said key_status=active with no Vault path,
+            // and `ssh-key show` blamed a Vault outage that never happened.
+            if let Some(vault_path) = store_clone_ssh_key(
+                vault_client.get_ref(),
+                &user.id,
+                server.id,
+                &public_key,
+                &private_key,
+            )
+            .await
+            {
+                if let Err(err) = crate::db::server::update_ssh_key_status(
+                    &pg_pool,
+                    server.id,
+                    Some(vault_path),
+                    "active",
+                )
+                .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        server_id = server.id,
+                        "clone ssh key stored in Vault, but the server row was not updated"
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to register server in inventory — secrets and agent features may not work"
+            );
+        }
     }
 
     // Create a cloud firewall and attach it to the server so the app is
     // reachable from the internet.  Without this, Hetzner blocks everything
-    // except SSH (port 22) at the provider edge.
-    let firewall_rules: Vec<crate::connectors::hetzner::HetznerFirewallRule> = ["22", "80", "443"]
-        .iter()
-        .map(|port| crate::connectors::hetzner::HetznerFirewallRule {
-            direction: "in".to_string(),
-            protocol: "tcp".to_string(),
-            port: port.to_string(),
-            source_ips: vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
-        })
-        .collect();
+    // except SSH (port 22) at the provider edge. Extra ports, if requested,
+    // are open only to their own sources.
+    let firewall_rules = clone_firewall_rules(&form.extra_inbound);
 
     let firewall_name = format!("frw-{}", &deployment_hash[11..19]);
 
@@ -703,6 +834,33 @@ pub async fn clone_server(
         ssh_private_key: private_key,
         authorization_id: None,
     })
+}
+
+/// Store a cloned server's SSH keypair in Vault (`users/{user}/ssh_keys/{server}`,
+/// the path every server key uses). Returns the Vault path, or `None` when
+/// Vault refused: the clone still succeeds - the caller already receives the
+/// private key in the response - and the row keeps no Vault path.
+async fn store_clone_ssh_key(
+    vault: &VaultClient,
+    user_id: &str,
+    server_id: i32,
+    public_key: &str,
+    private_key: &str,
+) -> Option<String> {
+    match vault
+        .store_ssh_key(user_id, server_id, public_key, private_key)
+        .await
+    {
+        Ok(path) => Some(path),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                server_id,
+                "could not store the clone's SSH key in Vault; only the caller holds it"
+            );
+            None
+        }
+    }
 }
 
 /// Whether a Quick Deploy may start, and at what rate its Managed server is
@@ -1167,6 +1325,61 @@ mod tests {
         })
     }
 
+    fn test_vault_settings(address: &str) -> crate::configuration::VaultSettings {
+        crate::configuration::VaultSettings {
+            address: address.to_string(),
+            token: "dev-token".to_string(),
+            agent_path_prefix: "agent".to_string(),
+            api_prefix: "v1".to_string(),
+            ssh_key_path_prefix: None,
+            client_cert: None,
+            client_key: None,
+            ca_cert: None,
+        }
+    }
+
+    #[actix_web::test]
+    async fn the_clone_key_is_stored_in_vault_under_the_server_path() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let vault = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/v1/secret/.*/user-7/ssh_keys/970$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&vault)
+            .await;
+        let client = VaultClient::new(&test_vault_settings(&vault.uri()));
+
+        let path = store_clone_ssh_key(&client, "user-7", 970, "test-public-key", "PRIV")
+            .await
+            .expect("stored");
+        assert!(path.ends_with("/user-7/ssh_keys/970"), "{path}");
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&vault.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(body["public_key"], "test-public-key");
+        assert_eq!(body["server_id"], 970);
+    }
+
+    #[actix_web::test]
+    async fn a_vault_failure_does_not_fail_the_clone() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let vault = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&vault)
+            .await;
+        let client = VaultClient::new(&test_vault_settings(&vault.uri()));
+        assert_eq!(
+            store_clone_ssh_key(&client, "user-7", 970, "pub", "priv").await,
+            None
+        );
+    }
+
     async fn call_clone(user: Arc<User>) -> actix_web::http::StatusCode {
         let pg_pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://postgres:postgres@localhost/stacker_test")
@@ -1178,6 +1391,9 @@ mod tests {
             actix_web::App::new()
                 .app_data(web::Data::new(pg_pool))
                 .app_data(web::Data::new(user_service))
+                .app_data(web::Data::new(VaultClient::new(&test_vault_settings(
+                    "http://127.0.0.1:1",
+                ))))
                 .service(clone_server),
         )
         .await;
@@ -1240,5 +1456,86 @@ mod tests {
         // on snapshot/DB/network, not on auth).
         let status = call_clone(test_user(Some("valid-token".to_string()))).await;
         assert_ne!(status, actix_web::http::StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// The firewall policy, apart from the handler tests (whose `use
+/// actix_web::test` shadows `#[test]`).
+#[cfg(test)]
+mod extra_inbound_tests {
+    use super::*;
+
+    fn inbound(port: u16, sources: &[&str]) -> ExtraInbound {
+        ExtraInbound {
+            port,
+            source_ips: sources.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn extra_inbound_accepts_specific_hosts() {
+        assert!(validate_extra_inbound(&[]).is_ok());
+        assert!(validate_extra_inbound(&[inbound(9000, &["203.0.113.10/32"])]).is_ok());
+        assert!(
+            validate_extra_inbound(&[inbound(9000, &["203.0.113.0/24", "2001:db8::/64"])]).is_ok()
+        );
+    }
+
+    #[test]
+    fn extra_inbound_never_opens_a_port_to_the_world() {
+        for wide in [
+            "0.0.0.0/0",
+            "::/0",
+            "10.0.0.0/8",
+            "203.0.0.0/16",
+            "2001:db8::/32",
+        ] {
+            let err = validate_extra_inbound(&[inbound(9000, &[wide])]).unwrap_err();
+            assert!(err.contains("too wide"), "{wide}: {err}");
+        }
+    }
+
+    #[test]
+    fn extra_inbound_rejects_malformed_rules() {
+        for (rule, needle) in [
+            (inbound(9000, &[]), "source_ips"),
+            (inbound(9000, &["203.0.113.10"]), "CIDR"),
+            (inbound(9000, &["nope/32"]), "not an IP"),
+            (inbound(9000, &["203.0.113.10/33"]), "invalid prefix"),
+            (inbound(0, &["203.0.113.10/32"]), "1-65535"),
+            (inbound(443, &["203.0.113.10/32"]), "already open"),
+        ] {
+            let err = validate_extra_inbound(&[rule]).unwrap_err();
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+        let too_many: Vec<_> = (9000..9005)
+            .map(|p| inbound(p, &["203.0.113.10/32"]))
+            .collect();
+        assert!(validate_extra_inbound(&too_many)
+            .unwrap_err()
+            .contains("at most"));
+    }
+
+    #[test]
+    fn the_firewall_keeps_public_ports_and_restricts_extra_ones() {
+        let rules = clone_firewall_rules(&[inbound(9000, &["203.0.113.10/32"])]);
+        let ports: Vec<_> = rules.iter().map(|r| r.port.as_str()).collect();
+        assert_eq!(ports, vec!["22", "80", "443", "9000"]);
+        assert_eq!(rules[3].source_ips, vec!["203.0.113.10/32".to_string()]);
+        assert!(rules[..3]
+            .iter()
+            .all(|r| r.source_ips.contains(&"0.0.0.0/0".to_string())));
+        assert_eq!(
+            clone_firewall_rules(&[]).len(),
+            3,
+            "unchanged without extras"
+        );
+    }
+
+    #[test]
+    fn requests_without_extra_inbound_still_parse() {
+        let req: CloneRequest =
+            serde_json::from_value(serde_json::json!({"stack": "s", "domain": "d"})).unwrap();
+        assert!(req.extra_inbound.is_empty());
     }
 }

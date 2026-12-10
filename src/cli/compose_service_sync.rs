@@ -92,6 +92,12 @@ fn inject_external_network(
         .and_then(|s| s.get_mut(service_name))
         .and_then(serde_yaml::Value::as_mapping_mut)
     {
+        // `network_mode` (host, service:<x>, none, ...) cannot be combined with
+        // `networks` - compose rejects the file. Such a service shares another
+        // namespace and needs no network of its own.
+        if svc.contains_key(serde_yaml::Value::String("network_mode".to_string())) {
+            return false;
+        }
         let networks_key = serde_yaml::Value::String("networks".to_string());
         match svc.get_mut(&networks_key) {
             Some(serde_yaml::Value::Sequence(seq)) => {
@@ -933,5 +939,19 @@ volumes:
         assert!(updated.contains("RELAY_NETWORKS"));
         assert!(updated.contains("default_network"));
         assert!(updated.contains("smtp_data:"));
+    }
+
+    #[test]
+    fn shared_network_skips_services_with_network_mode() {
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(
+            "services:\n  app:\n    image: a\n  sidecar:\n    image: b\n    network_mode: service:app\n",
+        )
+        .unwrap();
+        assert!(inject_shared_network_all_services(
+            &mut doc,
+            "default_network"
+        ));
+        assert!(doc["services"]["app"]["networks"].is_sequence());
+        assert!(doc["services"]["sidecar"].get("networks").is_none());
     }
 }

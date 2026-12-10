@@ -68,6 +68,11 @@ pub struct StackTemplate {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[sqlx(default)]
     pub update_mode_capabilities: Option<serde_json::Value>,
+    /// Project the template was submitted from (newest version that has one).
+    /// Filled by `list_mine` only, so the creator can reopen that project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub source_project_id: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

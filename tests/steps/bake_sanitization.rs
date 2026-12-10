@@ -227,6 +227,8 @@ pub struct BakeWorld {
     pub declared_volumes: Vec<(String, String)>,
     pub declared_fields: Vec<(String, String)>,
     pub kept: Vec<String>,
+    pub boot_unit: String,
+    pub flush: Vec<String>,
 }
 
 // ─── references that survive into the baked image ────────────────
@@ -472,6 +474,7 @@ async fn given_stages_completed(world: &mut StepWorld, csv: String) {
             "teardown" => FinalizeStage::Teardown,
             "rewrite compose" => FinalizeStage::RewriteCompose,
             "clear env" => FinalizeStage::ClearEnv,
+            "boot unit" => FinalizeStage::BootUnit,
             "strip identity" => FinalizeStage::StripIdentity,
             other => panic!("unknown finalize stage: {other}"),
         })
@@ -695,4 +698,51 @@ async fn then_refusal_names(world: &mut StepWorld, needle: String) {
         message.contains(&needle),
         "expected `{needle}` in: {message}"
     );
+}
+
+// ─── the unit that starts the stack on a clone ───────────────────
+
+#[when(regex = r#"^the boot unit is rendered for "([^"]*)"$"#)]
+async fn when_boot_unit_rendered(world: &mut StepWorld, dir: String) {
+    world.bake.boot_unit = stacker::helpers::bake_finalize::compose_unit_file(&dir);
+}
+
+#[then(regex = r#"^the unit runs "([^"]*)" in "([^"]*)"$"#)]
+async fn then_unit_runs_in(world: &mut StepWorld, exec: String, dir: String) {
+    let unit = &world.bake.boot_unit;
+    assert!(
+        unit.contains(&format!("WorkingDirectory={dir}\n")),
+        "{unit}"
+    );
+    assert!(unit.contains(&format!("ExecStart={exec}\n")), "{unit}");
+}
+
+#[then(regex = r#"^the unit copies "([^"]*)" to the compose's \.env before starting$"#)]
+async fn then_unit_copies_env(world: &mut StepWorld, env_file: String) {
+    let unit = &world.bake.boot_unit;
+    let copy = unit
+        .lines()
+        .find(|l| l.starts_with("ExecStartPre="))
+        .unwrap_or_else(|| panic!("no ExecStartPre in: {unit}"));
+    assert!(copy.contains(&format!("{env_file} ./.env")), "{copy}");
+}
+
+#[then(regex = r#"^the unit is started at boot$"#)]
+async fn then_unit_started_at_boot(world: &mut StepWorld) {
+    assert!(world.bake.boot_unit.contains("WantedBy=multi-user.target"));
+    let cmds = stacker::helpers::bake_finalize::compose_unit_enable_commands();
+    assert!(
+        cmds.iter().any(|c| c.starts_with("systemctl enable ")),
+        "{cmds:?}"
+    );
+}
+
+#[when(regex = r#"^the finalize flush commands are produced$"#)]
+async fn when_flush_commands(world: &mut StepWorld) {
+    world.bake.flush = stacker::helpers::bake_finalize::flush_commands();
+}
+
+#[then(regex = r#"^they include "([^"]*)"$"#)]
+async fn then_flush_includes(world: &mut StepWorld, cmd: String) {
+    assert!(world.bake.flush.contains(&cmd), "{:?}", world.bake.flush);
 }

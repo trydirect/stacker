@@ -8,6 +8,7 @@ use crate::cli::install_runner::{CommandExecutor, CommandOutput, ShellExecutor};
 use crate::cli::local_compose::{resolve_local_compose_path, resolve_local_compose_project_name};
 use crate::cli::notify;
 use crate::cli::stacker_client::{self, DeploymentStatusInfo, ServerInfo, StackerClient};
+use crate::console::commands::cli::deploy::DeployStep;
 use crate::console::commands::cli::ssh_key::{format_ssh_command, local_backup_private_key_path};
 use crate::console::commands::CallableTrait;
 use crate::services::{DeploymentEvent, DeploymentEventClassification, DeploymentEventFeed};
@@ -225,6 +226,54 @@ fn print_deployment_status_rich(info: &DeploymentStatusInfo, json: bool, ctx: &S
     println!("  Deployment hash: {}", info.deployment_hash);
     println!("  Created:         {}", info.created_at);
     println!("  Updated:         {}", info.updated_at);
+
+    // ── Resume progress (local lock slot) ──────────
+    // "Where did the last run stop, and how do I continue?" — recorded by the
+    // deploy pipeline, keyed by an input fingerprint (see StepProgress).
+    if let Ok(project_dir) = std::env::current_dir() {
+        if let Ok(Some(lock)) =
+            crate::cli::deployment_lock::DeploymentLock::load_active(&project_dir)
+        {
+            if let Some(progress) = lock.progress {
+                let last = progress
+                    .last_completed_step
+                    .clone()
+                    .unwrap_or_else(|| "none".to_string());
+                println!("  Last step:         {} ({})", last, progress.at);
+                let inputs_unchanged = ctx
+                    .config
+                    .map(|config| {
+                        crate::cli::deployment_lock::input_fingerprint(
+                            &project_dir.join(DEFAULT_CONFIG_FILE),
+                            &project_dir,
+                            config,
+                        ) == progress.fingerprint
+                    })
+                    .unwrap_or(false);
+                if !inputs_unchanged {
+                    println!(
+                        "  Resume:            inputs changed since — run full `stacker deploy`"
+                    );
+                } else {
+                    let continue_from = match progress
+                        .last_completed_step
+                        .as_deref()
+                        .and_then(|s| DeployStep::parse(s).ok())
+                    {
+                        Some(step) => step.next(),
+                        None => Some(DeployStep::Validate),
+                    };
+                    match continue_from {
+                        Some(step) => println!(
+                            "  Continue with:     stacker deploy --from {}",
+                            step.as_str()
+                        ),
+                        None => println!("  Continue with:     nothing — all steps completed"),
+                    }
+                }
+            }
+        }
+    }
 
     // Only show the rich details for terminal (completed/failed) statuses
     if !is_terminal(&info.status) {
@@ -1219,6 +1268,7 @@ deploy:
             project_name: Some("demo".to_string()),
             stacker_email: Some("owner@example.com".to_string()),
             deployed_at: Utc::now().to_rfc3339(),
+            progress: None,
         }
         .save(dir.path())
         .unwrap();

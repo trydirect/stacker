@@ -7,6 +7,31 @@ use crate::cli::error::CliError;
 const OUTPUT_DIR: &str = ".stacker";
 const DEFAULT_CONFIG_FILE: &str = "stacker.yml";
 
+/// Service names and images declared in a compose file — every service,
+/// including stopped and not-created ones (`stacker services`).
+pub fn compose_services(compose_path: &Path) -> Result<Vec<(String, Option<String>)>, CliError> {
+    let content = std::fs::read_to_string(compose_path).map_err(CliError::Io)?;
+    let doc: serde_yaml::Value = serde_yaml::from_str(&content).map_err(|e| {
+        CliError::ConfigValidation(format!(
+            "cannot parse {}: {}",
+            compose_path.display(),
+            e
+        ))
+    })?;
+    let mut services = Vec::new();
+    if let Some(map) = doc.get("services").and_then(|v| v.as_mapping()) {
+        for (key, value) in map {
+            let Some(name) = key.as_str() else { continue };
+            let image = value
+                .get("image")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            services.push((name.to_string(), image));
+        }
+    }
+    Ok(services)
+}
+
 /// Resolve the Compose project name for a local project, the same way
 /// `LocalDeploy` does: from `stacker.yml`'s `project.identity`/`name`,
 /// sanitized (see `install_runner::local_compose_project_name`). Every
@@ -177,6 +202,38 @@ pub fn resolve_local_compose_path(project_dir: &Path) -> Result<PathBuf, CliErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_compose_services_lists_every_service_with_image() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let compose = dir.path().join("docker-compose.yml");
+        std::fs::write(
+            &compose,
+            r#"services:
+  app:
+    image: nginx:alpine
+  db:
+    image: postgres:16-alpine
+  worker:
+    build: .
+"#,
+        )
+        .unwrap();
+        let services = compose_services(&compose).unwrap();
+        assert_eq!(services.len(), 3);
+        assert_eq!(services[0], ("app".to_string(), Some("nginx:alpine".to_string())));
+        assert_eq!(services[1], ("db".to_string(), Some("postgres:16-alpine".to_string())));
+        // build-only services have no image
+        assert_eq!(services[2], ("worker".to_string(), None));
+    }
+
+    #[test]
+    fn test_compose_services_no_services_key_is_empty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let compose = dir.path().join("docker-compose.yml");
+        std::fs::write(&compose, "volumes:\n  data: {}\n").unwrap();
+        assert!(compose_services(&compose).unwrap().is_empty());
+    }
 
     #[test]
     fn test_resolve_local_compose_path_prefers_configured_compose_file() {

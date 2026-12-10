@@ -9,7 +9,9 @@ use crate::cli::ai_client::{
 use crate::cli::cloud_env;
 #[cfg(test)]
 use crate::cli::compose_targets::extract_compose_secret_target_services;
-use crate::cli::config_bundle::build_config_bundle;
+use crate::cli::config_bundle::{
+    build_config_bundle, compose_relative_conflict, compose_relative_error,
+};
 use crate::cli::config_parser::{
     AiProviderType, CloudConfig, CloudOrchestrator, CloudProvider, DeployTarget, RegistryConfig,
     ServerConfig, StackerConfig,
@@ -347,14 +349,16 @@ fn collect_compose_env_file_paths(
     let raw = std::fs::read_to_string(compose_path)?;
     let doc: serde_yaml::Value = serde_yaml::from_str(&raw)
         .map_err(|e| CliError::ConfigValidation(format!("Failed to parse compose file: {e}")))?;
+    let compose_dir = compose_path.parent().unwrap_or(project_root);
     let mut paths = Vec::new();
-    collect_compose_env_file_paths_from_doc(&doc, project_root, &mut paths)?;
+    collect_compose_env_file_paths_from_doc(&doc, project_root, compose_dir, &mut paths)?;
     Ok(paths)
 }
 
 fn collect_compose_env_file_paths_from_doc(
     doc: &serde_yaml::Value,
     project_root: &Path,
+    compose_dir: &Path,
     paths: &mut Vec<PathBuf>,
 ) -> Result<(), CliError> {
     let Some(services) = doc
@@ -373,7 +377,7 @@ fn collect_compose_env_file_paths_from_doc(
         else {
             continue;
         };
-        append_env_file_value_paths(env_file, project_root, paths)?;
+        append_env_file_value_paths(env_file, project_root, compose_dir, paths)?;
     }
     Ok(())
 }
@@ -381,15 +385,16 @@ fn collect_compose_env_file_paths_from_doc(
 fn append_env_file_value_paths(
     value: &serde_yaml::Value,
     project_root: &Path,
+    compose_dir: &Path,
     paths: &mut Vec<PathBuf>,
 ) -> Result<(), CliError> {
     match value {
         serde_yaml::Value::String(path) => {
-            push_env_file_path(path, project_root, paths)?;
+            push_env_file_path(path, project_root, compose_dir, paths)?;
         }
         serde_yaml::Value::Sequence(values) => {
             for value in values {
-                append_env_file_value_paths(value, project_root, paths)?;
+                append_env_file_value_paths(value, project_root, compose_dir, paths)?;
             }
         }
         serde_yaml::Value::Mapping(map) => {
@@ -397,7 +402,7 @@ fn append_env_file_value_paths(
                 .get(serde_yaml::Value::String("path".to_string()))
                 .and_then(serde_yaml::Value::as_str)
             {
-                push_env_file_path(path, project_root, paths)?;
+                push_env_file_path(path, project_root, compose_dir, paths)?;
             }
         }
         _ => {}
@@ -407,10 +412,13 @@ fn append_env_file_value_paths(
 
 /// Resolve one env_file path against the project root and reject `../`
 /// escapes. Relative paths must be project-root-relative (the base Stacker
-/// runs compose from); `../` would resolve outside the project.
+/// runs compose from); `../` would resolve outside the project. When the path
+/// only makes sense relative to the compose file (`compose_dir`), the error
+/// names the root-relative path to write instead.
 fn push_env_file_path(
     path: &str,
     project_root: &Path,
+    compose_dir: &Path,
     paths: &mut Vec<PathBuf>,
 ) -> Result<(), CliError> {
     let path_buf = PathBuf::from(path);
@@ -420,11 +428,19 @@ fn push_env_file_path(
     }
     // Reject `../` escapes: only root-relative (`./x` or `x`) is allowed.
     let rel = path.strip_prefix("./").unwrap_or(path);
+    let conflict = compose_relative_conflict(project_root, project_root, compose_dir, path);
     if rel.starts_with("../") {
+        let hint = conflict
+            .as_ref()
+            .map(|conflict| format!(" — write it as '{}'", conflict.compose_side()))
+            .unwrap_or_default();
         return Err(CliError::ConfigValidation(format!(
-            "env_file '{}' must be project-root-relative; '../' escapes are not allowed (env_file_outside_project)",
-            path
+            "env_file '{}' must be project-root-relative; '../' escapes are not allowed (env_file_outside_project){}",
+            path, hint
         )));
+    }
+    if let Some(conflict) = conflict {
+        return Err(compose_relative_error("env_file", path, &conflict, ""));
     }
     paths.push(project_root.join(path_buf));
     Ok(())
@@ -2727,6 +2743,117 @@ fn apply_cloud_cli_override(
     Ok(())
 }
 
+/// One pipeline step of `stacker deploy`, selectable with `--only <step>` or
+/// `--from <step>`.
+///
+/// Steps run in declaration order. Config load and deploy-target resolution
+/// are structural prerequisites and always run; everything else is gated on
+/// the selection. The remote deploy (`Deploy`) is intentionally one atomic
+/// step: finer-grained resume inside it needs Install Service support (see
+/// TODO.md "resumable deployments").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeployStep {
+    /// Credentials/SSH pre-checks and strategy validation (pipeline steps 3–4).
+    Validate,
+    /// Artifact generation into `.stacker/` (pipeline step 5).
+    Generate,
+    /// The `hooks.pre_build` script (pipeline step 6a).
+    PreBuild,
+    /// The deployment itself (pipeline step 6b) — atomic.
+    Deploy,
+    /// The `hooks.post_deploy` script (pipeline step 6c).
+    PostDeploy,
+}
+
+impl DeployStep {
+    /// Parse a CLI step name. Accepts `pre-build`/`pre_build` and
+    /// `post-deploy`/`post_deploy` spellings; anything else is an error that
+    /// lists the valid names (clear operator error, not a silent default).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "validate" => Ok(Self::Validate),
+            "generate" => Ok(Self::Generate),
+            "pre-build" | "prebuild" => Ok(Self::PreBuild),
+            "deploy" => Ok(Self::Deploy),
+            "post-deploy" | "postdeploy" => Ok(Self::PostDeploy),
+            other => Err(format!(
+                "unknown deploy step '{}' (valid steps: validate, generate, pre-build, deploy, post-deploy)",
+                other
+            )),
+        }
+    }
+
+    /// Canonical kebab-case name (same spelling as the CLI flags).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Validate => "validate",
+            Self::Generate => "generate",
+            Self::PreBuild => "pre-build",
+            Self::Deploy => "deploy",
+            Self::PostDeploy => "post-deploy",
+        }
+    }
+
+    /// The step before this one in pipeline order (None for the first).
+    pub fn prev(&self) -> Option<DeployStep> {
+        match self {
+            Self::Validate => None,
+            Self::Generate => Some(Self::Validate),
+            Self::PreBuild => Some(Self::Generate),
+            Self::Deploy => Some(Self::PreBuild),
+            Self::PostDeploy => Some(Self::Deploy),
+        }
+    }
+
+    /// The step after this one in pipeline order (None when complete).
+    pub fn next(&self) -> Option<DeployStep> {
+        match self {
+            Self::Validate => Some(Self::Generate),
+            Self::Generate => Some(Self::PreBuild),
+            Self::PreBuild => Some(Self::Deploy),
+            Self::Deploy => Some(Self::PostDeploy),
+            Self::PostDeploy => None,
+        }
+    }
+}
+
+/// Which pipeline steps `stacker deploy` runs — the `--only` / `--from`
+/// selection. The default runs every step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepSelection {
+    only: Option<DeployStep>,
+    from: Option<DeployStep>,
+}
+
+impl StepSelection {
+    /// Every step (the default when neither flag is passed).
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    /// Build from raw `--only` / `--from` values. Both flags at once is a
+    /// clear operator error (clap also conflicts them at the CLI layer).
+    pub fn from_cli(only: Option<&str>, from: Option<&str>) -> Result<Self, String> {
+        if only.is_some() && from.is_some() {
+            return Err("--only and --from cannot be combined".to_string());
+        }
+        let only = only.map(DeployStep::parse).transpose()?;
+        let from = from.map(DeployStep::parse).transpose()?;
+        Ok(Self { only, from })
+    }
+
+    /// Whether `step` is part of this selection.
+    pub fn runs(&self, step: DeployStep) -> bool {
+        match (self.only, self.from) {
+            (None, None) => true,
+            (Some(only), None) => step == only,
+            (None, Some(from)) => step >= from,
+            // `from_cli` rejects the combination; keep the impl total anyway.
+            (Some(_), Some(_)) => true,
+        }
+    }
+}
+
 /// `stacker deploy [--target local|cloud|server] [--file stacker.yml] [--dry-run] [--force-rebuild]`
 /// `stacker deploy --project=myapp --target cloud --key devops --server bastion`
 ///
@@ -2781,6 +2908,11 @@ pub struct DeployCommand {
     pub allow_untrusted_hooks: bool,
     /// Send a terminal/desktop notification on deploy completion (--notify).
     pub notify: bool,
+    /// Run only one pipeline step (--only <step>), e.g. `--only deploy`.
+    pub only_step: Option<String>,
+    /// Run from one pipeline step through the end (--from <step>), e.g.
+    /// `--from deploy` re-runs the remote deploy without validate/generate.
+    pub from_step: Option<String>,
 }
 
 impl DeployCommand {
@@ -2813,7 +2945,20 @@ impl DeployCommand {
             no_hooks: false,
             allow_untrusted_hooks: false,
             notify: false,
+            only_step: None,
+            from_step: None,
         }
+    }
+
+    /// Builder method for --only / --from step selection.
+    pub fn with_step_selection(
+        mut self,
+        only_step: Option<String>,
+        from_step: Option<String>,
+    ) -> Self {
+        self.only_step = only_step;
+        self.from_step = from_step;
+        self
     }
 
     /// Builder method for --no-hooks / --allow-untrusted-hooks flags.
@@ -3426,6 +3571,7 @@ pub fn run_deploy_with_policy(
         remote_overrides,
         runtime,
         hook_policy,
+        StepSelection::all(),
     )
 }
 
@@ -3454,6 +3600,7 @@ pub fn run_deploy_for_environment(
         remote_overrides,
         runtime,
         HookPolicy::default(),
+        StepSelection::all(),
     )
 }
 
@@ -3470,6 +3617,7 @@ pub fn run_deploy_for_environment_with_policy(
     remote_overrides: &RemoteDeployOverrides,
     runtime: &str,
     hook_policy: HookPolicy,
+    steps: StepSelection,
 ) -> Result<DeployResult, CliError> {
     let cred_manager = CredentialsManager::with_default_store();
     run_deploy_with_credentials_manager(
@@ -3485,6 +3633,7 @@ pub fn run_deploy_for_environment_with_policy(
         runtime,
         &cred_manager,
         hook_policy,
+        steps,
     )
 }
 
@@ -3514,6 +3663,56 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     runtime: &str,
     cred_manager: &CredentialsManager<S>,
     hook_policy: HookPolicy,
+    steps: StepSelection,
+) -> Result<DeployResult, CliError> {
+    // The step the pipeline is currently executing. On failure it tells the
+    // operator exactly where the run stopped and how to continue — the error
+    // chain itself does not carry the step name (the `.context()` wrapper in
+    // config rendering swallows it, BUGS.md #56).
+    let current_step = std::cell::Cell::new(DeployStep::Validate);
+    let result = run_deploy_steps_inner(
+        &current_step,
+        project_dir,
+        config_file,
+        target_override,
+        environment_override,
+        dry_run,
+        force_rebuild,
+        force_new,
+        executor,
+        remote_overrides,
+        runtime,
+        cred_manager,
+        hook_policy,
+        steps,
+    );
+    if result.is_err() {
+        let step = current_step.get();
+        eprintln!(
+            "\n  ✗ deploy failed at step '{}' — continue with: stacker deploy --from {}",
+            step.as_str(),
+            step.as_str()
+        );
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_deploy_steps_inner<S: CredentialStore>(
+    current_step: &std::cell::Cell<DeployStep>,
+    project_dir: &Path,
+    config_file: Option<&str>,
+    target_override: Option<&str>,
+    environment_override: Option<&str>,
+    dry_run: bool,
+    force_rebuild: bool,
+    force_new: bool,
+    executor: &dyn CommandExecutor,
+    remote_overrides: &RemoteDeployOverrides,
+    runtime: &str,
+    cred_manager: &CredentialsManager<S>,
+    hook_policy: HookPolicy,
+    steps: StepSelection,
 ) -> Result<DeployResult, CliError> {
     // 1. Load config
     let config_path = match config_file {
@@ -3712,18 +3911,107 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
         }
     }
 
+    // Step selection (--only / --from): config load and target resolution
+    // above are structural prerequisites; everything below is gated on the
+    // selected steps. `need_artifacts` covers the artifact/deploy-context
+    // build that both `generate` and `deploy` consume.
+    let run_validate = steps.runs(DeployStep::Validate);
+    let run_generate = steps.runs(DeployStep::Generate);
+    let run_pre_build = steps.runs(DeployStep::PreBuild);
+    let run_deploy_step = steps.runs(DeployStep::Deploy);
+    let run_post_deploy = steps.runs(DeployStep::PostDeploy);
+    let need_artifacts = run_generate || run_deploy_step;
+    // Credentials are deploy input — fetched for `validate` and `deploy`.
+    let need_credentials = run_validate || run_deploy_step;
+
+    // Resume-progress checkpointing (the lock's StepProgress slot). The lock
+    // only exists after the first successful deploy — until then the writes
+    // are no-ops by design. `step_started` records the *previous* step so a
+    // failure (or a kill mid-step) leaves "resume from the failed step";
+    // `step_completed` records the step itself.
+    let lock_target = format!("{:?}", deploy_target).to_lowercase();
+    let fingerprint =
+        crate::cli::deployment_lock::input_fingerprint(&config_path, project_dir, &config);
+    let record_progress = |step: &str| {
+        if !dry_run {
+            // Bookkeeping must never fail the deploy.
+            let _ = crate::cli::deployment_lock::DeploymentLock::record_step_progress(
+                project_dir,
+                &lock_target,
+                &fingerprint,
+                step,
+            );
+        }
+    };
+    let step_started = |step: DeployStep| {
+        current_step.set(step);
+        if let Some(prev) = step.prev() {
+            record_progress(prev.as_str());
+        }
+    };
+    let step_completed = |step: DeployStep| {
+        record_progress(step.as_str());
+    };
+
+    // Hook-only selection (e.g. `--only pre-build`): hooks run locally
+    // against the project directory and need nothing else — in particular
+    // no login and no SSH pre-check.
+    if !need_artifacts && !run_validate {
+        let origin_trusted = config.is_trusted();
+        if !dry_run && run_pre_build {
+            step_started(DeployStep::PreBuild);
+            run_hook(
+                executor,
+                project_dir,
+                &config.hooks.pre_build,
+                "pre_build",
+                hook_policy,
+                origin_trusted,
+            )?;
+            step_completed(DeployStep::PreBuild);
+        }
+        if !dry_run && run_post_deploy {
+            step_started(DeployStep::PostDeploy);
+            run_hook(
+                executor,
+                project_dir,
+                &config.hooks.post_deploy,
+                "post_deploy",
+                hook_policy,
+                origin_trusted,
+            )?;
+            step_completed(DeployStep::PostDeploy);
+        }
+        return Ok(DeployResult {
+            target: deploy_target,
+            message: "Selected step(s) completed (generate/deploy not selected)".to_string(),
+            server_ip: None,
+            deployment_id: None,
+            project_id: None,
+            server_name: None,
+        });
+    }
+
+    if run_validate {
+        step_started(DeployStep::Validate);
+    } else if run_deploy_step {
+        // Phase 3–4 below are deploy prerequisites in this selection.
+        current_step.set(DeployStep::Deploy);
+    }
+
     // 3. Cloud/server prerequisites — verify login and keep credentials for later use.
-    let cloud_creds: Option<StoredCredentials> =
-        if matches!(deploy_target, DeployTarget::Cloud | DeployTarget::Server) {
-            let purpose = if deploy_target == DeployTarget::Cloud {
-                "cloud deploy"
-            } else {
-                "server deploy"
-            };
-            Some(cred_manager.require_valid_token(purpose)?)
+    let cloud_creds: Option<StoredCredentials> = if need_credentials
+        && matches!(deploy_target, DeployTarget::Cloud | DeployTarget::Server)
+    {
+        let purpose = if deploy_target == DeployTarget::Cloud {
+            "cloud deploy"
         } else {
-            None
+            "server deploy"
         };
+        Some(cred_manager.require_valid_token(purpose)?)
+    } else {
+        None
+    };
 
     if deploy_target == DeployTarget::Cloud {
         if let Some(creds) = cloud_creds.as_ref() {
@@ -3731,7 +4019,9 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
         }
     }
 
-    if deploy_target == DeployTarget::Server {
+    // The SSH pre-check is part of `validate` — a step selection that skips
+    // validation must not redo the network probe on a re-deploy.
+    if run_validate && deploy_target == DeployTarget::Server {
         if let Some(ref server_cfg) = config.deploy.server {
             if crate::helpers::ip::is_private_host(&server_cfg.host) {
                 // Intranet / private-IP servers are not reachable from the cloud,
@@ -3789,7 +4079,9 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     }
 
     // 3b. If cloud target but no cloud section in stacker.yml, prompt to select a saved credential.
-    if deploy_target == DeployTarget::Cloud && config.deploy.cloud.is_none() {
+    // (validate-only concern: the selection is persisted to stacker.yml on the
+    // first run, so later `--from deploy` re-runs skip the prompt.)
+    if run_validate && deploy_target == DeployTarget::Cloud && config.deploy.cloud.is_none() {
         let creds = cloud_creds
             .as_ref()
             .expect("cloud_creds should be set when deploy_target is Cloud (verified in step 3)");
@@ -3862,8 +4154,8 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     // `--key`/`--cloud-key` override (step 3) and the step-3b credential
     // prompt — so a config still missing it fails exactly as
     // `stacker config validate` reports, still before any provisioning.
-    if let Some(issue) = &deferred_cloud_issue {
-        if config.deploy.cloud.is_none() {
+    if need_credentials && config.deploy.cloud.is_none() {
+        if let Some(issue) = &deferred_cloud_issue {
             return Err(CliError::ConfigValidation(format!(
                 "stacker.yml has 1 blocking issue(s):\n  - {}\n\nFix these, or run `stacker config validate` for the full report.",
                 issue
@@ -3873,7 +4165,30 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
 
     // 4. Validate via strategy
     let strategy = strategy_for(&deploy_target);
-    strategy.validate(&config)?;
+    if run_validate {
+        strategy.validate(&config)?;
+        step_completed(DeployStep::Validate);
+    }
+
+    // Validate-only selection (`--only validate`): stop before any artifact
+    // or deploy work.
+    if !need_artifacts {
+        return Ok(DeployResult {
+            target: deploy_target,
+            message: "Selected step(s) completed (generate/deploy not selected)".to_string(),
+            server_ip: None,
+            deployment_id: None,
+            project_id: None,
+            server_name: None,
+        });
+    }
+
+    if run_generate {
+        step_started(DeployStep::Generate);
+    } else {
+        // The artifact/context build below is deploy preparation.
+        current_step.set(DeployStep::Deploy);
+    }
 
     // 5. Generate artifacts into .stacker/
     let output_dir = project_dir.join(OUTPUT_DIR);
@@ -3884,9 +4199,14 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     let dockerfile_path = output_dir.join("Dockerfile");
 
     if needs_dockerfile {
-        if force_rebuild || !dockerfile_path.exists() {
+        if run_generate && (force_rebuild || !dockerfile_path.exists()) {
             let builder = DockerfileBuilder::for_project(&project_dir, config.app.app_type);
             builder.write_to(&dockerfile_path, force_rebuild)?;
+        } else if !run_generate && !dockerfile_path.exists() {
+            return Err(CliError::ConfigValidation(format!(
+                "{}/Dockerfile is missing — run `stacker deploy --only generate` first",
+                OUTPUT_DIR
+            )));
         } else {
             eprintln!(
                 "  Using existing {}/Dockerfile (use --force-rebuild to regenerate)",
@@ -3920,14 +4240,20 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
         } else {
             let compose_out = output_dir.join("docker-compose.yml");
             let compose_is_stale = generated_compose_is_stale(&config_path, &compose_out);
-            if compose_is_stale && !force_rebuild {
+            if compose_is_stale && !force_rebuild && run_generate {
                 eprintln!(
                     "  {} changed since {}/docker-compose.yml was generated — regenerating",
                     config_path.display(),
                     OUTPUT_DIR
                 );
             }
-            if force_rebuild || !compose_out.exists() || compose_is_stale {
+            if !run_generate && !compose_out.exists() {
+                return Err(CliError::ConfigValidation(format!(
+                    "{} is missing — run `stacker deploy --only generate` first",
+                    compose_out.display()
+                )));
+            }
+            if run_generate && (force_rebuild || !compose_out.exists() || compose_is_stale) {
                 let compose = ComposeDefinition::try_from(&config)?;
                 // `write_to` refuses to clobber an existing file unless told to,
                 // so a staleness-driven regeneration must opt in explicitly.
@@ -3955,6 +4281,14 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
                 // there. Idempotent-friendly: regenerated alongside the compose.
                 write_local_proxy_config(&config, &output_dir)?;
             } else {
+                if compose_is_stale && !run_generate {
+                    eprintln!(
+                        "  ⚠ {}/docker-compose.yml is stale ({} changed) — skipped: \
+                         run `stacker deploy --only generate` to refresh",
+                        OUTPUT_DIR,
+                        config_path.display()
+                    );
+                }
                 eprintln!(
                     "  Using existing {}/docker-compose.yml (use --force-rebuild to regenerate)",
                     OUTPUT_DIR
@@ -4048,18 +4382,12 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
         // this namespace is flagged so it never leaks as the deploy environment.
         let synthesized_environment = selected_environment.is_none();
         let bundle_env = selected_environment.as_deref().unwrap_or("default");
-        // A generated compose lives under .stacker/ but its bind-mount paths were
-        // authored in stacker.yml relative to the project root, so resolve them
-        // against project_dir. A user-supplied compose keeps standard Docker Compose
-        // semantics (relative to the compose file's own directory).
-        let reference_base: PathBuf = if compose_is_user_supplied {
-            compose_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| project_dir.to_path_buf())
-        } else {
-            project_dir.to_path_buf()
-        };
+        // Compose paths are project-root-relative for every compose: the remote
+        // compose runs from the project root, and the env_file preflight above
+        // resolves from there too. A user-supplied compose in a subdirectory
+        // that still uses compose-relative paths gets an error naming the
+        // root-relative path to write (see `compose_relative_conflict`).
+        let reference_base: PathBuf = project_dir.to_path_buf();
         // Cloud/server deploys always run the status-panel agent, so put project
         // services on the agent's shared network for reachability.
         let mut bundle = build_config_bundle(
@@ -4096,6 +4424,10 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
         }
     }
 
+    if run_generate {
+        step_completed(DeployStep::Generate);
+    }
+
     // 6. Deploy
     let context = DeployContext {
         config_path: config_path.clone(),
@@ -4120,7 +4452,8 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
     let origin_trusted = config.is_trusted();
 
     // 6a. Execute pre-build hook (always runs locally — builds happen locally).
-    if !dry_run {
+    if !dry_run && run_pre_build {
+        step_started(DeployStep::PreBuild);
         run_hook(
             executor,
             project_dir,
@@ -4129,10 +4462,28 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
             hook_policy,
             origin_trusted,
         )?;
+        step_completed(DeployStep::PreBuild);
     }
 
-    // 6b. Deploy
-    let deploy_result = strategy.deploy(&config, &context, executor);
+    // 6b. Deploy — one atomic step (see DeployStep docs).
+    let deploy_result = if run_deploy_step {
+        step_started(DeployStep::Deploy);
+        let result = strategy.deploy(&config, &context, executor);
+        if result.is_ok() {
+            step_completed(DeployStep::Deploy);
+        }
+        result
+    } else {
+        eprintln!("  Deploy step skipped (not selected)");
+        Ok(DeployResult {
+            target: deploy_target,
+            message: "Deploy step skipped (not selected)".to_string(),
+            server_ip: None,
+            deployment_id: None,
+            project_id: None,
+            server_name: None,
+        })
+    };
 
     // Hooks that reference application binaries (post_deploy, on_failure)
     // only make sense for local deploys. For cloud/server deploys, the app
@@ -4150,7 +4501,8 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
             // stacker.yml can silently succeed while the tell-tale WARN
             // scrolls off the terminal. A clean-content hook that just
             // exits non-zero at runtime stays best-effort (WARN + Ok).
-            if !dry_run {
+            if !dry_run && run_post_deploy {
+                step_started(DeployStep::PostDeploy);
                 if is_remote {
                     if config.hooks.post_deploy.is_some() {
                         eprintln!("  ℹ post_deploy hook skipped — hooks run locally and cannot reach the remote host.");
@@ -4174,6 +4526,7 @@ fn run_deploy_with_credentials_manager<S: CredentialStore>(
                         }
                     }
                 }
+                step_completed(DeployStep::PostDeploy);
             }
             Ok(result)
         }
@@ -4293,6 +4646,8 @@ impl CallableTrait for DeployCommand {
         // ── Spinner while deploying ──────────────────
         let spin = progress::deploy_spinner("starting...");
 
+        let steps = StepSelection::from_cli(self.only_step.as_deref(), self.from_step.as_deref())
+            .map_err(CliError::ConfigValidation)?;
         let result = run_deploy_for_environment_with_policy(
             &project_dir,
             self.file.as_deref(),
@@ -4305,6 +4660,7 @@ impl CallableTrait for DeployCommand {
             &remote_overrides,
             &self.runtime,
             self.hook_policy(),
+            steps,
         );
 
         let result = match result {
@@ -4349,6 +4705,11 @@ impl CallableTrait for DeployCommand {
 
         // ── Post-deploy progress tracking ────────────
         if self.dry_run {
+            return Ok(());
+        }
+        // No deployment was initiated (step selection without `deploy`) —
+        // there is nothing to watch and no lock to save.
+        if !steps.runs(DeployStep::Deploy) {
             return Ok(());
         }
 
@@ -5013,6 +5374,18 @@ impl DeployCommand {
         }
 
         // Save lockfile
+        // Preserve the resume-progress slot recorded during this run: the lock
+        // is rebuilt from the deploy result above and would otherwise clobber
+        // it. Stamp the now-known deployment hash into the slot.
+        if let Ok(Some(prev)) = DeploymentLock::load_for_target(project_dir, &lock.target) {
+            if let Some(mut progress) = prev.progress {
+                if progress.deployment_hash.is_none() {
+                    progress.deployment_hash = lock.deployment_hash.clone();
+                }
+                lock.progress = Some(progress);
+            }
+        }
+
         match lock.save(project_dir) {
             Ok(path) => {
                 eprintln!("  Deployment context saved to {}", path.display());
@@ -6638,6 +7011,543 @@ services:
     }
 
     #[test]
+    fn test_step_selection_only_and_from_semantics() {
+        assert!(StepSelection::all().runs(DeployStep::Validate));
+        assert!(StepSelection::all().runs(DeployStep::PostDeploy));
+
+        let only = StepSelection::from_cli(Some("generate"), None).unwrap();
+        assert!(!only.runs(DeployStep::Validate));
+        assert!(only.runs(DeployStep::Generate));
+        assert!(!only.runs(DeployStep::PreBuild));
+        assert!(!only.runs(DeployStep::Deploy));
+        assert!(!only.runs(DeployStep::PostDeploy));
+
+        let from = StepSelection::from_cli(None, Some("deploy")).unwrap();
+        assert!(!from.runs(DeployStep::Validate));
+        assert!(!from.runs(DeployStep::Generate));
+        assert!(!from.runs(DeployStep::PreBuild));
+        assert!(from.runs(DeployStep::Deploy));
+        assert!(from.runs(DeployStep::PostDeploy));
+    }
+
+    #[test]
+    fn test_step_selection_rejects_unknown_and_conflicting() {
+        let err = StepSelection::from_cli(Some("nope"), None).unwrap_err();
+        assert!(
+            err.contains("validate") && err.contains("post-deploy"),
+            "error should list the valid steps: {err}"
+        );
+        assert!(StepSelection::from_cli(Some("deploy"), Some("deploy")).is_err());
+        // Underscore and mixed-case spellings are accepted.
+        assert_eq!(
+            DeployStep::parse("pre_build").unwrap(),
+            DeployStep::PreBuild
+        );
+        assert_eq!(
+            DeployStep::parse("POST-DEPLOY").unwrap(),
+            DeployStep::PostDeploy
+        );
+    }
+
+    #[test]
+    fn test_only_generate_creates_artifacts_without_deploy_or_hooks() {
+        let config =
+            "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\nhooks:\n  pre_build: hook.sh\n";
+        let dir = setup_local_project(&[
+            ("stacker.yml", config),
+            ("hook.sh", "#!/bin/sh\necho pre\n"),
+        ]);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("generate"), None).unwrap(),
+        );
+        assert!(result.is_ok());
+        // The generate step produced the artifacts ...
+        assert!(dir.path().join(".stacker/docker-compose.yml").exists());
+        // ... but neither the pre-build hook nor the deploy ran.
+        let calls = executor.calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(program, _)| program == "sh"),
+            "pre-build hook must not run: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(_, args)| args.iter().any(|a| a == "up")),
+            "deploy must not run: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_only_pre_build_dry_run_does_not_execute_hook() {
+        // 47634: a unique high host port — the port-conflict pre-check probes
+        // real sockets, so parallel tests must not share the port.
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n  ports:\n  - '47634:80'\nhooks:\n  pre_build: hook.sh\n";
+        let files = [("stacker.yml", config), ("hook.sh", "#!/bin/sh\necho pre\n")];
+
+        // Positive control: without --dry-run the pre-build hook DOES run, so
+        // the dry-run assertion below is meaningful and not vacuous.
+        let dir = setup_local_project(&files);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("pre-build"), None).unwrap(),
+        );
+        assert!(result.is_ok(), "pre-build must succeed: {result:?}");
+        let calls = executor.calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|(program, _)| program == "sh"),
+            "pre-build hook must run without --dry-run: {calls:?}"
+        );
+
+        // With --dry-run the hook must NOT execute (the hooks-only early-return
+        // path used to run it unconditionally).
+        let dir = setup_local_project(&files);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            true,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("pre-build"), None).unwrap(),
+        );
+        assert!(result.is_ok(), "dry-run pre-build must succeed: {result:?}");
+        let calls = executor.calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(program, _)| program == "sh"),
+            "dry-run must not execute the pre-build hook: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_only_deploy_reuses_artifacts_and_skips_hooks() {
+        // 47631: a unique high host port — the port-conflict pre-check probes
+        // real sockets, so parallel tests must not share the port.
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n  ports:\n  - '47631:80'\nhooks:\n  pre_build: hook.sh\n";
+        let dir = setup_local_project(&[
+            ("stacker.yml", config),
+            ("hook.sh", "#!/bin/sh\necho pre\n"),
+        ]);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        // Produce the artifacts first (generate step).
+        let gen = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("generate"), None).unwrap(),
+        );
+        assert!(gen.is_ok());
+
+        // Deploy-only: artifacts are reused, the pre-build hook is not re-run.
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("deploy"), None).unwrap(),
+        );
+        result.expect("deploy-only run must succeed (artifacts reused)");
+        let calls = executor.calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|(program, _)| program == "sh"),
+            "pre-build hook must not run: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(_, args)| args.iter().any(|a| a == "up")),
+            "deploy must run: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_only_deploy_without_artifacts_errors_with_hint() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("deploy"), None).unwrap(),
+        );
+        let err = result.err().expect("deploy without artifacts must fail");
+        assert!(
+            err.to_string().contains("--only generate"),
+            "error should point at the generate step: {err}"
+        );
+    }
+
+    #[test]
+    fn test_from_deploy_skips_pre_build_but_runs_deploy_and_post_deploy() {
+        // 47632: unique high host port (parallel tests must not share it).
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n  ports:\n  - '47632:80'\nhooks:\n  pre_build: hook.sh\n  post_deploy: post.sh\n";
+        let dir = setup_local_project(&[
+            ("stacker.yml", config),
+            ("hook.sh", "#!/bin/sh\necho pre\n"),
+            ("post.sh", "#!/bin/sh\necho post\n"),
+        ]);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        // Artifacts must exist before `--from deploy` (generate is skipped).
+        let gen = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("generate"), None).unwrap(),
+        );
+        assert!(gen.is_ok());
+
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(None, Some("deploy")).unwrap(),
+        );
+        result.expect("--from deploy run must succeed");
+        let calls = executor.calls.lock().unwrap().clone();
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, args)| args.iter().any(|a| a.ends_with("hook.sh"))),
+            "pre-build hook must not run: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(_, args)| args.iter().any(|a| a == "up")),
+            "deploy must run: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(_, args)| args.iter().any(|a| a.ends_with("post.sh"))),
+            "post-deploy hook must run: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_only_validate_skips_generation() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("validate"), None).unwrap(),
+        );
+        assert!(result.is_ok());
+        assert!(
+            !dir.path().join(".stacker/docker-compose.yml").exists(),
+            "validate must not generate artifacts"
+        );
+    }
+
+    #[test]
+    fn test_step_progress_slot_records_completed_step() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+        // The slot annotates an existing lock — it never creates one (a
+        // placeholder would shadow real locks in target resolution).
+        DeploymentLock::for_local().save(dir.path()).unwrap();
+
+        let executor = MockExecutor::success();
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &executor,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("generate"), None).unwrap(),
+        );
+        assert!(result.is_ok());
+
+        let lock = DeploymentLock::load_for_target(dir.path(), "local")
+            .unwrap()
+            .expect("lock still present");
+        let progress = lock.progress.expect("progress slot recorded");
+        assert_eq!(progress.last_completed_step.as_deref(), Some("generate"));
+        assert!(!progress.fingerprint.is_empty());
+    }
+
+    #[test]
+    fn test_step_progress_without_lock_is_a_noop() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+        DeploymentLock::record_step_progress(dir.path(), "local", "fp", "generate").unwrap();
+        assert!(
+            DeploymentLock::load_for_target(dir.path(), "local")
+                .unwrap()
+                .is_none(),
+            "no placeholder lock may be created"
+        );
+    }
+
+    #[test]
+    fn test_step_progress_checkpoint_points_at_failed_step() {
+        // 47633: unique high host port (parallel tests must not share it).
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n  ports:\n  - '47633:80'\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+        DeploymentLock::for_local().save(dir.path()).unwrap();
+
+        let store = FileCredentialStore::new(dir.path().join("credentials.json"));
+        let cred_manager = CredentialsManager::new(store);
+
+        // Artifacts first (records `generate` in the slot).
+        let gen = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &MockExecutor::success(),
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(Some("generate"), None).unwrap(),
+        );
+        assert!(gen.is_ok());
+
+        // `--from deploy` with a failing runtime: the deploy step starts (the
+        // checkpoint moves one step back) and fails.
+        let failing = MockExecutor {
+            calls: Mutex::new(Vec::new()),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "compose failed".to_string(),
+            },
+        };
+        let result = run_deploy_with_credentials_manager(
+            dir.path(),
+            None,
+            Some("local"),
+            None,
+            false,
+            false,
+            false,
+            &failing,
+            &RemoteDeployOverrides::default(),
+            "runc",
+            &cred_manager,
+            HookPolicy::default(),
+            StepSelection::from_cli(None, Some("deploy")).unwrap(),
+        );
+        assert!(result.is_err());
+
+        let lock = DeploymentLock::load_for_target(dir.path(), "local")
+            .unwrap()
+            .expect("lock still present");
+        let progress = lock.progress.expect("progress slot recorded");
+        assert_eq!(
+            progress.last_completed_step.as_deref(),
+            Some("pre-build"),
+            "a failed deploy leaves the checkpoint one step back, so the \
+             resume hint points at the failed step"
+        );
+        assert_eq!(
+            DeployStep::parse(progress.last_completed_step.as_deref().unwrap())
+                .unwrap()
+                .next(),
+            Some(DeployStep::Deploy),
+            "resume hint derives to the failed step"
+        );
+    }
+
+    #[test]
+    fn test_input_fingerprint_tracks_inputs() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\nhooks:\n  pre_build: hook.sh\n";
+        let dir =
+            setup_local_project(&[("stacker.yml", config), ("hook.sh", "#!/bin/sh\necho hi\n")]);
+        let config_path = dir.path().join("stacker.yml");
+        let cfg = StackerConfig::from_file(&config_path).unwrap();
+        let fp1 = crate::cli::deployment_lock::input_fingerprint(&config_path, dir.path(), &cfg);
+        let fp1_again =
+            crate::cli::deployment_lock::input_fingerprint(&config_path, dir.path(), &cfg);
+        assert_eq!(fp1, fp1_again, "same inputs must give the same fingerprint");
+
+        std::fs::write(dir.path().join("hook.sh"), "#!/bin/sh\necho changed\n").unwrap();
+        let fp2 = crate::cli::deployment_lock::input_fingerprint(&config_path, dir.path(), &cfg);
+        assert_ne!(fp1, fp2, "a changed hook must invalidate the fingerprint");
+
+        std::fs::write(&config_path, config.replace("test-app", "other-app")).unwrap();
+        let cfg2 = StackerConfig::from_file(&config_path).unwrap();
+        let fp3 = crate::cli::deployment_lock::input_fingerprint(&config_path, dir.path(), &cfg2);
+        assert_ne!(
+            fp1, fp3,
+            "a changed stacker.yml must invalidate the fingerprint"
+        );
+    }
+
+    #[test]
+    fn test_save_deployment_lock_preserves_progress_slot() {
+        let config = "name: test-app\napp:\n  type: static\n  path: .\n\
+deploy:\n  target: server\n  server:\n    host: 203.0.113.5\n    user: deploy\n    ssh_key: /home/me/.ssh/stacker-project-test\n";
+        let dir = setup_local_project(&[("stacker.yml", config)]);
+
+        let cmd = DeployCommand {
+            service: None,
+            target: Some("server".to_string()),
+            environment: None,
+            file: None,
+            dry_run: false,
+            force_rebuild: false,
+            project_name: None,
+            key_name: None,
+            key_id: None,
+            server_name: None,
+            server_host: None,
+            server_user: None,
+            server_ssh_key: None,
+            watch: None,
+            lock: false,
+            force_new: false,
+            runtime: "runc".to_string(),
+            plan: false,
+            apply_plan: None,
+            no_hooks: false,
+            allow_untrusted_hooks: false,
+            notify: false,
+            only_step: None,
+            from_step: None,
+        };
+        let result = DeployResult {
+            target: DeployTarget::Server,
+            message: "ok".to_string(),
+            server_ip: None,
+            deployment_id: None,
+            project_id: None,
+            server_name: None,
+        };
+
+        cmd.save_deployment_lock(dir.path(), &result, false, true)
+            .unwrap();
+        DeploymentLock::record_step_progress(dir.path(), "server", "fp-1", "generate").unwrap();
+        // The final lock save rebuilds the lock from the deploy result — it
+        // must not clobber the slot recorded during the run.
+        cmd.save_deployment_lock(dir.path(), &result, false, true)
+            .unwrap();
+
+        let lock = DeploymentLock::load_for_target(dir.path(), "server")
+            .unwrap()
+            .expect("lock exists");
+        let progress = lock
+            .progress
+            .expect("progress survives the final lock save");
+        assert_eq!(progress.last_completed_step.as_deref(), Some("generate"));
+        assert_eq!(progress.fingerprint, "fp-1");
+    }
+
+    #[test]
     fn test_deploy_cloud_requires_login() {
         let dir = setup_local_project(&[("stacker.yml", &cloud_config_yaml())]);
         let executor = MockExecutor::success();
@@ -6657,6 +7567,7 @@ services:
             "runc",
             &cred_manager,
             HookPolicy::default(),
+            StepSelection::all(),
         );
         assert!(result.is_err());
 
@@ -6727,6 +7638,7 @@ deploy:\n  target: server\n  server:\n    host: ${EXISTING_SERVER_HOST}\n    use
             "runc",
             &cred_manager,
             HookPolicy::default(),
+            StepSelection::all(),
         );
 
         match result {
@@ -6784,6 +7696,8 @@ deploy:\n  target: server\n  server:\n    host: 203.0.113.5\n    user: deploy\n 
             no_hooks: false,
             allow_untrusted_hooks: false,
             notify: false,
+            only_step: None,
+            from_step: None,
         };
         let result = DeployResult {
             target: DeployTarget::Server,
@@ -6842,6 +7756,8 @@ deploy:\n  target: server\n  server:\n    host: 203.0.113.5\n    user: deploy\n 
             no_hooks: false,
             allow_untrusted_hooks: false,
             notify: false,
+            only_step: None,
+            from_step: None,
         };
         let result = DeployResult {
             target: DeployTarget::Server,
@@ -6920,6 +7836,7 @@ deploy:\n  target: server\n  server:\n    host: 203.0.113.5\n    user: deploy\n 
             "runc",
             &cred_manager,
             HookPolicy::default(),
+            StepSelection::all(),
         );
         assert!(result.is_err());
 
@@ -9988,7 +10905,7 @@ services:
         )
         .unwrap();
         let mut paths = Vec::new();
-        collect_compose_env_file_paths_from_doc(&doc, root, &mut paths).unwrap();
+        collect_compose_env_file_paths_from_doc(&doc, root, root, &mut paths).unwrap();
         assert_eq!(
             paths,
             vec![PathBuf::from("/project/device-api/docker/prod/.env")]
@@ -10008,7 +10925,7 @@ services:
         )
         .unwrap();
         let mut paths = Vec::new();
-        collect_compose_env_file_paths_from_doc(&doc, root, &mut paths).unwrap();
+        collect_compose_env_file_paths_from_doc(&doc, root, root, &mut paths).unwrap();
         assert_eq!(paths, vec![PathBuf::from("/project/data/env")]);
     }
 
@@ -10024,11 +10941,82 @@ services:
         )
         .unwrap();
         let mut paths = Vec::new();
-        let err = collect_compose_env_file_paths_from_doc(&doc, root, &mut paths).unwrap_err();
+        let err =
+            collect_compose_env_file_paths_from_doc(&doc, root, root, &mut paths).unwrap_err();
         assert!(
             err.to_string().contains("project-root-relative"),
             "expected root-relative rejection, got: {err}"
         );
+    }
+
+    /// Project with the compose in docker/prod/, as syncopia lays it out.
+    fn subdir_compose_root(env_file: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docker/prod")).unwrap();
+        std::fs::create_dir_all(root.join("device-api/docker/prod")).unwrap();
+        std::fs::write(root.join("docker/prod/.env"), "A=1\n").unwrap();
+        std::fs::write(root.join("device-api/docker/prod/.env"), "B=2\n").unwrap();
+        let compose = root.join("docker/prod/compose.yml");
+        std::fs::write(
+            &compose,
+            format!("services:\n  device-api:\n    env_file: {env_file}\n"),
+        )
+        .unwrap();
+        (dir, compose)
+    }
+
+    #[test]
+    fn test_env_file_escape_error_names_the_root_relative_path() {
+        let (dir, compose) = subdir_compose_root("../../device-api/docker/prod/.env");
+
+        let err = collect_compose_env_file_paths(&compose, dir.path()).unwrap_err();
+
+        let message = err.to_string();
+        assert!(message.contains("env_file_outside_project"), "{message}");
+        assert!(
+            message.contains("write it as 'device-api/docker/prod/.env'"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_compose_relative_env_file_error_names_the_root_relative_path() {
+        // `.env` next to docker/prod/compose.yml, none at the project root:
+        // resolving from the root must not pass (or be created from an
+        // example) silently.
+        let (dir, compose) = subdir_compose_root(".env");
+
+        let err = collect_compose_env_file_paths(&compose, dir.path()).unwrap_err();
+
+        let message = err.to_string();
+        assert!(
+            message.contains("write it as 'docker/prod/.env'"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_env_file_resolving_to_different_files_from_each_base_is_rejected() {
+        // A dev `.env` at the root must not stand in for docker/prod/.env.
+        let (dir, compose) = subdir_compose_root(".env");
+        std::fs::write(dir.path().join(".env"), "DEV=1\n").unwrap();
+
+        let message = collect_compose_env_file_paths(&compose, dir.path())
+            .unwrap_err()
+            .to_string();
+
+        assert!(message.contains("ambiguous"), "{message}");
+        assert!(message.contains("'docker/prod/.env'"), "{message}");
+    }
+
+    #[test]
+    fn test_root_relative_env_file_in_subdir_compose_is_accepted() {
+        let (dir, compose) = subdir_compose_root("device-api/docker/prod/.env");
+
+        let paths = collect_compose_env_file_paths(&compose, dir.path()).unwrap();
+
+        assert_eq!(paths, vec![dir.path().join("device-api/docker/prod/.env")]);
     }
 
     #[test]
@@ -10045,7 +11033,7 @@ services:
         )
         .unwrap();
         let mut paths = Vec::new();
-        assert!(collect_compose_env_file_paths_from_doc(&doc, root, &mut paths).is_err());
+        assert!(collect_compose_env_file_paths_from_doc(&doc, root, root, &mut paths).is_err());
 
         // Mapping form ({path: ...}).
         let doc = serde_yaml::from_str(
@@ -10058,7 +11046,7 @@ services:
         )
         .unwrap();
         let mut paths = Vec::new();
-        assert!(collect_compose_env_file_paths_from_doc(&doc, root, &mut paths).is_err());
+        assert!(collect_compose_env_file_paths_from_doc(&doc, root, root, &mut paths).is_err());
     }
 
     #[test]
@@ -10075,7 +11063,7 @@ services:
         )
         .unwrap();
         let mut paths = Vec::new();
-        collect_compose_env_file_paths_from_doc(&doc, root, &mut paths).unwrap();
+        collect_compose_env_file_paths_from_doc(&doc, root, root, &mut paths).unwrap();
         assert_eq!(paths, vec![PathBuf::from("/etc/app/.env")]);
     }
 }

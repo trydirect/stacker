@@ -2701,7 +2701,7 @@ fn parse_env_content(content: &str, vars: &mut HashMap<String, String>) {
                 continue;
             }
 
-            let mut value = value.trim().to_string();
+            let mut value = strip_inline_comment(value).trim().to_string();
             if (value.starts_with('"') && value.ends_with('"'))
                 || (value.starts_with('\'') && value.ends_with('\''))
             {
@@ -2711,6 +2711,30 @@ fn parse_env_content(content: &str, vars: &mut HashMap<String, String>) {
             }
             vars.insert(key.to_string(), value);
         }
+    }
+}
+
+/// Drop a trailing `# comment` from an env-file value, as dotenv and Docker
+/// Compose do: in an unquoted value `#` starts a comment only after
+/// whitespace (`pa#ss` stays whole); a quoted value keeps everything up to
+/// its closing quote. Anything else is returned unchanged.
+fn strip_inline_comment(value: &str) -> &str {
+    let start = value.trim_start();
+    if let Some(quote) = start.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        if let Some(end) = start[1..].find(quote) {
+            let rest = start[end + 2..].trim_start();
+            if rest.is_empty() || rest.starts_with('#') {
+                return &start[..end + 2];
+            }
+        }
+        return value;
+    }
+    match value
+        .char_indices()
+        .find(|&(i, c)| c == '#' && value[..i].ends_with(char::is_whitespace))
+    {
+        Some((i, _)) => &value[..i],
+        None => value,
     }
 }
 
@@ -4673,6 +4697,40 @@ app:
                 .map(String::as_str),
             Some("s3cret"),
         );
+    }
+
+    // A trailing comment is not part of the value. `.env.example` templates
+    // write `STACKER_DOCKER_USERNAME=changeme   # secret`; a `.env` copied from
+    // one sent `user   # secret` to the Docker Hub login. As in dotenv and
+    // Docker Compose, `#` starts a comment only after whitespace.
+    #[test]
+    fn env_file_values_drop_trailing_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "ENVC_PLAIN=user   # secret\n\
+             ENVC_TAB=user\t# secret\n\
+             ENVC_HASH_INSIDE=pa#ss\n\
+             ENVC_EMPTY=                 # secret\n\
+             ENVC_DOUBLE=\"a # b\"   # secret\n\
+             ENVC_SINGLE='c # d'\n",
+        )
+        .unwrap();
+        let config_path = dir.path().join("stacker.yml");
+        std::fs::write(
+            &config_path,
+            "name: demo\napp:\n  type: node\nenv:\n  PLAIN: ${ENVC_PLAIN}\n  TAB: ${ENVC_TAB}\n  HASH_INSIDE: ${ENVC_HASH_INSIDE}\n  EMPTY: ${ENVC_EMPTY}\n  DOUBLE: ${ENVC_DOUBLE}\n  SINGLE: ${ENVC_SINGLE}\n",
+        )
+        .unwrap();
+
+        let config = StackerConfig::from_file(&config_path).unwrap();
+        let get = |key: &str| config.env.get(key).map(String::as_str);
+        assert_eq!(get("PLAIN"), Some("user"));
+        assert_eq!(get("TAB"), Some("user"));
+        assert_eq!(get("HASH_INSIDE"), Some("pa#ss"));
+        assert_eq!(get("EMPTY"), Some(""));
+        assert_eq!(get("DOUBLE"), Some("a # b"));
+        assert_eq!(get("SINGLE"), Some("c # d"));
     }
 
     // BUGS.md #12: `${VAR}` placeholders whose value is a `.env.example`

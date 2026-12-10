@@ -1,0 +1,18 @@
+[package]
+name = "stacker-plan"
+version = "0.1.0"
+edition = "2021"
+description = "Detect -> plan -> render engine for Stacker: turns a project directory into a Dockerfile, .dockerignore and stacker.yml"
+license = "MIT"
+repository = "https://github.com/trydirect/stacker"
+homepage = "https://github.com/trydirect/stacker/tree/main/crates/stacker-plan"
+documentation = "https://docs.rs/stacker-plan"
+readme = "README.md"
+keywords = ["docker", "dockerfile", "deployment", "stacker", "detection"]
+categories = ["development-tools", "command-line-utilities"]
+
+[lib]
+name = "stacker_plan"
+path = "src/lib.rs"
+
+[dependencies]

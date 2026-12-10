@@ -162,6 +162,7 @@ fn build_payload(
         project_name: Some(project.name.clone()),
         stacker_email: Some(user.email.clone()),
         deployed_at: deployment.updated_at.to_rfc3339(),
+        progress: None,
     })
     .unwrap_or_else(|_| serde_json::json!({}));
 
@@ -245,6 +246,7 @@ fn build_legacy_payload(
             .updated_at
             .clone()
             .unwrap_or_else(|| Utc::now().to_rfc3339()),
+        progress: None,
     })
     .unwrap_or_else(|_| serde_json::json!({}));
 

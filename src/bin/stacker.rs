@@ -127,7 +127,11 @@ enum StackerCommands {
         #[arg(long, value_name = "TARGET")]
         target: Option<String>,
         /// Deploy environment/profile, e.g. development, staging, production
-        #[arg(long = "env", alias = "environment", value_name = "ENVIRONMENT")]
+        #[arg(
+            long = "env",
+            visible_alias = "environment",
+            value_name = "ENVIRONMENT"
+        )]
         environment: Option<String>,
         /// Path to stacker.yml (default: ./stacker.yml)
         #[arg(long, value_name = "FILE")]
@@ -193,6 +197,14 @@ enum StackerCommands {
         /// Send a terminal/desktop notification when deploy finishes.
         #[arg(long)]
         notify: bool,
+        /// Run only one pipeline step instead of the full deploy:
+        /// validate|generate|pre-build|deploy|post-deploy
+        #[arg(long = "only", visible_alias = "only-step", value_name = "STEP", conflicts_with_all = ["from_step", "service", "plan", "apply_plan"])]
+        only_step: Option<String>,
+        /// Run from one pipeline step through the end of the pipeline:
+        /// validate|generate|pre-build|deploy|post-deploy
+        #[arg(long = "from", value_name = "STEP", conflicts_with_all = ["only_step", "service", "plan", "apply_plan"])]
+        from_step: Option<String>,
     },
     /// Synchronize project configuration without deploying it
     Sync {
@@ -203,7 +215,11 @@ enum StackerCommands {
         #[arg(long, value_name = "HASH")]
         deployment: Option<String>,
         /// Environment/profile to synchronize
-        #[arg(long = "env", alias = "environment", value_name = "ENVIRONMENT")]
+        #[arg(
+            long = "env",
+            visible_alias = "environment",
+            value_name = "ENVIRONMENT"
+        )]
         environment: Option<String>,
         /// Verify that Stacker acknowledged the synchronized configuration
         #[arg(long)]
@@ -262,8 +278,28 @@ enum StackerCommands {
         #[arg(long)]
         limit: Option<u32>,
     },
+    /// List the apps of the deployment (what is in my stack)
+    #[command(visible_alias = "list-apps")]
+    Apps {
+        /// Output in JSON format
+        #[arg(long)]
+        json: bool,
+        /// Deployment hash (auto-resolved when omitted)
+        #[arg(long)]
+        deployment: Option<String>,
+    },
+    /// List the docker services of the deployment with container state (incl. stopped)
+    #[command(visible_alias = "list-services")]
+    Services {
+        /// Output in JSON format
+        #[arg(long)]
+        json: bool,
+        /// Deployment hash (auto-resolved when omitted)
+        #[arg(long)]
+        deployment: Option<String>,
+    },
     /// List all available marketplace application templates
-    #[command(visible_alias = "catalog", visible_alias = "apps")]
+    #[command(visible_alias = "catalog")]
     Templates {
         /// Filter by category code
         #[arg(long)]
@@ -907,12 +943,16 @@ enum ServiceCommands {
         #[arg(long)]
         deployment: Option<String>,
         /// Deploy environment/profile, e.g. local, dev, prod
-        #[arg(long = "env", alias = "environment", value_name = "ENVIRONMENT")]
+        #[arg(
+            long = "env",
+            visible_alias = "environment",
+            value_name = "ENVIRONMENT"
+        )]
         environment: Option<String>,
-        /// Print a read-only deploy-app plan instead of applying changes
+        /// Print a read-only app deploy plan instead of applying changes
         #[arg(long)]
         plan: bool,
-        /// Revalidate and apply a previously generated deploy-app plan fingerprint
+        /// Revalidate and apply a previously generated app deploy plan fingerprint
         #[arg(long, value_name = "FINGERPRINT", conflicts_with = "plan")]
         apply_plan: Option<String>,
     },
@@ -1301,7 +1341,11 @@ This does not create or change secret values. Use `stacker secrets set` first."
         #[arg(long)]
         deployment: Option<String>,
         /// Deploy environment/profile, e.g. local, dev, prod
-        #[arg(long = "env", alias = "environment", value_name = "ENVIRONMENT")]
+        #[arg(
+            long = "env",
+            visible_alias = "environment",
+            value_name = "ENVIRONMENT"
+        )]
         environment: Option<String>,
     },
     /// Delete a local .env secret or a remote Vault-backed secret
@@ -1588,6 +1632,69 @@ enum PipeCommands {
     },
 }
 
+/// Arguments shared by `agent deploy`, `agent add` and `agent update`
+/// (BUGS.md #58: the three verbs take the same knobs).
+#[derive(Debug, clap::Args)]
+pub struct DeployAppArgs {
+    /// App code to deploy
+    pub app: String,
+    /// Docker image to use (overrides compose config)
+    #[arg(long)]
+    pub image: Option<String>,
+    /// Force recreate the container
+    #[arg(long)]
+    pub force: bool,
+    /// Container runtime: "runc" (default) or "kata"
+    #[arg(long, default_value = "runc")]
+    pub runtime: String,
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+    /// Deployment hash
+    #[arg(long)]
+    pub deployment: Option<String>,
+    /// Deploy environment/profile, e.g. local, dev, prod
+    #[arg(
+        long = "env",
+        visible_alias = "environment",
+        value_name = "ENVIRONMENT"
+    )]
+    pub environment: Option<String>,
+    /// Print a read-only app deploy plan instead of applying changes
+    #[arg(long)]
+    pub plan: bool,
+    /// Revalidate and apply a previously generated app deploy plan fingerprint
+    #[arg(long, value_name = "FINGERPRINT", conflicts_with = "plan")]
+    pub apply_plan: Option<String>,
+}
+
+fn build_deploy_app_command(
+    args: DeployAppArgs,
+) -> stacker::console::commands::cli::agent::AgentDeployAppCommand {
+    let DeployAppArgs {
+        app,
+        image,
+        force,
+        runtime,
+        json,
+        deployment,
+        environment,
+        plan,
+        apply_plan,
+    } = args;
+    stacker::console::commands::cli::agent::AgentDeployAppCommand::new(
+        app,
+        image,
+        force,
+        runtime,
+        json,
+        deployment,
+        environment,
+    )
+    .with_plan(plan)
+    .with_apply_plan(apply_plan)
+}
+
 #[derive(Debug, Subcommand)]
 enum AgentCommands {
     /// Check container health on the remote deployment
@@ -1649,37 +1756,25 @@ enum AgentCommands {
         deployment: Option<String>,
     },
     /// Deploy/update an app container on the remote deployment
-    #[command(name = "deploy-app")]
+    #[command(name = "deploy", alias = "deploy-app")]
     DeployApp {
-        /// App code to deploy
-        app: String,
-        /// Docker image to use (overrides compose config)
-        #[arg(long)]
-        image: Option<String>,
-        /// Force recreate the container
-        #[arg(long)]
-        force: bool,
-        /// Container runtime: "runc" (default) or "kata"
-        #[arg(long, default_value = "runc")]
-        runtime: String,
-        /// Output in JSON format
-        #[arg(long)]
-        json: bool,
-        /// Deployment hash
-        #[arg(long)]
-        deployment: Option<String>,
-        /// Deploy environment/profile, e.g. local, dev, prod
-        #[arg(long = "env", alias = "environment", value_name = "ENVIRONMENT")]
-        environment: Option<String>,
-        /// Print a read-only deploy-app plan instead of applying changes
-        #[arg(long)]
-        plan: bool,
-        /// Revalidate and apply a previously generated deploy-app plan fingerprint
-        #[arg(long, value_name = "FINGERPRINT", conflicts_with = "plan")]
-        apply_plan: Option<String>,
+        #[command(flatten)]
+        args: DeployAppArgs,
         /// Add an app this deployment does not have yet, instead of updating one
         #[arg(long = "new-app")]
         new_app: bool,
+    },
+    /// Add an app this deployment does not have yet (fails if it exists)
+    #[command(name = "add")]
+    Add {
+        #[command(flatten)]
+        args: DeployAppArgs,
+    },
+    /// Update an app of this deployment (fails if it does not exist)
+    #[command(name = "update")]
+    Update {
+        #[command(flatten)]
+        args: DeployAppArgs,
     },
     /// Remove an app container from the remote deployment
     #[command(name = "remove-app")]
@@ -2274,6 +2369,8 @@ fn get_command(
             no_hooks,
             allow_untrusted_hooks,
             notify,
+            only_step,
+            from_step,
         } => Box::new(
             stacker::console::commands::cli::deploy::DeployCommand::new(
                 target,
@@ -2293,6 +2390,7 @@ fn get_command(
             .with_plan(plan)
             .with_apply_plan(apply_plan)
             .with_hook_flags(no_hooks, allow_untrusted_hooks)
+            .with_step_selection(only_step, from_step)
             .with_notify(notify),
         ),
         StackerCommands::Sync {
@@ -3005,31 +3103,16 @@ fn get_command(
                 } => Box::new(agent::AgentRestartCommand::new(
                     app, force, json, deployment,
                 )),
-                AgentCommands::DeployApp {
-                    app,
-                    image,
-                    force,
-                    runtime,
-                    json,
-                    deployment,
-                    environment,
-                    plan,
-                    apply_plan,
-                    new_app,
-                } => Box::new(
-                    agent::AgentDeployAppCommand::new(
-                        app,
-                        image,
-                        force,
-                        runtime,
-                        json,
-                        deployment,
-                        environment,
-                    )
-                    .with_plan(plan)
-                    .with_apply_plan(apply_plan)
-                    .with_new_app(new_app),
+                AgentCommands::DeployApp { args, new_app } => Box::new(
+                    build_deploy_app_command(args)
+                        .with_intent(agent::AppIntent::Deploy { new_app }),
                 ),
+                AgentCommands::Add { args } => {
+                    Box::new(build_deploy_app_command(args).with_intent(agent::AppIntent::Add))
+                }
+                AgentCommands::Update { args } => {
+                    Box::new(build_deploy_app_command(args).with_intent(agent::AppIntent::Update))
+                }
                 AgentCommands::RemoveApp {
                     app,
                     volumes,
@@ -3202,6 +3285,12 @@ fn get_command(
                 query, json, limit,
             ),
         ),
+        StackerCommands::Apps { json, deployment } => Box::new(
+            stacker::console::commands::cli::agent::AppsCommand::new(json, deployment),
+        ),
+        StackerCommands::Services { json, deployment } => Box::new(
+            stacker::console::commands::cli::agent::ServicesCommand::new(json, deployment),
+        ),
         StackerCommands::Templates {
             category,
             tag,
@@ -3309,6 +3398,87 @@ mod tests {
             }
             _ => panic!("expected deploy command"),
         }
+    }
+
+    #[test]
+    fn test_only_flag_and_only_step_alias_parse_identically() {
+        for flag in ["--only", "--only-step"] {
+            let cli = Cli::try_parse_from(["stacker", "deploy", flag, "generate"]).unwrap();
+            match cli.command.unwrap() {
+                StackerCommands::Deploy { only_step, .. } => {
+                    assert_eq!(only_step.as_deref(), Some("generate"), "flag {flag}");
+                }
+                _ => panic!("expected deploy command"),
+            }
+        }
+    }
+
+    fn agent_verb(name: &str) -> &'static str {
+        let cli = Cli::try_parse_from(["stacker", "agent", name, "hello", "--image", "x:1"])
+            .unwrap_or_else(|e| panic!("agent {name} must parse: {e}"));
+        match cli.command.unwrap() {
+            StackerCommands::Agent { command } => match command {
+                AgentCommands::DeployApp { .. } => "deploy",
+                AgentCommands::Add { .. } => "add",
+                AgentCommands::Update { .. } => "update",
+                other => panic!("agent {name} resolved to unexpected command: {other:?}"),
+            },
+            _ => panic!("expected agent command"),
+        }
+    }
+
+    #[test]
+    fn test_agent_app_verbs_resolve_to_their_own_commands() {
+        // `deploy` = create-or-update (hidden compat alias `deploy-app`),
+        // `add` = must not exist yet, `update` = must already exist (BUGS.md #58).
+        assert_eq!(agent_verb("deploy"), "deploy");
+        assert_eq!(
+            agent_verb("deploy-app"),
+            "deploy",
+            "deploy-app is the hidden compatibility alias"
+        );
+        assert_eq!(agent_verb("add"), "add");
+        assert_eq!(agent_verb("update"), "update");
+    }
+
+    #[test]
+    fn test_new_and_renamed_aliases_are_visible_in_help() {
+        // Aliases that work but never appear in --help are undiscoverable;
+        // every alias must show up in the rendered help.
+        let mut root = Cli::command();
+        let deploy_help = render_command_help(
+            root.find_subcommand_mut("deploy")
+                .expect("deploy subcommand"),
+        );
+        assert!(deploy_help.contains("--only"), "canonical flag missing");
+        assert!(
+            deploy_help.contains("only-step"),
+            "--only-step alias must be documented in help"
+        );
+        assert!(
+            deploy_help.contains("--environment"),
+            "--environment alias must be documented in help"
+        );
+
+        let mut root = Cli::command();
+        let agent_help =
+            render_command_help(root.find_subcommand_mut("agent").expect("agent subcommand"));
+        assert!(
+            agent_help.contains("deploy"),
+            "agent deploy must be listed in help"
+        );
+        assert!(
+            agent_help.contains("add"),
+            "agent add must be listed in help"
+        );
+        assert!(
+            agent_help.contains("update"),
+            "agent update must be documented in help"
+        );
+        assert!(
+            !agent_help.contains("deploy-app"),
+            "deploy-app is a hidden compatibility alias (BUGS.md #58): new readers see one way"
+        );
     }
 
     #[test]
