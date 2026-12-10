@@ -303,6 +303,14 @@ Feature: Bake-time sanitization of a build box
       And the unit copies "/etc/stacker/env" to the compose's .env before starting
       And the unit is started at boot
 
+    Scenario: What finalize wrote is on disk before the snapshot
+      # The snapshot images a running disk seconds after finalize. ext4
+      # writes file contents back later than the call that wrote them, so
+      # without a flush the boot unit reached preview-base v4 empty, and
+      # systemd treated it as masked.
+      When the finalize flush commands are produced
+      Then they include "sync"
+
   Rule: values a buyer would silently lose stop the bake
 
     Scenario: A service reading through env_file loses its non-contract values
