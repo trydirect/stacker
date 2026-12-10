@@ -12,6 +12,12 @@ pub trait FileSource {
     fn exists(&self, path: &str) -> bool;
     /// File contents as a string (UTF-8 lossy is fine for detection).
     fn read(&self, path: &str) -> Option<String>;
+    /// Names of the entries directly inside `dir` (`""` = project root), in
+    /// any order. Used for the bounded marker scans (`FastAPI(`, `wsgi.py`);
+    /// the default keeps custom sources source-compatible (added 0.2.0).
+    fn list(&self, _dir: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A real project directory (paths relative to its root).
@@ -33,6 +39,16 @@ impl FileSource for FsSource {
         std::fs::read(self.root.join(path))
             .ok()
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+    fn list(&self, dir: &str) -> Vec<String> {
+        std::fs::read_dir(self.root.join(dir))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -59,6 +75,23 @@ impl FileSource for MemSource {
     }
     fn read(&self, path: &str) -> Option<String> {
         self.files.get(path).cloned()
+    }
+    fn list(&self, dir: &str) -> Vec<String> {
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut names: Vec<String> = self
+            .files
+            .keys()
+            .filter_map(|path| path.strip_prefix(prefix.as_str()))
+            .filter_map(|rest| rest.split('/').next())
+            .map(|name| name.to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 }
 
@@ -91,6 +124,12 @@ pub enum Framework {
     Fastify,
     /// NestJS server.
     Nest,
+    /// Django: `manage.py` or `django` in the dependency manifests.
+    Django,
+    /// Flask: `Flask(` in the code or `flask` in the dependency manifests.
+    Flask,
+    /// FastAPI: `FastAPI(` in the code (the marker, not just the dependency).
+    FastAPI,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +139,7 @@ pub enum PackageManager {
     Pnpm,
     Bun,
     Pip,
+    Poetry,
     Uv,
 }
 
@@ -130,6 +170,9 @@ pub struct Detection {
     /// `scripts.build` exists in package.json - the plan runs it, and a failing
     /// build fails the image (never `|| true`).
     pub has_build_script: bool,
+    /// `requirements.txt` exists - pip installs from it; without it pip
+    /// installs the project itself (pyproject.toml / setup.py).
+    pub has_requirements: bool,
     pub confidence: Confidence,
     /// Why each decision was made - goes into the PR comment and AI context.
     pub evidence: Vec<String>,
@@ -142,20 +185,12 @@ pub fn detect(fs: &dyn FileSource) -> Detection {
     if fs.exists("package.json") {
         return detect_node(fs, &mut evidence);
     }
-    if fs.exists("requirements.txt") || fs.exists("pyproject.toml") {
-        evidence.push("requirements.txt/pyproject.toml present".into());
-        return Detection {
-            kind: Kind::Python,
-            package_manager: if fs.exists("uv.lock") {
-                Some(PackageManager::Uv)
-            } else {
-                Some(PackageManager::Pip)
-            },
-            runtime_version: fs.read(".python-version").map(|v| v.trim().to_string()),
-            port: Some(8000),
-            confidence: Confidence::Uncertain,
-            ..empty(evidence)
-        };
+    if fs.exists("requirements.txt")
+        || fs.exists("pyproject.toml")
+        || fs.exists("Pipfile")
+        || fs.exists("setup.py")
+    {
+        return detect_python(fs, &mut evidence);
     }
     if fs.exists("go.mod") {
         evidence.push("go.mod present".into());
@@ -213,9 +248,326 @@ fn empty(evidence: Vec<String>) -> Detection {
         start_command: None,
         static_out: None,
         has_build_script: false,
+        has_requirements: false,
         confidence: Confidence::Unknown,
         evidence,
     }
+}
+
+/// Python: package manager by lock file (uv.lock -> uv, poetry.lock -> poetry,
+/// otherwise pip), framework by code markers first and dependency names after,
+/// start command from the `Procfile` first and the framework default second.
+///
+/// The entry module for `gunicorn`/`uvicorn` is *searched* in the code
+/// (`FastAPI(`, `Flask(`, `wsgi.py`, `DJANGO_SETTINGS_MODULE`) instead of
+/// assumed - a wrong module name is a container that boots and dies, which the
+/// caller sees as "not detected at all".
+fn detect_python(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
+    for manifest in ["requirements.txt", "pyproject.toml", "Pipfile", "setup.py"] {
+        if fs.exists(manifest) {
+            evidence.push(format!("{manifest} present"));
+        }
+    }
+
+    // Package manager: the lock file is the source of truth (spec 2026-12-10).
+    let package_manager = if fs.exists("uv.lock") {
+        evidence.push("uv (uv.lock)".into());
+        Some(PackageManager::Uv)
+    } else if fs.exists("poetry.lock") {
+        evidence.push("poetry (poetry.lock)".into());
+        Some(PackageManager::Poetry)
+    } else if fs.exists("requirements.txt") || fs.exists("pyproject.toml") {
+        evidence.push("pip (no lock file)".into());
+        Some(PackageManager::Pip)
+    } else {
+        // Pipfile-only: no pipenv rule exists, so no plan can be honest here.
+        evidence.push("Pipfile without a pip/poetry/uv lock - no install rule".into());
+        return Detection {
+            kind: Kind::Python,
+            confidence: Confidence::Unknown,
+            ..empty(evidence.clone())
+        };
+    };
+
+    // Runtime version: .python-version -> runtime.txt ("python-3.11.9").
+    let runtime_version = fs
+        .read(".python-version")
+        .map(|v| v.trim().to_string())
+        .or_else(|| fs.read("runtime.txt").map(|v| python_pin_from(&v)));
+    if runtime_version.is_some() {
+        evidence.push("python version pinned by .python-version/runtime.txt".into());
+    }
+
+    let has_requirements = fs.exists("requirements.txt");
+
+    // Framework: explicit markers in code win, dependency names follow.
+    let fastapi = find_py_marker(fs, "FastAPI(");
+    let flask = find_py_marker(fs, "Flask(");
+    let django_module = django_wsgi_module(fs);
+    let framework = if django_module.is_some() || fs.exists("manage.py") {
+        evidence.push("django (manage.py)".into());
+        Some(Framework::Django)
+    } else if let Some((module, _)) = &fastapi {
+        evidence.push(format!("fastapi (FastAPI( in {module}.py)"));
+        Some(Framework::FastAPI)
+    } else if let Some((module, _)) = &flask {
+        evidence.push(format!("flask (Flask( in {module}.py)"));
+        Some(Framework::Flask)
+    } else if dep_in_manifests(fs, "django") {
+        evidence.push("django (dependency)".into());
+        Some(Framework::Django)
+    } else if dep_in_manifests(fs, "flask") {
+        evidence.push("flask (dependency)".into());
+        Some(Framework::Flask)
+    } else if dep_in_manifests(fs, "fastapi") {
+        evidence.push("fastapi (dependency, no FastAPI( marker)".into());
+        Some(Framework::FastAPI)
+    } else {
+        None
+    };
+
+    // Start command: Procfile wins (the user wrote it); then the framework
+    // default. Generated commands bind 0.0.0.0 explicitly - a server listening
+    // on 127.0.0.1 is unreachable from outside the container.
+    let (start_command, confidence) = if let Some(cmd) = procfile_web(fs) {
+        evidence.push(format!("Procfile `web:` wins: `{cmd}`"));
+        (Some(cmd), Confidence::Confident)
+    } else {
+        match framework {
+            Some(Framework::Django) => match django_module {
+                Some(module) => {
+                    let start = format!("gunicorn {module}.wsgi --bind 0.0.0.0:${{PORT}}");
+                    evidence.push(format!("server: start command `{start}`"));
+                    (Some(start), Confidence::Confident)
+                }
+                None => {
+                    evidence.push("django without a resolvable wsgi module".into());
+                    (None, Confidence::Unknown)
+                }
+            },
+            Some(Framework::Flask) => {
+                let (module, var) = match &flask {
+                    Some((module, var)) => (module.clone(), var.clone()),
+                    // Spec default: a Flask app in app.py exposing `app`.
+                    None => ("app".to_string(), "app".to_string()),
+                };
+                let start = format!("gunicorn {module}:{var} --bind 0.0.0.0:${{PORT}}");
+                evidence.push(format!("server: start command `{start}`"));
+                (Some(start), Confidence::Confident)
+            }
+            Some(Framework::FastAPI) => match &fastapi {
+                Some((module, var)) => {
+                    let start = format!("uvicorn {module}:{var} --host 0.0.0.0 --port ${{PORT}}");
+                    evidence.push(format!("server: start command `{start}`"));
+                    (Some(start), Confidence::Confident)
+                }
+                None => {
+                    evidence
+                        .push("fastapi without a FastAPI( marker - entry module unknown".into());
+                    (None, Confidence::Unknown)
+                }
+            },
+            _ => {
+                if fs.exists("main.py") {
+                    evidence.push("no framework marker: plain `python main.py`".into());
+                    (Some("python main.py".into()), Confidence::Uncertain)
+                } else {
+                    evidence.push("no entry point found".into());
+                    (None, Confidence::Unknown)
+                }
+            }
+        }
+    };
+
+    Detection {
+        kind: Kind::Python,
+        framework,
+        package_manager,
+        runtime_version,
+        // PORT goes into the image env; the generated commands bind ${PORT}.
+        port: Some(8000),
+        start_command,
+        static_out: None,
+        has_build_script: false,
+        has_requirements,
+        confidence,
+        evidence: evidence.clone(),
+    }
+}
+
+/// `web: <command>` from the Procfile - the user's explicit start command.
+fn procfile_web(fs: &dyn FileSource) -> Option<String> {
+    let content = fs.read("Procfile")?;
+    content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("web:"))
+        .map(|cmd| cmd.trim().to_string())
+        .filter(|cmd| !cmd.is_empty())
+}
+
+/// The Django project module from `manage.py`:
+/// `os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'mysite.settings')`
+/// resolves to `mysite` (the `gunicorn mysite.wsgi` target).
+fn django_wsgi_module(fs: &dyn FileSource) -> Option<String> {
+    let manage = fs.read("manage.py").or_else(|| {
+        walk_py(fs)
+            .into_iter()
+            .find(|path| path.ends_with("manage.py"))
+            .and_then(|path| fs.read(&path))
+    })?;
+    if let Some(settings) = quoted_after(&manage, "DJANGO_SETTINGS_MODULE") {
+        let module = settings.split('.').next().unwrap_or_default().to_string();
+        let is_module = !module.is_empty()
+            && module
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if is_module {
+            return Some(module);
+        }
+    }
+    // No settings module spelled out: fall back to the wsgi.py location.
+    walk_py(fs)
+        .into_iter()
+        .find(|path| path.ends_with("wsgi.py"))
+        .map(|path| py_module(&path))
+}
+
+/// The first quoted string after `marker` in `content`. When the marker is
+/// itself quoted (`'DJANGO_SETTINGS_MODULE'`) its closing quote is skipped, so
+/// the *next* string (the value) is what comes back.
+fn quoted_after(content: &str, marker: &str) -> Option<String> {
+    let at = content.find(marker)? + marker.len();
+    let mut rest = &content[at..];
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        rest = &rest[1..];
+    }
+    let quote = rest.find(['"', '\''])?;
+    let quote_char = rest.as_bytes()[quote] as char;
+    let body = &rest[quote + 1..];
+    let end = body.find(quote_char)?;
+    Some(body[..end].to_string())
+}
+
+/// The variable assigned right before a `Marker(` call: `app = FastAPI(` is
+/// `app`; anything that is not an identifier (`return FastAPI(`) falls back to
+/// `app`, the universal convention.
+fn var_before_call(content: &str, marker: &str) -> String {
+    const NOT_A_VARIABLE: [&str; 7] = [
+        "return", "class", "def", "import", "from", "yield", "assert",
+    ];
+    let Some(at) = content.find(marker) else {
+        return "app".to_string();
+    };
+    let before = content[..at].trim_end().trim_end_matches('=').trim_end();
+    let ident: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if ident.is_empty() || NOT_A_VARIABLE.contains(&ident.as_str()) {
+        "app".to_string()
+    } else {
+        ident
+    }
+}
+
+/// First `.py` file containing `marker`, as `(module, variable)`.
+fn find_py_marker(fs: &dyn FileSource, marker: &str) -> Option<(String, String)> {
+    walk_py(fs).into_iter().find_map(|path| {
+        let content = fs.read(&path)?;
+        content
+            .contains(marker)
+            .then(|| (py_module(&path), var_before_call(&content, marker)))
+    })
+}
+
+/// Dependency manifests mention `dep` (case-insensitive substring - the
+/// manifests are small and the names are unique enough).
+fn dep_in_manifests(fs: &dyn FileSource, dep: &str) -> bool {
+    ["requirements.txt", "pyproject.toml", "Pipfile"]
+        .iter()
+        .any(|manifest| {
+            fs.read(manifest)
+                .map(|body| body.to_lowercase().contains(dep))
+                .unwrap_or(false)
+        })
+}
+
+/// `src/app.py` -> `src.app`; `app/__init__.py` -> `app`.
+fn py_module(path: &str) -> String {
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let path = path.strip_suffix(".py").unwrap_or(path);
+    if let Some(dir) = path.strip_suffix("/__init__") {
+        return dir.replace('/', ".");
+    }
+    path.replace('/', ".")
+}
+
+/// The python version pin of a `runtime.txt` ("python-3.11.9" -> "3.11.9").
+fn python_pin_from(runtime_txt: &str) -> String {
+    let line = runtime_txt.trim();
+    let at = line
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(line.len());
+    let pin = &line[at..];
+    if pin.is_empty() {
+        line.to_string()
+    } else {
+        pin.to_string()
+    }
+}
+
+/// The `.py` files of the project, sorted for determinism. A bounded walk
+/// (`FileSource::list`): skipped directories are build/venv noise, and the
+/// caps keep a pathological tree from turning detection into a crawl.
+fn walk_py(fs: &dyn FileSource) -> Vec<String> {
+    const SKIP_DIRS: [&str; 13] = [
+        ".git",
+        ".stacker",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "site-packages",
+        "target",
+        "dist",
+        "build",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+    ];
+    const MAX_DEPTH: usize = 8;
+    const MAX_FILES: usize = 500;
+
+    let mut files = Vec::new();
+    let mut dirs = vec![(String::new(), 0usize)];
+    while let Some((dir, depth)) = dirs.pop() {
+        if depth >= MAX_DEPTH || files.len() >= MAX_FILES {
+            continue;
+        }
+        let mut children = fs.list(&dir);
+        children.sort();
+        for name in children {
+            if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let path = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            if path.ends_with(".py") {
+                files.push(path);
+            } else {
+                dirs.push((path, depth + 1));
+            }
+        }
+    }
+    files.sort();
+    files
 }
 
 fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
@@ -354,6 +706,11 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
                 }
             }
         }
+        // This function detects node projects only; the python frameworks are
+        // produced by `detect_python` and never reach this match.
+        Some(Framework::Django) | Some(Framework::Flask) | Some(Framework::FastAPI) => {
+            unreachable!("python frameworks come from detect_python")
+        }
     };
 
     Detection {
@@ -365,6 +722,7 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
         start_command,
         static_out,
         has_build_script: script(&pkg, "build").is_some(),
+        has_requirements: false,
         confidence,
         evidence: evidence.clone(),
     }
@@ -503,5 +861,130 @@ mod tests {
             "evidence: {:?}",
             d.evidence
         );
+    }
+
+    #[test]
+    fn python_package_manager_follows_the_lock_files() {
+        let uv = detect(&MemSource::new(&[
+            ("pyproject.toml", "[project]\n"),
+            ("uv.lock", ""),
+        ]));
+        assert_eq!(uv.package_manager, Some(PackageManager::Uv));
+        let poetry = detect(&MemSource::new(&[
+            ("pyproject.toml", "[tool.poetry]\n"),
+            ("poetry.lock", ""),
+        ]));
+        assert_eq!(poetry.package_manager, Some(PackageManager::Poetry));
+        let pip = detect(&MemSource::new(&[("requirements.txt", "flask\n")]));
+        assert_eq!(pip.package_manager, Some(PackageManager::Pip));
+        assert!(pip.has_requirements);
+    }
+
+    #[test]
+    fn flask_is_detected_by_code_marker_and_defaults_to_app_app() {
+        let fs = MemSource::new(&[
+            ("requirements.txt", "flask\n"),
+            ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+        ]);
+        let d = detect(&fs);
+        assert_eq!(d.kind, Kind::Python);
+        assert_eq!(d.framework, Some(Framework::Flask));
+        assert_eq!(
+            d.start_command.as_deref(),
+            Some("gunicorn app:app --bind 0.0.0.0:${PORT}")
+        );
+        assert_eq!(d.port, Some(8000));
+        assert_eq!(d.confidence, Confidence::Confident);
+    }
+
+    #[test]
+    fn fastapi_module_is_searched_not_assumed() {
+        let fs = MemSource::new(&[
+            ("requirements.txt", "fastapi\n"),
+            (
+                "src/main.py",
+                "from fastapi import FastAPI\napi = FastAPI()\n",
+            ),
+        ]);
+        let d = detect(&fs);
+        assert_eq!(d.framework, Some(Framework::FastAPI));
+        assert_eq!(
+            d.start_command.as_deref(),
+            Some("uvicorn src.main:api --host 0.0.0.0 --port ${PORT}"),
+            "the module and variable come from the code, not the convention"
+        );
+    }
+
+    #[test]
+    fn django_wsgi_module_comes_from_manage_py() {
+        let fs = MemSource::new(&[
+            ("requirements.txt", "django\n"),
+            (
+                "manage.py",
+                "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'mysite.settings')\n",
+            ),
+            ("mysite/settings.py", ""),
+            ("mysite/wsgi.py", ""),
+        ]);
+        let d = detect(&fs);
+        assert_eq!(d.framework, Some(Framework::Django));
+        assert_eq!(
+            d.start_command.as_deref(),
+            Some("gunicorn mysite.wsgi --bind 0.0.0.0:${PORT}")
+        );
+    }
+
+    #[test]
+    fn procfile_wins_over_the_framework_default() {
+        let fs = MemSource::new(&[
+            ("requirements.txt", "flask\n"),
+            ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+            (
+                "Procfile",
+                "release: python manage.py migrate\nweb: gunicorn api.server:create --bind 0.0.0.0:$PORT\n",
+            ),
+        ]);
+        let d = detect(&fs);
+        assert_eq!(
+            d.start_command.as_deref(),
+            Some("gunicorn api.server:create --bind 0.0.0.0:$PORT")
+        );
+        assert!(d.evidence.iter().any(|e| e.contains("Procfile")));
+    }
+
+    #[test]
+    fn python_plain_entry_is_uncertain_not_guessed() {
+        let d = detect(&MemSource::new(&[
+            ("requirements.txt", "rich\n"),
+            ("main.py", "print('hi')\n"),
+        ]));
+        assert_eq!(d.start_command.as_deref(), Some("python main.py"));
+        assert_eq!(d.framework, None);
+        assert_eq!(d.confidence, Confidence::Uncertain);
+    }
+
+    #[test]
+    fn pipfile_only_gets_no_install_rule() {
+        let d = detect(&MemSource::new(&[(
+            "Pipfile",
+            "[packages]\nflask = \"*\"\n",
+        )]));
+        assert_eq!(d.kind, Kind::Python);
+        assert_eq!(d.package_manager, None);
+        assert_eq!(d.confidence, Confidence::Unknown);
+    }
+
+    #[test]
+    fn python_version_pin_sources() {
+        let pinned = detect(&MemSource::new(&[
+            ("requirements.txt", "flask\n"),
+            (".python-version", "3.12.1\n"),
+        ]));
+        assert_eq!(pinned.runtime_version.as_deref(), Some("3.12.1"));
+        let heroku = detect(&MemSource::new(&[
+            ("requirements.txt", "flask\n"),
+            ("runtime.txt", "python-3.11.9\n"),
+        ]));
+        assert_eq!(heroku.runtime_version.as_deref(), Some("3.11.9"));
     }
 }

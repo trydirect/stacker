@@ -13,8 +13,12 @@ the `.dockerignore` entries a generated build needs, and a minimal
   caller instead of being guessed at.
 
 Providers today: **Node** (npm, yarn, pnpm, bun; Vite / CRA / Angular / Astro
-built once and served by nginx; Next, Express, Fastify, Nest as servers) and
-**static** sites. Other kinds return `None`.
+built once and served by nginx; Next, Express, Fastify, Nest as servers),
+**Python** (pip / poetry / uv by lock file; Django -> gunicorn, Flask ->
+`module:app` by default, FastAPI -> uvicorn `module:app` with the module
+*searched* in the code (`FastAPI(`); a `Procfile` `web:` command wins over the
+framework default; `PORT` is in the image env) and **static** sites. Other
+kinds return `None`.
 
 ```rust
 use stacker_plan::{detect, plan, FsSource};

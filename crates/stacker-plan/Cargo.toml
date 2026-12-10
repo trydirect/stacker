@@ -1,6 +1,6 @@
 [package]
 name = "stacker-plan"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Detect -> plan -> render engine for Stacker: turns a project directory into a Dockerfile, .dockerignore and stacker.yml"
 license = "MIT"
