@@ -1,0 +1,34 @@
+name	url	ref	expect	probe	notes
+gothinkster-vue-realworld	https://github.com/gothinkster/vue-realworld-example-app.git	d461064469586211b0d9c87457e47093e8e6116e	node/vite/bun	/	bun.lock only, vite SPA
+gothinkster-angular-realworld	https://github.com/gothinkster/angular-realworld-example-app.git	a7a19c511b0b25aab1d929a4c0fe6ba55aaeff5c	node/angular/bun	/	bun.lock, Angular CLI SPA
+heroku-node-js-getting-started	https://github.com/heroku/node-js-getting-started.git	8225dc9aa2da5bf03c63b97bf7a05ca9ff3aeb37	node/express/npm	/	Procfile web, index.js entry
+heroku-python-getting-started	https://github.com/heroku/python-getting-started.git	e6575ed49cc08a4ba0fb9e2dff2eb1289eae86cd	python/django/pip	/admin	.python-version pin + Procfile
+railway-expressjs	https://github.com/railwayapp-templates/expressjs.git	d3a671d7a13de103bed6ba7d19ef20a21a4b11f7	node/express/yarn	/	yarn.lock, TS src layout
+railway-fastify	https://github.com/railwayapp-templates/fastify.git	f51f51fa21d240f21a6ec669e32c345556c89467	node/fastify/npm	/	fastify API, TS src
+railway-fastapi	https://github.com/railwayapp-templates/fastapi.git	82b897223c19490440f71d4cd0889aa4d09f8322	python/fastapi/pip	/docs	minimal root main.py
+railway-django	https://github.com/railwayapp-templates/django.git	9c630a47d4a2988c7b7b596574ae01f95f5ee3a9	python/django/pip	/admin	runtime.txt pin
+railway-flask	https://github.com/railwayapp-templates/flask.git	4c195389954ae2ee27f0c1b249a11e91e5a4e398	python/flask/pip	/	minimal root main.py
+railway-vue-starter	https://github.com/railwayapp-templates/vue-starter.git	0ae89ce31d0d696b998a4e487107fbad8610765c	node/vite/npm	/	vite SPA, npm lock
+railway-angular-starter	https://github.com/railwayapp-templates/angular-starter.git	53f93fb0b6fd80def2d2c849aaf72fa7457e0e73	node/angular/npm	/	Angular npm lock
+railway-svelte-kit	https://github.com/railwayapp-templates/svelte-kit.git	bbc5c6a6f842b6c21dd3e1d3db6b42f847e09f07	node/sveltekit/npm	/	SvelteKit SSR app
+railway-nextjs-basic	https://github.com/railwayapp-templates/nextjs-basic.git	915a8bec8abd5869ed623d7552410f3d4aaa24a2	node/next/npm	/	Next.js server, tailwind
+railway-node-express	https://github.com/railwayapp-templates/node-express.git	52888d7a6c4de6c2d73bb885e6600c2bfd01d781	node/express/npm	/	dual lockfiles npm+yarn
+render-express-hello-world	https://github.com/render-examples/express-hello-world.git	039c34770852fb07cef7f9f0f8534c5de408b207	node/express/yarn	/	app.js, main-style entry
+render-flask-hello-world	https://github.com/render-examples/flask-hello-world.git	facfc73c44b35d00bb1f72e8986f0ea47cab0755	python/flask/pip	/	minimal root app.py
+render-create-react-app	https://github.com/render-examples/create-react-app.git	4d5018038d5c40e19752567e7a0d1086a6d70b5b	node/cra/yarn	/	CRA react-scripts
+render-vue-hello-world	https://github.com/render-examples/vue-hello-world.git	e96a85c6d0d27e0f0e872dd77b161eb2d1e8a493	node/vue-cli/yarn	/	vue-cli webpack build
+render-python-poetry	https://github.com/render-examples/python-poetry.git	922422d89371e2d821d04ed1c4dc3b0f3b3cfe96	python/flask/poetry	/	poetry.lock, package dir
+microblog	https://github.com/miguelgrinberg/microblog.git	a975ef64864354867c88e0ed3a17ba7d17dca752	python/flask/pip	/	Procfile web: gunicorn; / needs flask db upgrade
+flasky	https://github.com/miguelgrinberg/flasky.git	3beedd640b9146b0bd65c8c2ecf402b01798bc33	python/flask/pip	/	Procfile; / queries sqlite, needs migrate
+astro-paper	https://github.com/satnaing/astro-paper.git	217c4e3362aa481951a6e1cc8ebde4a468f1074c	node/astro/pnpm	/	pnpm-lock, astro static+preview
+ixartz-next-js-blog-boilerplate	https://github.com/ixartz/Next-js-Blog-Boilerplate.git	8b29f57b8da07127bf59fcdad68b9b4e9e1d8770	node/next/npm	/	Next.js blog, contentlayer
+mrcartoonster-fastapp	https://github.com/mrcartoonster/fastapp.git	1de452297e6af0ba14e5fbaeb390636aec64e559	python/fastapi/poetry	/docs	poetry.lock + Procfile
+yenchiah-project-website-template	https://github.com/yenchiah/project-website-template.git	7c6ee84a005460fa3a354e07211a2e3792c98584	static	/	plain index.html, css+js only
+varadbhogayata-portfolio	https://github.com/varadbhogayata/varadbhogayata.github.io.git	564a43c0afac8bb54e09065a636b182d83b9acbd	static	/	plain static portfolio site
+passport-todos-express-password	https://github.com/passport/todos-express-password.git	0505c28e2295ec2c642dc9e8e0f6107e7ba0f8aa	node/express/npm	/	no lockfile; scripts.start -> bin/www; sqlite3 native
+passport-todos-express-webauthn	https://github.com/passport/todos-express-webauthn.git	3d65ceb81738546fa3927f2f341ef4bae8091792	node/express/npm	/	no lockfile; webauthn login demo
+darkzarich-nestjs-cats	https://github.com/Darkzarich/nestjs-docs-cats-project.git	6fd97cd031a0fb34feb3d63b1cfc5b39fe0602f4	node/nestjs/pnpm	/	NestJS docs tutorial; in-memory CRUD; pnpm workspace
+ak4nv-mkb10	https://github.com/ak4nv/mkb10.git	a11e17030f3f2ced3a575232f1e4ca9689cc9ad5	python/flask/uv	/	pyproject-only; .python-version pin; sqlite peewee; init_db seeds db.sqlite
+sagetendo-mal-stremio-addon	https://github.com/SageTendo/mal-stremio-addon.git	7d3ff5d73f323bd8592473a65794a7bc1813cec1	python/flask/uv	/manifest.json	pyproject-only; .python-version pin; DB_BACKEND defaults sqlite
+datadog-flask-realworld	https://github.com/DataDog/flask-realworld-example-app.git	ba39a0141ee99bccd3adf0ed94119df89333f6a6	python/flask/pip	/	requirements.txt+pyproject+Procfile; / serves HELLO without DB
+bedimcode-portfolio-responsive	https://github.com/bedimcode/portfolio-responsive-complete.git	210f13bfad502742a67ba94a2aa9b9e47b74517f	static	/	plain index.html portfolio, assets only
