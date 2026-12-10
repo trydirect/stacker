@@ -488,10 +488,15 @@ impl RepoGuard {
             .current_dir(&dir)
             .args(["remote", "add", "origin", &row.url]);
         run(&mut remote, "git remote add").ok()?;
+        let container = format!("stacker-corpus-{}", row.name);
+        // A killed run leaves containers behind; `docker run --name` would
+        // then fail with "already in use" and the row would fail on noise.
+        let mut stale = Command::new("docker");
+        let _ = run(stale.args(["rm", "-f", &container]), "docker rm");
         Some(Self {
             dir,
-            container: format!("stacker-corpus-{}", row.name),
-            image: format!("stacker-corpus-{}", row.name),
+            container: container.clone(),
+            image: container,
         })
     }
 }
