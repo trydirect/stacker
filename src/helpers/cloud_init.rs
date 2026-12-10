@@ -151,7 +151,11 @@ fn regen_runcmds(
         cmds.push(json!(["bash", "-lc", snippet]));
     }
 
-    cmds.push(json!(["systemctl", "restart", "stacker-compose.service"]));
+    cmds.push(json!([
+        "systemctl",
+        "restart",
+        crate::helpers::bake_finalize::COMPOSE_UNIT_NAME
+    ]));
     cmds
 }
 
@@ -216,6 +220,10 @@ mod tests {
     #[test]
     fn restarts_the_baked_compose_unit() {
         assert!(render_user_data(&sample()).contains("stacker-compose.service"));
+        // The bake installs the unit under this same name (bake_finalize.rs).
+        assert!(
+            render_user_data(&sample()).contains(crate::helpers::bake_finalize::COMPOSE_UNIT_NAME)
+        );
     }
 
     #[test]
