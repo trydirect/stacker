@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — the status panel's .env no longer ships the build box's identity
+
+- The bake cleans the status panel (a platform service in its own Compose
+  project) by the `config_contract` its image publishes in the
+  `my.stacker.config_contract` label: `provided` and `generated` fields are
+  blanked in its `.env`, the same rule the stack's own `.env` follows, and
+  its containers are recreated so the values also leave the container
+  config the snapshot carries. The containers are then read back, and a
+  protected value still set stops the bake (named, never printed).
+- The bake stops, before changing anything on the box, when the status
+  panel's image has no contract label, the contract does not parse or
+  protects nothing, or its compose sets a protected key in `environment:`.
+  Deploy a fresh build box with a current status panel image and bake that.
+- Before, the panel's `.env` reached every clone unchanged: the build box's
+  agent id and token, deployment hash, Vault token and panel password.
+
 ### Fixed — a baked snapshot starts its stack on a clone's first boot
 
 - The bake now installs and enables `stacker-compose.service` on the build

@@ -229,6 +229,8 @@ pub struct BakeWorld {
     pub kept: Vec<String>,
     pub boot_unit: String,
     pub flush: Vec<String>,
+    pub panel_image_labels: String,
+    pub panel_env_dump: String,
 }
 
 // ─── references that survive into the baked image ────────────────
@@ -474,6 +476,7 @@ async fn given_stages_completed(world: &mut StepWorld, csv: String) {
             "teardown" => FinalizeStage::Teardown,
             "rewrite compose" => FinalizeStage::RewriteCompose,
             "clear env" => FinalizeStage::ClearEnv,
+            "platform env" => FinalizeStage::PlatformEnv,
             "boot unit" => FinalizeStage::BootUnit,
             "strip identity" => FinalizeStage::StripIdentity,
             other => panic!("unknown finalize stage: {other}"),
@@ -745,4 +748,72 @@ async fn when_flush_commands(world: &mut StepWorld) {
 #[then(regex = r#"^they include "([^"]*)"$"#)]
 async fn then_flush_includes(world: &mut StepWorld, cmd: String) {
     assert!(world.bake.flush.contains(&cmd), "{:?}", world.bake.flush);
+}
+
+// ─── the status panel, cleaned by the contract its image carries ─
+
+const PANEL_CONTAINER_LABELS: &str =
+    r#"{"com.docker.compose.project.working_dir":"/home/trydirect/statuspanel"}"#;
+
+#[given(regex = r#"^the status panel image carries no config_contract label$"#)]
+async fn given_panel_no_label(world: &mut StepWorld) {
+    world.bake.panel_image_labels = r#"{"org.opencontainers.image.title":"status"}"#.to_string();
+}
+
+#[given(regex = r#"^the status panel image carries the contract:$"#)]
+async fn given_panel_contract(world: &mut StepWorld, step: &cucumber::gherkin::Step) {
+    let body = step.docstring().cloned().unwrap_or_default();
+    world.bake.panel_image_labels = serde_json::json!({
+        stacker::helpers::bake_finalize::PLATFORM_CONTRACT_LABEL: body.trim()
+    })
+    .to_string();
+}
+
+#[given(regex = r#"^the recreated status panel containers report:$"#)]
+async fn given_panel_env_dump(world: &mut StepWorld, step: &cucumber::gherkin::Step) {
+    world.bake.panel_env_dump = step.docstring().cloned().unwrap_or_default();
+}
+
+#[when(regex = r#"^the bake reads the status panel contract$"#)]
+async fn when_read_panel_contract(world: &mut StepWorld) {
+    match stacker::helpers::bake_finalize::platform_contract_from_labels(
+        "status panel",
+        PANEL_CONTAINER_LABELS,
+        &world.bake.panel_image_labels,
+    ) {
+        Ok(found) => world.bake.protected = found.protected,
+        Err(message) => world.bake.refusal = Some(message),
+    }
+}
+
+#[when(regex = r#"^the status panel compose is checked for pinned values$"#)]
+async fn when_check_panel_compose(world: &mut StepWorld) {
+    let pinned = stacker::helpers::bake_finalize::pinned_protected_keys(
+        &world.bake.compose,
+        &world.bake.protected,
+    );
+    if !pinned.is_empty() {
+        world.bake.refusal = Some(format!("pinned in environment: {}", pinned.join(", ")));
+    }
+}
+
+#[when(regex = r#"^the recreated status panel containers are checked$"#)]
+async fn when_check_panel_containers(world: &mut StepWorld) {
+    let left = stacker::helpers::bake_finalize::env_keys_with_values(
+        &world.bake.panel_env_dump,
+        &world.bake.protected,
+    )
+    .expect("the dump parses");
+    if !left.is_empty() {
+        world.bake.refusal = Some(format!("still set: {}", left.join(", ")));
+    }
+}
+
+#[then(regex = r#"^the refusal does not mention "([^"]*)"$"#)]
+async fn then_refusal_not_mentions(world: &mut StepWorld, needle: String) {
+    let message = world.bake.refusal.as_deref().unwrap_or_default();
+    assert!(
+        !message.contains(&needle),
+        "`{needle}` leaked into: {message}"
+    );
 }
