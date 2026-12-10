@@ -228,14 +228,14 @@ fn run_stages(row: &Row, detected: &mut String) -> Outcome {
         .current_dir(&repo.dir)
         .args(["fetch", "--depth", "1", "origin", &row.git_ref]);
     if let Err(error) = run(&mut fetch, "git fetch") {
-        return Outcome::BuildFailed(format!("clone: {}", first_line(&error)));
+        return Outcome::BuildFailed(format!("clone: {error}"));
     }
     let mut checkout = Command::new("git");
     checkout
         .current_dir(&repo.dir)
         .args(["checkout", "FETCH_HEAD"]);
     if let Err(error) = run(&mut checkout, "git checkout") {
-        return Outcome::BuildFailed(format!("clone: {}", first_line(&error)));
+        return Outcome::BuildFailed(format!("clone: {error}"));
     }
 
     // 2. plan: the engine's own detect -> plan, over the real checkout.
@@ -252,22 +252,22 @@ fn run_stages(row: &Row, detected: &mut String) -> Outcome {
     )
     .unwrap();
 
-    // 3. build: the generated Dockerfile, nothing else.
+    // 3. build: the generated Dockerfile, nothing else. No `-q`: on failure
+    // the whole build error must reach the report, not just "Dockerfile:4".
     let mut build_cmd = Command::new("docker");
-    build_cmd
-        .args(["build", "-q", "-t", &repo.image])
-        .arg(&repo.dir);
+    build_cmd.args(["build", "-t", &repo.image]).arg(&repo.dir);
     if let Err(error) = run(&mut build_cmd, "docker build") {
-        return Outcome::BuildFailed(first_line(&error));
+        return Outcome::BuildFailed(error);
     }
 
     // 4. up: publish the plan's container port to an ephemeral host port.
+    // No `--rm`: a crashed container must keep its logs readable below - the
+    // RepoGuard removes it either way.
     let port = detection.port.unwrap_or(80);
     let mut up = Command::new("docker");
     up.args([
         "run",
         "-d",
-        "--rm",
         "-p",
         &format!("127.0.0.1::{port}"),
         "--name",
@@ -275,13 +275,18 @@ fn run_stages(row: &Row, detected: &mut String) -> Outcome {
         &repo.image,
     ]);
     if let Err(error) = run(&mut up, "docker run") {
-        return Outcome::UpFailed(first_line(&error));
+        return Outcome::UpFailed(error);
     }
     let mut inspect = Command::new("docker");
     inspect.args(["port", &repo.container, &port.to_string()]);
     let mapping = match run(&mut inspect, "docker port") {
         Ok(output) => output,
-        Err(error) => return Outcome::UpFailed(format!("port: {}", first_line(&error))),
+        Err(error) => {
+            return Outcome::UpFailed(format!(
+                "port: {error} | logs: {}",
+                logs_tail(&repo.container)
+            ));
+        }
     };
     let Some(host_port) = mapping
         .trim()
@@ -300,12 +305,10 @@ fn run_stages(row: &Row, detected: &mut String) -> Outcome {
             Ok(status) => break status,
             Err(error) => {
                 if started.elapsed() > Duration::from_secs(30) {
-                    let logs = run(
-                        Command::new("docker").args(["logs", "--tail", "20", &repo.container]),
-                        "docker logs",
-                    )
-                    .unwrap_or(error);
-                    return Outcome::ProbeFailed(first_line(&logs));
+                    return Outcome::ProbeFailed(format!(
+                        "{error} | logs: {}",
+                        logs_tail(&repo.container)
+                    ));
                 }
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -401,9 +404,34 @@ fn run(cmd: &mut Command, what: &str) -> Result<String, String> {
     }
 }
 
-fn first_line(text: &str) -> String {
-    text.lines().next().unwrap_or(text).trim().to_string()
+/// The container's last log lines - why a started app is not answering.
+fn logs_tail(container: &str) -> String {
+    run(
+        Command::new("docker").args(["logs", "--tail", "20", container]),
+        "docker logs",
+    )
+    .unwrap_or_else(|error| error)
 }
+
+/// The report cell of an error: one line, the *tail* of the whole error -
+/// command output summarizes its failure at the end ("ERROR: failed to
+/// solve: …", `fatal: …`) and the head is progress noise ("#0 building …").
+fn detail_cell(text: &str) -> String {
+    let flat = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let total = flat.chars().count();
+    if total <= MAX_DETAIL_CHARS {
+        return flat;
+    }
+    let skip = total - MAX_DETAIL_CHARS;
+    format!("…{}", flat.chars().skip(skip).collect::<String>())
+}
+
+const MAX_DETAIL_CHARS: usize = 300;
 
 /// The plan's `.dockerignore` entries appended to the repo's own (the same
 /// contract as the daemon's `write_plan`: never overwrite a user's file).
@@ -455,7 +483,7 @@ fn write_report(reports: &[(&Row, Outcome, String, u64)]) {
             detected,
             secs,
             row.notes,
-            first_line(&outcome.detail()),
+            detail_cell(&outcome.detail()),
         ));
     }
     std::fs::write(&path, out).unwrap_or_else(|error| panic!("write {path}: {error}"));
