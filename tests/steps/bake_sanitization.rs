@@ -228,6 +228,7 @@ pub struct BakeWorld {
     pub declared_fields: Vec<(String, String)>,
     pub kept: Vec<String>,
     pub boot_unit: String,
+    pub flush: Vec<String>,
 }
 
 // ─── references that survive into the baked image ────────────────
@@ -734,4 +735,14 @@ async fn then_unit_started_at_boot(world: &mut StepWorld) {
         cmds.iter().any(|c| c.starts_with("systemctl enable ")),
         "{cmds:?}"
     );
+}
+
+#[when(regex = r#"^the finalize flush commands are produced$"#)]
+async fn when_flush_commands(world: &mut StepWorld) {
+    world.bake.flush = stacker::helpers::bake_finalize::flush_commands();
+}
+
+#[then(regex = r#"^they include "([^"]*)"$"#)]
+async fn then_flush_includes(world: &mut StepWorld, cmd: String) {
+    assert!(world.bake.flush.contains(&cmd), "{:?}", world.bake.flush);
 }

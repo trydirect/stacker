@@ -15,6 +15,9 @@ All notable changes to this project will be documented in this file.
   (the bake tears it down) while the bake reported success.
 - The bake fails before the snapshot when the unit cannot be enabled or the
   box has no `/usr/bin/docker` with the compose plugin.
+- Finalize ends with `sync`. The snapshot images the running disk seconds
+  later, and without a flush the freshly written unit reached the image as an
+  empty file, which systemd treats as masked.
 
 ### Added — Deploy pipeline step selection: `--only` / `--from`
 

@@ -609,6 +609,16 @@ pub async fn finalize_build_box(
         }
         done.push(FinalizeStage::StripIdentity);
 
+        // 9. Flush to disk. The snapshot follows within seconds and images a
+        //    running disk, so it holds what a power cut would leave: ext4
+        //    writes file contents back seconds after the call that wrote them.
+        //    Without this, the boot unit written in step 7 reached the image
+        //    as an empty file, which systemd treats as masked (preview-base
+        //    v4, 2026-12-10), and the clone booted with the stack stopped.
+        for cmd in flush_commands() {
+            run(cmd).await.map_err(|e| fail("flush to disk", e))?;
+        }
+
         Ok(FinalizeOutcome { required_env_keys })
     }
     .await;
@@ -621,6 +631,12 @@ pub async fn finalize_build_box(
         }
         other => other,
     })
+}
+
+/// The last commands of finalize: write everything back to disk before the
+/// snapshot. `sync` waits until dirty pages of every filesystem are written.
+pub fn flush_commands() -> Vec<String> {
+    vec!["sync".to_string()]
 }
 
 /// A step of [`finalize_build_box`], in the order they run.
@@ -1610,5 +1626,12 @@ mod tests {
             "{advice}"
         );
         assert!(advice.contains("Deploy a fresh build box"), "{advice}");
+    }
+
+    /// Finalize ends by flushing: a boot unit written seconds before the
+    /// snapshot reached preview-base v4 as an empty (masked) file.
+    #[test]
+    fn finalize_flushes_the_disk_before_the_snapshot() {
+        assert_eq!(flush_commands(), vec!["sync".to_string()]);
     }
 }
