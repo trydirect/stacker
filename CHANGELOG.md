@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — a baked snapshot starts its stack on a clone's first boot
+
+- The bake now installs and enables `stacker-compose.service` on the build
+  box before the snapshot (finalize step "boot unit"), with its working
+  directory set to where the deploy put the stack. A clone's cloud-init
+  restarts that unit to copy `/etc/stacker/env` into the compose's `.env` and
+  run `docker compose up -d`. Before, the unit came only from an Ansible role
+  the install flow did not run, so a clone booted with the stack stopped
+  (the bake tears it down) while the bake reported success.
+- The bake fails before the snapshot when the unit cannot be enabled or the
+  box has no `/usr/bin/docker` with the compose plugin.
+
 ### Added — Deploy pipeline step selection: `--only` / `--from`
 
 - `stacker deploy --only <step>` runs a single pipeline step — `validate`,
