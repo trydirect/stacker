@@ -374,6 +374,228 @@ pub fn scrub_env_file(content: &str, protected: &BTreeSet<String>) -> String {
 /// Short strings collide with ordinary text and would blank harmless lines.
 const MIN_EMBEDDED_SECRET_LEN: usize = 12;
 
+/// The image label a platform service publishes its `config_contract` in, as
+/// minified JSON. The `my.stacker.*` prefix is the project's label namespace
+/// (stacker.my), shared with `my.stacker.service` and `my.stacker.scope`.
+pub const PLATFORM_CONTRACT_LABEL: &str = "my.stacker.config_contract";
+
+/// Compose's own label for the directory a container's project runs from.
+const COMPOSE_WORKING_DIR_LABEL: &str = "com.docker.compose.project.working_dir";
+
+/// Shell that lists the status-panel agent container, if the box has one.
+///
+/// The status panel is a platform service in its own Compose project
+/// (`/home/trydirect/statuspanel` from the tfa `statuspanel` role), next to the
+/// stack. Its `.env` holds the build box's agent identity, Vault token and
+/// panel password, and nothing else on the bake path touches it. The tfa
+/// template labels the agent `my.stacker.service=statuspanel_agent`; boxes
+/// provisioned before those labels existed are found by the container name,
+/// the same way `tfa/post_clone_setup.yml` finds it.
+pub fn statuspanel_find_command() -> String {
+    "docker ps -aq --filter label=my.stacker.service=statuspanel_agent; \
+     docker ps -aq --filter name=statuspanel_agent"
+        .to_string()
+}
+
+/// The container ids in `docker ps -q` output, deduplicated, in order.
+///
+/// An id is interpolated into later commands, so anything that is not plain
+/// hex is refused rather than passed to the shell.
+pub fn parse_container_ids(output: &str) -> Result<Vec<String>, String> {
+    let mut ids: Vec<String> = Vec::new();
+    for line in output.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !line.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("`{line}` is not a container id"));
+        }
+        if !ids.iter().any(|id| id == line) {
+            ids.push(line.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+/// Shell printing a container's labels as JSON (`null` when it has none).
+pub fn container_labels_command(id: &str) -> String {
+    format!("docker inspect -f '{{{{json .Config.Labels}}}}' {id}")
+}
+
+/// Shell printing the labels of the image a container runs, as JSON.
+///
+/// The image's own labels, not the container's: Compose may add or override
+/// labels on the container, while the contract belongs to the image build.
+pub fn image_labels_command(id: &str) -> String {
+    format!(
+        "docker image inspect -f '{{{{json .Config.Labels}}}}' \
+         \"$(docker inspect -f '{{{{.Image}}}}' {id})\""
+    )
+}
+
+/// A platform service found on the build box, with the fields its own
+/// contract says must not ship in the image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformContract {
+    /// Where its Compose project lives (`.env` and `docker-compose.yml`).
+    pub project_dir: String,
+    /// Its `generated` and `provided` fields.
+    pub protected: BTreeSet<String>,
+}
+
+fn labels_map(json: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    match serde_json::from_str::<serde_json::Value>(json.trim()) {
+        Ok(serde_json::Value::Object(map)) => Ok(map),
+        Ok(serde_json::Value::Null) => Ok(serde_json::Map::new()),
+        Ok(other) => Err(format!("labels are not a JSON object: {other}")),
+        Err(e) => Err(format!("labels are not JSON: {e}")),
+    }
+}
+
+/// A path safe to interpolate into a shell command unquoted.
+fn is_plain_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))
+        && !path.split('/').any(|part| part == "..")
+}
+
+/// The contract a platform service's image carries, from `docker inspect`
+/// output.
+///
+/// **No label, no bake.** A build box whose status panel predates the label
+/// (status#158) has no contract to clean the panel's `.env` by. Skipping would
+/// ship the build box's agent token, Vault token and panel password into
+/// every clone; guessing the keys from a list in this code is what the
+/// contract replaced. So the bake stops and says how to get a usable box.
+pub fn platform_contract_from_labels(
+    service: &str,
+    container_labels_json: &str,
+    image_labels_json: &str,
+) -> Result<PlatformContract, String> {
+    let container_labels = labels_map(container_labels_json)
+        .map_err(|e| format!("could not read the {service} container's labels: {e}"))?;
+    let project_dir = container_labels
+        .get(COMPOSE_WORKING_DIR_LABEL)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if !is_plain_path(&project_dir) {
+        return Err(format!(
+            "the {service} container has no usable `{COMPOSE_WORKING_DIR_LABEL}` label \
+             (`{project_dir}`), so its .env cannot be found"
+        ));
+    }
+
+    let image_labels = labels_map(image_labels_json)
+        .map_err(|e| format!("could not read the {service} image's labels: {e}"))?;
+    let raw = image_labels
+        .get(PLATFORM_CONTRACT_LABEL)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim();
+    if raw.is_empty() {
+        return Err(format!(
+            "the {service} image on the build box has no `{PLATFORM_CONTRACT_LABEL}` label, \
+             so there is no contract to clean its .env by, and the build box's agent \
+             identity, Vault token and panel password would ship in every clone. Deploy a \
+             fresh build box whose {service} runs an image built with its config_contract \
+             (status#158 or later) and bake that."
+        ));
+    }
+
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        format!("the {service} image's `{PLATFORM_CONTRACT_LABEL}` label is not JSON: {e}")
+    })?;
+    // Parse with the same types the stack's contract uses: a contract this
+    // binary cannot read is refused, not half-applied.
+    serde_json::from_value::<crate::cli::config_parser::ConfigContract>(value.clone()).map_err(
+        |e| {
+            format!(
+                "the {service} image's config_contract could not be parsed: {e}. If it uses \
+                 a newer contract feature, rebuild this binary."
+            )
+        },
+    )?;
+    let protected = protected_keys_from_contract(&value);
+    if protected.is_empty() {
+        return Err(format!(
+            "the {service} image's config_contract marks no field provided or generated, \
+             so cleaning by it would leave the build box's identity in place"
+        ));
+    }
+
+    Ok(PlatformContract {
+        project_dir,
+        protected,
+    })
+}
+
+/// Protected keys a compose file sets as literals in an `environment:` block.
+///
+/// `environment:` overrides `env_file:`, and its literals live in the compose
+/// file itself, so clearing `.env` would not remove them. The status-panel
+/// template used to pin `DEPLOYMENT_HASH` this way (fixed in tfa#174).
+pub fn pinned_protected_keys(compose: &str, protected: &BTreeSet<String>) -> Vec<String> {
+    let mut pinned = Vec::new();
+    for line in compose.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let entry = trimmed
+            .strip_prefix('-')
+            .unwrap_or(trimmed)
+            .trim_start()
+            .trim_start_matches(['"', '\'']);
+        let Some(end) = entry.find(['=', ':']) else {
+            continue;
+        };
+        let key = entry[..end].trim();
+        if protected.contains(key) && !pinned.iter().any(|k| k == key) {
+            pinned.push(key.to_string());
+        }
+    }
+    pinned
+}
+
+/// Shell that recreates a platform service's containers from its `.env`.
+///
+/// Docker stores a container's environment in the container's own config on
+/// disk when it is created, so a cleared `.env` reaches the image only once
+/// the containers are recreated from it. A restart keeps the old values.
+pub fn platform_recreate_command(project_dir: &str) -> String {
+    format!("cd {project_dir} && docker compose up -d --force-recreate --remove-orphans")
+}
+
+/// Shell printing the environment of every container in a Compose project,
+/// one JSON array per line.
+pub fn platform_env_dump_command(project_dir: &str) -> String {
+    format!(
+        "cd {project_dir} && for c in $(docker compose ps -aq); do \
+         docker inspect -f '{{{{json .Config.Env}}}}' \"$c\"; done"
+    )
+}
+
+/// Protected keys that still have a value in the containers' environment,
+/// from [`platform_env_dump_command`] output. Values are never returned.
+pub fn env_keys_with_values(
+    env_dump: &str,
+    protected: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    for line in env_dump.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let entries: Vec<String> = serde_json::from_str(line)
+            .map_err(|e| format!("a container environment is not a JSON list: {e}"))?;
+        for entry in entries {
+            if let Some((key, value)) = entry.split_once('=') {
+                if protected.contains(key) && !value.is_empty() && !found.iter().any(|k| k == key) {
+                    found.push(key.to_string());
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Everything the finalize step needs to reach and sanitize a build box.
 #[derive(Debug, Clone)]
 pub struct FinalizeContext {
@@ -494,6 +716,59 @@ pub async fn finalize_build_box(
             eprintln!("WARNING: {warning}");
         }
 
+        // 1b. The status panel, a platform service in its own Compose project,
+        //     is cleaned by the contract its image carries. Everything that can
+        //     refuse runs here, before anything on the box is changed.
+        let ids = parse_container_ids(
+            &run(statuspanel_find_command())
+                .await
+                .map_err(|e| fail("status panel", e))?,
+        )
+        .map_err(|e| fail("status panel", e))?;
+        let statuspanel = match ids.as_slice() {
+            [] => None,
+            [id] => {
+                let container_labels = run(container_labels_command(id))
+                    .await
+                    .map_err(|e| fail("status panel", e))?;
+                let image_labels = run(image_labels_command(id))
+                    .await
+                    .map_err(|e| fail("status panel", e))?;
+                let platform =
+                    platform_contract_from_labels("status panel", &container_labels, &image_labels)
+                        .map_err(|e| fail("status panel", e))?;
+                let panel_compose = run(format!("cat {}/docker-compose.yml", platform.project_dir))
+                    .await
+                    .map_err(|e| fail("status panel", e))?;
+                let pinned = pinned_protected_keys(&panel_compose, &platform.protected);
+                if !pinned.is_empty() {
+                    return Err(fail(
+                        "status panel",
+                        format!(
+                            "{}/docker-compose.yml sets {} in an `environment:` block, which \
+                             overrides .env and would keep the build box's value in the image. \
+                             Redeploy the status panel with a current tfa role.",
+                            platform.project_dir,
+                            pinned.join(", ")
+                        ),
+                    ));
+                }
+                let panel_env = run(format!("cat {}/.env", platform.project_dir))
+                    .await
+                    .map_err(|e| fail("status panel", e))?;
+                Some((platform, panel_env))
+            }
+            many => {
+                return Err(fail(
+                    "status panel",
+                    format!(
+                        "{} status-panel agent containers on the build box; expected one",
+                        many.len()
+                    ),
+                ))
+            }
+        };
+
         // 2. Stop the stack and drop its credential-bearing data volumes, while
         //    the compose and .env on disk are still the ones Compose itself
         //    wrote. Doing this after the rewrites would hand `docker compose`
@@ -562,6 +837,39 @@ pub async fn finalize_build_box(
                 .await
                 .map_err(|e| fail("write .env", e))?;
             done.push(FinalizeStage::ClearEnv);
+        }
+
+        // 6b. Clear the status panel's protected fields and recreate its
+        //     containers from the cleared file: Docker keeps the environment a
+        //     container was created with in the container's own config, which
+        //     the snapshot carries too. Then read it back, as post_clone_setup
+        //     does, because `up` exiting 0 has not proven the values changed.
+        if let Some((platform, panel_env)) = &statuspanel {
+            let scrubbed = scrub_env_file(panel_env, &platform.protected);
+            write_remote_file(&run, &format!("{}/.env", platform.project_dir), &scrubbed)
+                .await
+                .map_err(|e| fail("status panel", e))?;
+            done.push(FinalizeStage::PlatformEnv);
+            run(platform_recreate_command(&platform.project_dir))
+                .await
+                .map_err(|e| fail("status panel", e))?;
+            let dump = run(platform_env_dump_command(&platform.project_dir))
+                .await
+                .map_err(|e| fail("status panel", e))?;
+            let left = env_keys_with_values(&dump, &platform.protected)
+                .map_err(|e| fail("status panel", e))?;
+            if !left.is_empty() {
+                return Err(fail(
+                    "status panel",
+                    format!(
+                        "after recreating its containers, {} still have a value in their \
+                         environment",
+                        left.join(", ")
+                    ),
+                ));
+            }
+        } else {
+            eprintln!("No status panel on the build box; nothing to clean there.");
         }
 
         // 7. Install the unit a clone's first boot restarts (cloud_init.rs).
@@ -653,6 +961,9 @@ pub enum FinalizeStage {
     RewriteCompose,
     /// Write the cleared `.env` back.
     ClearEnv,
+    /// Clear the status panel's `.env` by its own contract and recreate its
+    /// containers.
+    PlatformEnv,
     /// Install and enable the unit that starts the stack on a clone's boot.
     BootUnit,
     /// Remove machine identity and the author's access.
@@ -666,6 +977,9 @@ impl FinalizeStage {
             FinalizeStage::Teardown => "stopped the stack and dropped its data volumes",
             FinalizeStage::RewriteCompose => "rewrote the compose file",
             FinalizeStage::ClearEnv => "cleared the .env",
+            FinalizeStage::PlatformEnv => {
+                "cleared the status panel's .env and recreated its containers"
+            }
             FinalizeStage::BootUnit => "installed and enabled the boot unit",
             FinalizeStage::StripIdentity => "stripped machine identity and the author's access",
         }
@@ -691,9 +1005,12 @@ pub fn recovery_advice(completed: &[FinalizeStage]) -> String {
         }
     }
 
-    let touched_files = completed
-        .iter()
-        .any(|s| matches!(s, FinalizeStage::RewriteCompose | FinalizeStage::ClearEnv));
+    let touched_files = completed.iter().any(|s| {
+        matches!(
+            s,
+            FinalizeStage::RewriteCompose | FinalizeStage::ClearEnv | FinalizeStage::PlatformEnv
+        )
+    });
     let torn_down = completed.contains(&FinalizeStage::Teardown);
     let lost_access = completed.contains(&FinalizeStage::StripIdentity);
 
@@ -1564,6 +1881,159 @@ mod tests {
     #[test]
     fn protected_keys_from_a_shapeless_contract_is_empty() {
         assert!(protected_keys_from_contract(&serde_json::Value::Null).is_empty());
+    }
+
+    const PANEL_DIR_LABELS: &str = r#"{"com.docker.compose.project.working_dir":"/home/trydirect/statuspanel","my.stacker.service":"statuspanel_agent"}"#;
+
+    fn image_labels(contract: serde_json::Value) -> String {
+        serde_json::json!({ PLATFORM_CONTRACT_LABEL: contract.to_string() }).to_string()
+    }
+
+    fn panel_contract() -> serde_json::Value {
+        serde_json::json!({ "services": { "agent": { "fields": {
+            "AGENT_TOKEN": { "mutability": "provided" },
+            "STATUS_PANEL_PASSWORD": { "mutability": "generated", "type": "hex", "min_length": 32 },
+            "DASHBOARD_URL": { "mutability": "editable" },
+            "POLLING_TIMEOUT_SECS": { "mutability": "fixed" }
+        } } } })
+    }
+
+    #[test]
+    fn the_panel_contract_protects_provided_and_generated_fields() {
+        let found = platform_contract_from_labels(
+            "status panel",
+            PANEL_DIR_LABELS,
+            &image_labels(panel_contract()),
+        )
+        .expect("a labelled image is accepted");
+        assert_eq!(found.project_dir, "/home/trydirect/statuspanel");
+        assert_eq!(
+            found.protected,
+            protected(&["AGENT_TOKEN", "STATUS_PANEL_PASSWORD"])
+        );
+    }
+
+    /// The decision of 2026-12-10: no label stops the bake.
+    #[test]
+    fn an_image_without_the_contract_label_stops_the_bake() {
+        for labels in ["null", "{}", r#"{"my.stacker.config_contract":""}"#] {
+            let err = platform_contract_from_labels("status panel", PANEL_DIR_LABELS, labels)
+                .expect_err("no contract must refuse");
+            assert!(err.contains(PLATFORM_CONTRACT_LABEL), "{err}");
+            assert!(err.contains("fresh build box"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_contract_the_parser_rejects_stops_the_bake() {
+        let bad = serde_json::json!({ "services": { "agent": { "fields": {
+            "AGENT_TOKEN": { "mutability": "readonly" }
+        } } } });
+        let err =
+            platform_contract_from_labels("status panel", PANEL_DIR_LABELS, &image_labels(bad))
+                .expect_err("an unparseable contract must refuse");
+        assert!(err.contains("could not be parsed"), "{err}");
+
+        let not_json = serde_json::json!({ PLATFORM_CONTRACT_LABEL: "{not json" }).to_string();
+        assert!(
+            platform_contract_from_labels("status panel", PANEL_DIR_LABELS, &not_json).is_err()
+        );
+    }
+
+    #[test]
+    fn a_contract_that_protects_nothing_stops_the_bake() {
+        let none = serde_json::json!({ "services": { "agent": { "fields": {
+            "DASHBOARD_URL": { "mutability": "editable" }
+        } } } });
+        let err =
+            platform_contract_from_labels("status panel", PANEL_DIR_LABELS, &image_labels(none))
+                .expect_err("nothing protected must refuse");
+        assert!(err.contains("no field provided or generated"), "{err}");
+    }
+
+    /// The directory goes into shell commands unquoted.
+    #[test]
+    fn an_unusable_project_dir_stops_the_bake() {
+        for dir in ["", "relative/dir", "/home/x; rm -rf /", "/home/../etc"] {
+            let labels =
+                serde_json::json!({ "com.docker.compose.project.working_dir": dir }).to_string();
+            assert!(
+                platform_contract_from_labels(
+                    "status panel",
+                    &labels,
+                    &image_labels(panel_contract())
+                )
+                .is_err(),
+                "{dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_ids_are_deduplicated_and_must_be_hex() {
+        assert_eq!(
+            parse_container_ids("abc123\nabc123\n\ndef456\n").unwrap(),
+            vec!["abc123".to_string(), "def456".to_string()]
+        );
+        assert!(parse_container_ids("").unwrap().is_empty());
+        assert!(parse_container_ids("abc; rm -rf /").is_err());
+    }
+
+    /// `environment:` overrides `env_file:`, so a literal there survives a
+    /// cleared .env. Comments mention key names and must not count.
+    #[test]
+    fn a_compose_pinning_a_protected_key_is_found() {
+        let compose = "services:\n  agent:\n    environment:\n      # DEPLOYMENT_HASH is not pinned here\n      - DASHBOARD_URL=https://x\n      - AGENT_TOKEN=abc\n  web:\n    environment:\n      STATUS_PANEL_PASSWORD: \"x\"\n";
+        let keys = protected(&["AGENT_TOKEN", "STATUS_PANEL_PASSWORD", "DEPLOYMENT_HASH"]);
+        assert_eq!(
+            pinned_protected_keys(compose, &keys),
+            vec![
+                "AGENT_TOKEN".to_string(),
+                "STATUS_PANEL_PASSWORD".to_string()
+            ]
+        );
+        let clean = "services:\n  agent:\n    env_file:\n      - .env\n    environment:\n      - DASHBOARD_URL=https://x\n";
+        assert!(pinned_protected_keys(clean, &keys).is_empty());
+    }
+
+    /// The containers are read back after the recreate; a value left behind
+    /// is named, never printed.
+    #[test]
+    fn a_protected_value_left_in_a_container_is_named_without_its_value() {
+        let keys = protected(&["AGENT_TOKEN", "STATUS_PANEL_PASSWORD"]);
+        let dump = "[\"AGENT_TOKEN=\",\"DASHBOARD_URL=https://x\"]\n[\"STATUS_PANEL_PASSWORD=s3cr3t-value\",\"PATH=/bin\"]\n";
+        let left = env_keys_with_values(dump, &keys).unwrap();
+        assert_eq!(left, vec!["STATUS_PANEL_PASSWORD".to_string()]);
+        assert!(!format!("{left:?}").contains("s3cr3t"));
+        assert!(env_keys_with_values("[\"AGENT_TOKEN=\"]", &keys)
+            .unwrap()
+            .is_empty());
+        assert!(env_keys_with_values("not json", &keys).is_err());
+    }
+
+    #[test]
+    fn the_panel_is_recreated_from_its_own_project_dir() {
+        let cmd = platform_recreate_command("/home/trydirect/statuspanel");
+        assert!(
+            cmd.starts_with("cd /home/trydirect/statuspanel && "),
+            "{cmd}"
+        );
+        assert!(cmd.contains("--force-recreate"), "{cmd}");
+        assert!(
+            image_labels_command("abc123").contains("{{json .Config.Labels}}"),
+            "the docker template must reach the shell with single braces"
+        );
+    }
+
+    #[test]
+    fn a_failure_after_the_panel_was_cleared_asks_for_a_fresh_box() {
+        let advice = recovery_advice(&[
+            FinalizeStage::Read,
+            FinalizeStage::Teardown,
+            FinalizeStage::PlatformEnv,
+        ]);
+        assert!(advice.contains("status panel"), "{advice}");
+        assert!(advice.contains("fresh build box"), "{advice}");
     }
 
     /// A contract that declares nothing keeps nothing — the same default the

@@ -311,6 +311,84 @@ Feature: Bake-time sanitization of a build box
       When the finalize flush commands are produced
       Then they include "sync"
 
+  Rule: the status panel is cleaned by the contract its image carries
+
+    # The status panel runs on the build box in its own Compose project, and
+    # its .env holds the build box's agent identity, Vault token and panel
+    # password. Its image publishes which fields those are in the
+    # my.stacker.config_contract label (status#158). Without the label there
+    # is nothing to clean by, so the bake stops (decision 2026-12-10).
+
+    Scenario: A status panel image without the contract label stops the bake
+      Given the status panel image carries no config_contract label
+      When the bake reads the status panel contract
+      Then the bake is refused
+      And the refusal mentions "my.stacker.config_contract"
+
+    Scenario: The panel's identity is cleared by its contract and its settings kept
+      Given the status panel image carries the contract:
+      """
+      {"services":{"agent":{"fields":{"AGENT_TOKEN":{"mutability":"provided"},"STATUS_PANEL_PASSWORD":{"mutability":"generated","type":"hex","min_length":32},"DASHBOARD_URL":{"mutability":"editable"}}}}}
+      """
+      And the build box .env contains:
+      """
+      AGENT_TOKEN=<build-box-agent-token>
+      STATUS_PANEL_PASSWORD=<build-box-panel-password>
+      DASHBOARD_URL=https://stacker.try.direct
+      """
+      When the bake reads the status panel contract
+      And the .env is scrubbed for the snapshot
+      Then the bake is allowed
+      And the scrubbed .env has "AGENT_TOKEN" blanked
+      And the scrubbed .env has "STATUS_PANEL_PASSWORD" blanked
+      And the scrubbed .env still has "DASHBOARD_URL" set to "https://stacker.try.direct"
+
+    Scenario: A protected value pinned in the panel compose stops the bake
+      # environment: overrides env_file:, so clearing .env would not reach it.
+      Given the status panel image carries the contract:
+      """
+      {"services":{"agent":{"fields":{"AGENT_TOKEN":{"mutability":"provided"},"STATUS_PANEL_PASSWORD":{"mutability":"generated","type":"hex","min_length":32},"DASHBOARD_URL":{"mutability":"editable"}}}}}
+      """
+      And the generated compose is:
+      """
+      services:
+        agent:
+          env_file:
+            - .env
+          environment:
+            # AGENT_TOKEN comes from .env
+            - DASHBOARD_URL=https://stacker.try.direct
+            - AGENT_TOKEN=<build-box-agent-token>
+      """
+      When the bake reads the status panel contract
+      And the status panel compose is checked for pinned values
+      Then the bake is refused
+      And the refusal mentions "AGENT_TOKEN"
+
+    Scenario: A value left in a recreated panel container stops the bake
+      # Docker keeps a container's environment in its config on disk, which
+      # the snapshot carries; the containers are read back after recreating.
+      Given the status panel image carries the contract:
+      """
+      {"services":{"agent":{"fields":{"AGENT_TOKEN":{"mutability":"provided"},"STATUS_PANEL_PASSWORD":{"mutability":"generated","type":"hex","min_length":32},"DASHBOARD_URL":{"mutability":"editable"}}}}}
+      """
+      And the recreated status panel containers report:
+      """
+      ["AGENT_TOKEN=","DASHBOARD_URL=https://stacker.try.direct"]
+      ["STATUS_PANEL_PASSWORD=<build-box-panel-password>"]
+      """
+      When the bake reads the status panel contract
+      And the recreated status panel containers are checked
+      Then the bake is refused
+      And the refusal mentions "STATUS_PANEL_PASSWORD"
+      And the refusal does not mention "<build-box-panel-password>"
+
+    Scenario: A failure after the panel was cleared asks for a fresh box
+      Given the finalize completed "read, teardown, platform env"
+      When the recovery advice is produced
+      Then the advice mentions "status panel"
+      And the advice asks for a fresh build box
+
   Rule: values a buyer would silently lose stop the bake
 
     Scenario: A service reading through env_file loses its non-contract values
