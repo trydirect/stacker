@@ -193,6 +193,17 @@ pub fn working_session_policy(
     }
 }
 
+/// The agent's own version, from the panel's `.env` (`AGENT_VERSION` is a
+/// `fixed` contract field, so the snapshot ships it and the cleaning leaves
+/// it). The registration must report the AGENT's version - `CARGO_PKG_VERSION`
+/// would say this binary's (stacker's) version, which is not the agent.
+pub fn agent_version_from_env(env_content: &str) -> String {
+    bake_finalize::parse_env_pairs(env_content)
+        .get("AGENT_VERSION")
+        .cloned()
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 /// Required keys that are still empty in a container environment dump
 /// ([`bake_finalize::platform_env_dump_command`]). Inverse of
 /// [`bake_finalize::env_keys_with_values`]: values are never returned.
@@ -413,12 +424,14 @@ async fn bootstrap_on_box(
         "pipes".to_string(),
     ];
     let system_info = serde_json::json!({ "source": "clone_agent_bootstrap" });
+    // The AGENT's version (from the panel's .env), not this binary's.
+    let agent_version = agent_version_from_env(&env_content);
     let registration = super::agent_registration::register(
         pool,
         vault,
         &super::agent_registration::RegistrationInput {
             deployment_hash: &input.deployment_hash,
-            agent_version: env!("CARGO_PKG_VERSION"),
+            agent_version: &agent_version,
             capabilities: &capabilities,
             system_info: &system_info,
             user_id: Some(&input.user_id),
@@ -617,6 +630,22 @@ mod tests {
             "no observed key means no session"
         );
         assert!(working_session_policy(Some(String::new())).is_err());
+    }
+
+    /// The registration reports the AGENT's version from the panel's .env,
+    /// not this binary's: `AGENT_VERSION` is a `fixed` contract field, so the
+    /// snapshot ships what the tfa role wrote there.
+    #[test]
+    fn the_registration_version_is_the_agents_own() {
+        assert_eq!(
+            agent_version_from_env("AGENT_VERSION=1.2.3\nSTATUS_PANEL_BIND=0.0.0.0\n"),
+            "1.2.3"
+        );
+        assert_eq!(
+            agent_version_from_env("# only comments\n"),
+            "unknown",
+            "no version in the .env must not report stacker's own version"
+        );
     }
 
     /// The panel identity is created AFTER boot and travels over SSH only:
