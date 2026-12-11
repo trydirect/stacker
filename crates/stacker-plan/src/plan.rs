@@ -752,6 +752,27 @@ mod tests {
     }
 
     #[test]
+    fn sveltekit_builds_a_server_not_a_static_site() {
+        let p = plan_of(&[
+            (
+                "package.json",
+                r#"{"devDependencies":{"@sveltejs/kit":"^2"},"scripts":{"build":"vite build","start":"node build/index.js"}}"#,
+            ),
+            ("vite.config.js", ""),
+            ("svelte.config.js", "export default {}"),
+        ])
+        .expect("planned");
+        assert!(!p.dockerfile.contains("nginx"), "{}", p.dockerfile);
+        assert!(!p.dockerfile.contains("/app/dist"), "{}", p.dockerfile);
+        assert!(
+            p.dockerfile
+                .contains(r#"CMD ["sh", "-c", "node build/index.js"]"#),
+            "{}",
+            p.dockerfile
+        );
+    }
+
+    #[test]
     fn python_version_pins_map_to_real_image_tags() {
         for (pin, tag) in [
             ("3.12.1", "3.12"),
