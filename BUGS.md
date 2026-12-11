@@ -3409,6 +3409,14 @@ has), or the agent should re-attach the new container to the old one's
 networks before `up`. Until then every `secrets push` needs the manual
 connect.
 
+Confirmed again 2026-12-08 on the same project: `agent deploy-app` recreated
+`<container>` onto a fresh `project_default` network while the stack's
+proxy (traefik) lives on `default_network` - the proxy answered 502 for the
+service until `docker network connect --alias <service> default_network
+<container>` restored it (the webhook endpoint was unreachable from
+GitHub for two dispatches because of this). The workaround is needed after
+every `deploy-app`/`secrets push` on that stack.
+
 ## 65. 🟠 OPEN - a stored platform access token goes stale: the CLI rotates tokens (found 2026-12-04)
 
 A machine caller that stores a platform user access token (the previews control
