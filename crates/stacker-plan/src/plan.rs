@@ -164,21 +164,40 @@ fn python_dockerfile(d: &Detection) -> (String, u16) {
         ),
     };
 
+    // The slim image ships no compiler and no libc headers, and some pins
+    // only exist as sdists: `psycopg2` never ships wheels at all (corpus:
+    // railway-django, psycopg2==2.9.9) and `psycopg2-binary`/`multidict`
+    // fall back to their sdist where no wheel matches. Bare `gcc` is not
+    // enough - `Python.h` then dies on `stdlib.h: No such file or directory`
+    // (verified: libc6-dev is what slim lacks). build-essential + libpq-dev
+    // let pip finish. The CFLAGS downgrade the warnings GCC 14 turned into
+    // errors: old pinned C sources (microblog's multidict 6.0.x) do not
+    // compile under `-Werror=incompatible-pointer-types` otherwise. The cost
+    // is a bigger preview image, which the corpus says is the right trade
+    // (verified 2026-12-11).
+    let toolchain = "RUN apt-get update && apt-get install -y --no-install-recommends build-essential libpq-dev && rm -rf /var/lib/apt/lists/*\n\
+                     ENV CFLAGS=\"-Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration\"\n";
+
     // The server our start command names is installed unconditionally: user
     // manifests list the framework (flask), rarely the server (gunicorn).
-    let server = if start.contains("gunicorn") {
-        Some("gunicorn")
+    // gunicorn additionally imports `pkg_resources`, which setuptools 81+
+    // removed (verified: setuptools 84 has no pkg_resources, 80.10.2 does) -
+    // an app may pin gunicorn 20.x and then cannot start at all (corpus:
+    // railway-flask, gunicorn==20.0.4).
+    let server_install = if start.contains("gunicorn") {
+        "RUN pip install --no-cache-dir gunicorn \"setuptools<81\"\n"
     } else if start.contains("uvicorn") {
-        Some("uvicorn")
+        "RUN pip install --no-cache-dir uvicorn\n"
     } else {
-        None
+        ""
     };
 
     let dockerfile = format!(
         "FROM python:{tag}-slim\n\
          WORKDIR /app\n\
          {poetry_env}\
-         COPY {manifests} ./\n\
+         {toolchain}\
+         {manifests}\
          RUN {install}\n\
          {venv_path}\
          {server_install}\
@@ -198,34 +217,44 @@ fn python_dockerfile(d: &Detection) -> (String, u16) {
         } else {
             ""
         },
-        server_install = server
-            .map(|server| format!("RUN pip install --no-cache-dir {server}\n"))
-            .unwrap_or_default(),
         start = json_escape(&start),
     );
     (dockerfile, port)
 }
 
-/// `COPY` sources for the dependency layer - globbed (a literal missing
-/// source fails the build), just like the node manifests.
+/// The `COPY` lines of the dependency layer. Sources are globbed (a literal
+/// missing source fails the build), just like the node manifests. The pip
+/// variant carries a second line for the `requirements/` directory: a
+/// `requirements.txt` may include it (`-r requirements/heroku.txt` - flasky,
+/// `-r requirements/prod.txt` - datadog) and copying it through
+/// `requirements*` would dump the directory's *contents* into the /app root
+/// (Docker copies a directory's contents, not the directory). Verified on the
+/// corpus: `Could not open requirements file '/app/requirements/...'`.
 fn python_manifests(pm: PackageManager) -> &'static str {
     match pm {
-        PackageManager::Poetry => "poetry.loc[k] pyproject.tom[l]",
-        PackageManager::Uv => "uv.loc[k] pyproject.tom[l]",
-        _ => "requirements.tx[t] pyproject.tom[l] setup.p[y]",
+        PackageManager::Poetry => "COPY poetry.loc[k] pyproject.tom[l] ./\n",
+        PackageManager::Uv => "COPY uv.loc[k] pyproject.tom[l] ./\n",
+        _ => {
+            "COPY requirements.tx[t] pyproject.tom[l] setup.p[y] ./\n\
+             COPY requirement[s] requirements/\n"
+        }
     }
 }
 
 /// The `python:<tag>-slim` tag for a pin from .python-version/runtime.txt.
 /// Patch pins collapse to the minor (`3.12.1` -> `3.12`), so the image picks
-/// up patch releases of the same minor; anything without a number falls back
-/// to `3`.
+/// up patch releases of the same minor. The default is a *pinned* mature
+/// minor, not the floating `3` (which floats to 3.15 today): common pins lose
+/// their wheels on a newest python and fall back to sdists (verified on the
+/// corpus: `psycopg2-binary 2.9.9` downloads its sdist there). Raise the
+/// default deliberately.
 pub fn python_image_tag(pin: Option<&str>) -> String {
-    let Some(pin) = pin.map(str::trim) else {
-        return "3".to_string();
+    const DEFAULT: &str = "3.12";
+    let Some(pin) = pin.map(str::trim).filter(|pin| !pin.is_empty()) else {
+        return DEFAULT.to_string();
     };
     let Some(at) = pin.find(|c: char| c.is_ascii_digit()) else {
-        return "3".to_string();
+        return DEFAULT.to_string();
     };
     let mut groups = pin[at..]
         .split('.')
@@ -236,7 +265,7 @@ pub fn python_image_tag(pin: Option<&str>) -> String {
         })
         .filter(|part| !part.is_empty());
     let Some(major) = groups.next() else {
-        return "3".to_string();
+        return DEFAULT.to_string();
     };
     match groups.next() {
         Some(minor) => format!("{major}.{minor}"),
@@ -541,18 +570,27 @@ mod tests {
         ])
         .expect("planned");
         assert!(
-            p.dockerfile.starts_with("FROM python:3-slim\n"),
+            p.dockerfile.starts_with("FROM python:3.12-slim\n"),
             "{}",
             p.dockerfile
         );
         assert!(p
             .dockerfile
             .contains("RUN pip install --no-cache-dir -r requirements.txt"));
+        // The slim image has no compiler/libc headers - sdists must still
+        // build (corpus: psycopg2 2.9.9 is source-only; bare gcc died on
+        // `stdlib.h: No such file`).
+        assert!(
+            p.dockerfile.contains("build-essential libpq-dev"),
+            "{}",
+            p.dockerfile
+        );
         // gunicorn is not in the fixture's requirements on purpose: the plan
-        // must make its own start command work.
+        // must make its own start command work. `setuptools<81` because
+        // pinned old gunicorn imports pkg_resources (removed in setuptools 81).
         assert!(p
             .dockerfile
-            .contains("RUN pip install --no-cache-dir gunicorn"));
+            .contains("RUN pip install --no-cache-dir gunicorn \"setuptools<81\""));
         assert!(p
             .dockerfile
             .contains("gunicorn app:app --bind 0.0.0.0:${PORT}"));
@@ -645,6 +683,27 @@ mod tests {
         assert!(p
             .dockerfile
             .contains("COPY requirements.tx[t] pyproject.tom[l] setup.p[y] ./"));
+        assert!(p.dockerfile.contains("COPY requirement[s] requirements/"));
+    }
+
+    #[test]
+    fn requirements_include_chains_need_the_requirements_directory() {
+        // flasky: requirements.txt is `-r requirements/heroku.txt`; without
+        // the directory in the dependency layer pip dies with
+        // "Could not open requirements file" (corpus, verified 2026-12-11).
+        // The directory must land as ./requirements/, not as its contents in
+        // the root (Docker copies a directory's *contents*).
+        let p = plan_of(&[
+            ("requirements.txt", "-r requirements/heroku.txt\n"),
+            ("requirements/heroku.txt", "flask\n"),
+            ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+        ])
+        .expect("planned");
+        assert!(
+            p.dockerfile.contains("COPY requirement[s] requirements/"),
+            "{}",
+            p.dockerfile
+        );
     }
 
     #[test]
@@ -663,7 +722,7 @@ mod tests {
         );
         assert!(p
             .dockerfile
-            .contains("RUN pip install --no-cache-dir gunicorn"));
+            .contains("RUN pip install --no-cache-dir gunicorn \"setuptools<81\""));
     }
 
     #[test]
@@ -701,12 +760,16 @@ mod tests {
             (">=3.8", "3.8"),
             ("python-3.11.9", "3.11"),
             ("3.12.x", "3.12"),
-            ("abc", "3"),
-            ("", "3"),
+            ("abc", "3.12"),
+            ("", "3.12"),
         ] {
             assert_eq!(python_image_tag(Some(pin)), tag, "pin {pin:?}");
         }
-        assert_eq!(python_image_tag(None), "3");
+        assert_eq!(
+            python_image_tag(None),
+            "3.12",
+            "the default is a pinned minor"
+        );
     }
 
     /// Real `docker build` of generated plans (needs Docker + network):
