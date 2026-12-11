@@ -3467,3 +3467,14 @@ Fix direction: deliver config files as a streamed artifact (the CLI already
 builds `config-bundle.tar.zst` locally) instead of inline extra-vars, or
 chunk base64 across extra-vars; failing that, size-check early in the CLI
 with a message naming the offending file and its bytes.
+
+## 68. 🟠 OPEN - agent_sweep races itself: green serial, red parallel (found 2026-12-08)
+
+`tests/agent_sweep.rs` fails nondeterministically under the default parallel
+test runner (3/9, then 2/9 on reruns) with count mismatches (`left: 0
+right: 1`, `left: 2 right: 1`) - the tests share agent rows without
+isolation. On a fresh `stacker-test-pg` and on clean `origin/main` too, so
+it is pre-existing. `cargo test --test agent_sweep -- --test-threads=1`
+passes 9/9. Fix direction: per-test database (the harness already creates
+uuid databases for app tests) or `#[serial]`; until then run this binary
+with `--test-threads=1`.
