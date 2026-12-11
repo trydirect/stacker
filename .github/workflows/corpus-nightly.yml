@@ -17,7 +17,7 @@ on:
       floor_pct:
         description: "Fail the run when the metric is below this percent"
         required: false
-        default: "45"
+        default: "75"
 
 permissions:
   contents: read
@@ -73,11 +73,12 @@ jobs:
           merge-multiple: true
       - name: Metric, job summary, floor
         env:
-          # 45 = regression guard just below the first measured 51.5%
-          # (2026-12-10, 33 repos): a nightly that is red every night signals
-          # nothing. Raise the default as the F4 engine gaps close; the
-          # reliability plan's target stays 80%.
-          FLOOR: ${{ github.event.inputs.floor_pct || '45' }}
+          # 75 = regression guard under the measured 81.8% (the first full
+          # x86_64 nightly, 2026-12-11 - the arm64 runs measured the same):
+          # a nightly that is red every night signals nothing. Raised from 45
+          # on the agreed condition (nightly >= 80%); the plan's target stays
+          # 80%.
+          FLOOR: ${{ github.event.inputs.floor_pct || '75' }}
           FILTER: ${{ github.event.inputs.filter }}
         run: |
           python3 - <<'PY'
