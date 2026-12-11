@@ -3478,3 +3478,15 @@ it is pre-existing. `cargo test --test agent_sweep -- --test-threads=1`
 passes 9/9. Fix direction: per-test database (the harness already creates
 uuid databases for app tests) or `#[serial]`; until then run this binary
 with `--test-threads=1`.
+
+Second signature (2026-12-11, CI): `stacker
+console::commands::cli::deploy::tests::test_from_deploy_skips_pre_build_but_runs_deploy_and_post_deploy`
+failed in the `Cargo and npm build` job with `Host port conflict detected
+before deploy: • port 47632 (service 'app') is already allocated on this
+host` - two parallel tests drew the same random host port. Nondeterministic:
+the same job passed on the neighbouring PR #436 the same day, and the rerun
+was cancelled when the PR merged. Failed run:
+https://github.com/trydirect/stacker/actions/runs/48748823654/job/149859151867
+(PR #438). Same class as above - parallel tests sharing a host resource - fix
+direction is the same: serialise the port-drawing deploy tests or give each
+its own port allocation.
