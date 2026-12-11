@@ -100,10 +100,16 @@ fn node_dockerfile(d: &Detection) -> (String, u16) {
         .start_command
         .clone()
         .unwrap_or_else(|| run_script(pm, "start"));
+    // node_modules/.bin on the PATH: `scripts.start` is executed verbatim in a
+    // plain `sh`, where npm's implicit PATH does not exist - `next start` and
+    // friends died with "next: not found" in the corpus (railway-nextjs-basic,
+    // ixartz-next-js-blog-boilerplate). npm scripts resolve bare binaries
+    // exactly through this directory.
     let dockerfile = format!(
         "{deps}\
          ENV HOST=0.0.0.0\n\
          ENV PORT={port}\n\
+         ENV PATH=/app/node_modules/.bin:$PATH\n\
          EXPOSE {port}\n\
          CMD [\"sh\", \"-c\", \"{start}\"]\n",
         start = json_escape(&start),
@@ -658,6 +664,32 @@ mod tests {
         assert!(p
             .dockerfile
             .contains("RUN pip install --no-cache-dir gunicorn"));
+    }
+
+    #[test]
+    fn the_server_image_puts_node_modules_bin_on_the_path() {
+        // `scripts.start` runs verbatim in `sh -c`: without this PATH a
+        // "next start" cannot find `next` (corpus rows, verified 2026-12-11).
+        let p = plan_of(&[
+            (
+                "package.json",
+                r#"{"dependencies":{"next":"14"},"scripts":{"start":"next start","build":"next build"}}"#,
+            ),
+        ])
+        .unwrap();
+        assert!(
+            p.dockerfile
+                .contains("ENV PATH=/app/node_modules/.bin:$PATH"),
+            "{}",
+            p.dockerfile
+        );
+        // The SPA runtime is nginx - nothing to execute there.
+        let spa = vite_plan();
+        assert!(
+            !spa.dockerfile.contains("node_modules/.bin"),
+            "{}",
+            spa.dockerfile
+        );
     }
 
     #[test]
