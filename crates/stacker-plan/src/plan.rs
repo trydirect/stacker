@@ -164,18 +164,19 @@ fn python_dockerfile(d: &Detection) -> (String, u16) {
         ),
     };
 
-    // The slim image ships no compiler and no libc headers, and some pins
-    // only exist as sdists: `psycopg2` never ships wheels at all (corpus:
-    // railway-django, psycopg2==2.9.9) and `psycopg2-binary`/`multidict`
-    // fall back to their sdist where no wheel matches. Bare `gcc` is not
-    // enough - `Python.h` then dies on `stdlib.h: No such file or directory`
-    // (verified: libc6-dev is what slim lacks). build-essential + libpq-dev
-    // let pip finish. The CFLAGS downgrade the warnings GCC 14 turned into
-    // errors: old pinned C sources (microblog's multidict 6.0.x) do not
-    // compile under `-Werror=incompatible-pointer-types` otherwise. The cost
-    // is a bigger preview image, which the corpus says is the right trade
-    // (verified 2026-12-11).
-    let toolchain = "RUN apt-get update && apt-get install -y --no-install-recommends build-essential libpq-dev && rm -rf /var/lib/apt/lists/*\n\
+    // The slim image ships no compiler, no libc headers and no git, and some
+    // pins only exist as sdists or git dependencies: `psycopg2` never ships
+    // wheels at all (corpus: railway-django, psycopg2==2.9.9),
+    // `psycopg2-binary`/`multidict` fall back to their sdist where no wheel
+    // matches, and sagetendo-mal-stremio-addon pins `mal-py @ git+https://…`
+    // (verified: `Git executable not found`). Bare `gcc` is not enough -
+    // `Python.h` then dies on `stdlib.h: No such file or directory` (verified:
+    // libc6-dev is what slim lacks). The CFLAGS downgrade the warnings GCC 14
+    // turned into errors: old pinned C sources (microblog's multidict 6.0.x)
+    // do not compile under `-Werror=incompatible-pointer-types` otherwise. The
+    // cost is a bigger preview image, which the corpus says is the right
+    // trade (verified 2026-12-11).
+    let toolchain = "RUN apt-get update && apt-get install -y --no-install-recommends build-essential libpq-dev git && rm -rf /var/lib/apt/lists/*\n\
                      ENV CFLAGS=\"-Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration\"\n";
 
     // The server our start command names is installed unconditionally: user
@@ -275,14 +276,21 @@ pub fn python_image_tag(pin: Option<&str>) -> String {
 
 /// The `node:<tag>-alpine` tag for a version pin from engines/.nvmrc.
 /// Pins like `20.x`, `^20.1`, `~20`, `v20.11.0` and `20 || 22` resolve to the
-/// major (`20`); open ranges (`>=18`), `lts/*`, `node`, and anything without a
-/// number fall back to `lts` - there is no `node:20.x-alpine` image.
+/// major (`20`) - there is no `node:20.x-alpine` image. Open ranges (`>=18`),
+/// `lts/*`, `node`, and anything without a number fall back to the *pinned*
+/// default below, not to the floating `lts` (verified 2026-12-11 on the
+/// corpus): `node:lts-alpine` is the newest LTS (26 today) and engine-pinned
+/// projects then refuse to install - render-vue-hello-world died at
+/// `yarn install` with `The engine "node" is incompatible ... Expected
+/// "8 || ... || 25". Got "26.14.0"`. Raise the default deliberately, the way
+/// the python default is raised.
 pub fn node_image_tag(pin: Option<&str>) -> String {
-    let Some(pin) = pin.map(str::trim) else {
-        return "lts".to_string();
+    const DEFAULT: &str = "22";
+    let Some(pin) = pin.map(str::trim).filter(|pin| !pin.is_empty()) else {
+        return DEFAULT.to_string();
     };
     if pin.starts_with('>') || pin.starts_with("lts") || pin == "node" || pin == "*" {
-        return "lts".to_string();
+        return DEFAULT.to_string();
     }
     let major: String = pin
         .chars()
@@ -290,7 +298,7 @@ pub fn node_image_tag(pin: Option<&str>) -> String {
         .take_while(|c| c.is_ascii_digit())
         .collect();
     if major.is_empty() {
-        "lts".to_string()
+        DEFAULT.to_string()
     } else {
         major
     }
@@ -476,15 +484,19 @@ mod tests {
             ("~18", "18"),
             ("v22.11.0", "22"),
             ("20 || 22", "20"),
-            (">=18", "lts"),
-            ("lts/*", "lts"),
-            ("lts/iron", "lts"),
-            ("node", "lts"),
-            ("", "lts"),
+            (">=18", "22"),
+            ("lts/*", "22"),
+            ("lts/iron", "22"),
+            ("node", "22"),
+            ("", "22"),
         ] {
             assert_eq!(node_image_tag(Some(pin)), tag, "pin {pin:?}");
         }
-        assert_eq!(node_image_tag(None), "lts");
+        assert_eq!(
+            node_image_tag(None),
+            "22",
+            "the default is a pinned mature LTS"
+        );
     }
 
     #[test]
@@ -579,9 +591,10 @@ mod tests {
             .contains("RUN pip install --no-cache-dir -r requirements.txt"));
         // The slim image has no compiler/libc headers - sdists must still
         // build (corpus: psycopg2 2.9.9 is source-only; bare gcc died on
-        // `stdlib.h: No such file`).
+        // `stdlib.h: No such file`) - and no git for git+ dependencies
+        // (sagetendo: `Git executable not found`).
         assert!(
-            p.dockerfile.contains("build-essential libpq-dev"),
+            p.dockerfile.contains("build-essential libpq-dev git"),
             "{}",
             p.dockerfile
         );
