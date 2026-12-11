@@ -55,6 +55,14 @@ pub struct CloneRequest {
     /// Validated by [`validate_extra_inbound`] before anything is created.
     #[serde(default)]
     pub extra_inbound: Vec<ExtraInbound>,
+    /// Opt-in: after the clone is provisioned, give it its own Status Panel
+    /// agent identity over SSH (the [`crate::services::agent_bootstrap`]
+    /// background task). Default `false` - without the flag nothing changes
+    /// and the marketplace clone keeps its `tfa/post_clone_setup.yml` path, so
+    /// no clone is ever registered twice. Set by the previews and admin
+    /// smokes.
+    #[serde(default)]
+    pub agent_bootstrap: bool,
 }
 
 /// One extra inbound firewall rule (TCP).
@@ -767,8 +775,10 @@ pub async fn clone_server(
         ..Default::default()
     };
 
+    let mut inventory_server_id: Option<i32> = None;
     match crate::db::server::insert(&pg_pool, server_model).await {
         Ok(server) => {
+            inventory_server_id = Some(server.id);
             // Keep the clone's key where every other server's key lives, so
             // `stacker ssh-key`, backups and validation work for clones too.
             // Without this the row said key_status=active with no Vault path,
@@ -822,6 +832,49 @@ pub async fn clone_server(
             error = %err,
             "failed to create cloud firewall — ports may be unreachable"
         );
+    }
+
+    // Agent bootstrap (opt-in, CloneRequest::agent_bootstrap): register the
+    // clone's own Status Panel agent. Spawned so the response goes out now -
+    // the task waits for the box to boot, which takes minutes. Without the
+    // flag nothing happens here and the marketplace clone keeps its
+    // tfa/post_clone_setup.yml path: no clone is ever registered twice.
+    if form.agent_bootstrap {
+        match (inventory_server_id, provisioned.public_ipv4.clone()) {
+            (Some(server_row_id), Some(host)) => {
+                let input = services::agent_bootstrap::BootstrapInput {
+                    deployment_hash: deployment_hash.clone(),
+                    user_id: user.id.clone(),
+                    server_row_id,
+                    host,
+                    ssh_port: 22,
+                    ssh_user: "root".to_string(),
+                };
+                let pool = pg_pool.clone();
+                let vault = vault_client.clone();
+                actix_web::rt::spawn(async move {
+                    services::agent_bootstrap::run(pool.get_ref(), vault.get_ref(), input).await;
+                });
+            }
+            _ => {
+                // A clone without an inventory row has no Vault key path, and
+                // one without a public IP has nowhere to SSH: the bootstrap
+                // cannot run. The buyer asked for a working agent - say so on
+                // the deployment instead of failing the clone, which already
+                // succeeded.
+                tracing::error!(
+                    deployment_hash = %deployment_hash,
+                    "agent_bootstrap requested but the clone has no server row and/or no \
+                     public IP; the agent cannot be bootstrapped"
+                );
+                services::agent_bootstrap::report_bootstrap_failure(
+                    &pg_pool,
+                    &deployment_hash,
+                    "the clone has no server row and/or no public IP",
+                )
+                .await;
+            }
+        }
     }
 
     HttpResponse::Ok().json(CloneResponse {
@@ -1245,6 +1298,28 @@ mod tests {
             rate_minor: 86,
             cap_minor: 2600,
         };
+
+    /// The bootstrap is opt-in: a request without the flag must not start the
+    /// SSH step. Without this being pinned, every marketplace clone would run
+    /// the bootstrap and be registered twice (once here, once by the
+    /// install-service Ansible path).
+    #[actix_web::test]
+    async fn agent_bootstrap_is_off_unless_requested() {
+        let bare: CloneRequest = serde_json::from_value(serde_json::json!({
+            "stack": "openclaw",
+            "domain": "app.example.com",
+        }))
+        .expect("a minimal request must parse");
+        assert!(!bare.agent_bootstrap);
+
+        let opted_in: CloneRequest = serde_json::from_value(serde_json::json!({
+            "stack": "openclaw",
+            "domain": "app.example.com",
+            "agent_bootstrap": true,
+        }))
+        .expect("the flag must parse");
+        assert!(opted_in.agent_bootstrap);
+    }
 
     #[actix_web::test]
     async fn a_server_type_without_a_rate_is_refused_before_the_card() {

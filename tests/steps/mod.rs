@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod agent;
+pub mod agent_bootstrap;
 pub mod agent_executor;
 pub mod backup;
 pub mod bake_sanitization;
@@ -67,6 +68,8 @@ pub struct StepWorld {
     pub cdc_trigger: Option<stacker::models::cdc::CdcTriggerConfig>,
     /// Scratch state for the bake-sanitization scenarios
     pub bake: bake_sanitization::BakeWorld,
+    /// Scratch state for the agent-bootstrap scenarios
+    pub agent_bootstrap: agent_bootstrap::BootstrapWorld,
 }
 
 /// Wrapper for WebSocket stream that implements Debug
@@ -131,6 +134,7 @@ impl StepWorld {
             cdc_payload: None,
             cdc_trigger: None,
             bake: Default::default(),
+            agent_bootstrap: Default::default(),
         }
     }
 

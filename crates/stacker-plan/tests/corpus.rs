@@ -80,6 +80,18 @@ impl Outcome {
 #[ignore]
 fn the_corpus_comes_up_without_edits() {
     let rows = selected(manifest());
+    if rows.is_empty() && env("CORPUS_FILTER").is_some() && env("CORPUS_SHARD").is_some() {
+        // A filtered run spreads few rows over the 4 shards, so some shards
+        // get none. That is not a failure: write an empty report (the metric
+        // job counts rows across all shards against the filtered manifest).
+        eprintln!(
+            "corpus: no rows in shard {:?} for CORPUS_FILTER={:?}",
+            env("CORPUS_SHARD"),
+            env("CORPUS_FILTER"),
+        );
+        write_report(&[]);
+        return;
+    }
     assert!(!rows.is_empty(), "no corpus rows selected");
     eprintln!(
         "corpus: {} rows selected (CORPUS_FILTER={:?}, CORPUS_SHARD={:?})",

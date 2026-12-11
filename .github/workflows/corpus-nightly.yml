@@ -45,7 +45,11 @@ jobs:
         env:
           CORPUS_SHARD: "${{ matrix.shard }}/4"
           CORPUS_FILTER: ${{ github.event.inputs.filter }}
-          CORPUS_RESULTS: corpus-results-${{ matrix.shard }}.tsv
+          # Absolute: `cargo test` runs the test from the crate directory
+          # (crates/stacker-plan), so a relative path wrote the report there
+          # while the upload looked in the workspace root - 0 artifacts, and
+          # the metric job saw 0 rows (first run, 2026-12-11).
+          CORPUS_RESULTS: ${{ github.workspace }}/corpus-results-${{ matrix.shard }}.tsv
         run: cargo test -p stacker-plan --test corpus -- --ignored --nocapture
       - name: Upload the shard report
         if: always()

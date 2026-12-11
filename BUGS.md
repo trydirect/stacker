@@ -3344,3 +3344,149 @@ running stack finishes in seconds with `All N/N containers running`;
 immediately with `No agent is picking up commands …` and the fix line —
 while the same command against a busy-but-alive agent still waits its
 window and succeeds.
+
+## 62. 🟡 NOT CONFIRMED - `deploy-app` 500 hides which env key was rejected (found 2026-12-03)
+
+`stacker agent deploy-app` failed with:
+
+```
+POST /api/v1/agent/commands/enqueue failed (500):
+{"message":"failed to render deploy_app runtime env for target 'previews': Failed to render env file"}
+```
+
+The env had two problems: a multiline `GITHUB_PRIVATE_KEY` service secret
+and six reserved-prefix keys from the env_file (`VAULT_*`, `STACKER_DOCKER_*`).
+`validate_env` walks a `BTreeMap` and returns the first error with the key
+name (`src/services/config_renderer.rs:330-345`); the multiline key sorts
+first. `stacker secrets push --service database` (project render path) did
+print "Invalid env value for 'GITHUB_PRIVATE_KEY': multiline values are not
+supported", but on the deploy-app path `render_env_file` wraps it in
+`.context("Failed to render env file")` (`config_renderer.rs:1072`) and
+`deploy_app_env_render_error` formats it with `{error}`
+(`src/routes/command/create.rs:939`), which prints only the outer context.
+The user gets no key name and a 500 for what is a 4xx input error.
+
+Fix direction: format the chain (`{error:#}`) or skip the context so the
+`ReservedKey` text reaches the client, and map `EnvRenderError` to 400/422.
+Not fixed here, per the "log, don't fix" rule.
+
+## 63. 🟡 NOT CONFIRMED - a multiline secret is accepted at `secrets set` and refused at render (found 2026-12-03)
+
+`stacker secrets set GITHUB_PRIVATE_KEY --service previews --body-file key.pem`
+stores the PEM as-is (`src/console/commands/cli/secrets.rs:312`); only the
+name is validated (`validate_secret_name`, `secrets.rs:169-179`). Every later
+render then fails: `validate_env` rejects any value with `\n`/`\r`
+(`src/services/config_renderer.rs:341`) because `format_env_body` writes raw
+`KEY=value` lines (`config_renderer.rs:359-367`) and a newline would break the
+file. On the deploy-app path the reason is also hidden (see #62).
+
+The compose generator already handles multiline values (GH #251, block
+scalars, `src/cli/generator/compose.rs:655-696`); the runtime `.env` writer
+does not.
+
+Fix direction: either write multiline values quoted/escaped in
+`format_env_body` (guess: compose's dotenv expands `\n` inside double quotes -
+verify) and drop the `MultilineValue` reject, or at least refuse a multiline
+value at `secrets set` time with the one-line recipe. Workaround used: store
+the PEM with literal `\n` and unescape in the app.
+
+## 64. 🟠 OPEN - `secrets push`/`deploy-app` recreates the container off the stack network (found 2026-12-04)
+
+After `stacker secrets push --service previews` the recreated container lands
+on the compose default network (`project_default`) while the rest of the stack
+runs on the shared `default_network` - the split from the agent-network note,
+now seen on a CLI-deployed stack. Every push cuts the app off from its
+siblings: Traefik's `<service>:<port>` upstream returns `Bad Gateway`, GitHub
+webhook deliveries die until someone runs
+`docker network connect --alias <service> default_network <container>`.
+Observed three times in one day on one project; the full `stacker deploy` path
+does not show this - its generated compose attaches the external
+`default_network`.
+
+Fix direction: the deploy-app composition should carry the networks the
+previous container had (the `inject_external_network` behavior the full deploy
+has), or the agent should re-attach the new container to the old one's
+networks before `up`. Until then every `secrets push` needs the manual
+connect.
+
+Confirmed again 2026-12-08 on the same project: `agent deploy-app` recreated
+`<container>` onto a fresh `project_default` network while the stack's
+proxy (traefik) lives on `default_network` - the proxy answered 502 for the
+service until `docker network connect --alias <service> default_network
+<container>` restored it (the webhook endpoint was unreachable from
+GitHub for two dispatches because of this). The workaround is needed after
+every `deploy-app`/`secrets push` on that stack.
+
+## 65. 🟠 OPEN - a stored platform access token goes stale: the CLI rotates tokens (found 2026-12-04)
+
+A machine caller that stores a platform user access token (the previews control
+plane keeps one as `VM_STACKER_TOKEN` for `POST /api/v1/deploy/clone`) breaks
+within the token's TTL: the CLI refreshes and rotates the access token, and the
+stored copy then fails with `400 {"message":"401 Unauthorized"}` while the same
+value freshly read from `~/.config/stacker/credentials.json` works. Confirmed by
+comparing the copies (different md5 after a few CLI calls); re-setting the
+secret restores service until the next rotation.
+
+Fix direction: a long-lived credential for machine callers - note the clone
+route also requires `user.access_token` for billing and callbacks, so an
+agent/hmac credential alone does not pass; or the caller stores the refresh
+token and rotates itself. The M2.1 plan says "previews -> Stacker -> Hetzner"
+without deciding whose token rides along (per-user vs a service account) -
+worth deciding together with where the preview UI asks the buyer for a card.
+
+## 66. 🟠 OPEN - a server deploy reuses the server's stale local image tag (found 2026-12-08)
+
+`stacker deploy` of an `app.image` project (no build) starts the container from
+whatever the server's docker has under that tag and never pulls. Observed on
+one project (`app.image` pointing at a private registry tag):
+one deployment recreated the container from a local image built 2026-12-07
+15:32 while the registry's `:latest` (pushed 21:08 the same day) was never
+fetched - the new code only landed after a manual `docker pull` + `compose up`.
+The same gap bites `docker compose up` semantics generally: an existing local
+tag satisfies compose without a pull.
+
+Impact: "deploy succeeded" silently runs yesterday's code; the operator sees
+old behaviour and blames the change. Fix direction: the deploy path should
+pull `app.image` before `up` (or compare the local image ID against the
+registry digest and pull on mismatch). Workaround meanwhile:
+`stacker agent deploy-app --app <name> --image <repo> --tag <version>` pulls
+explicitly and is the safer update route for image-only projects.
+
+## 67. 🟠 OPEN - the 128 KB config_files guard rejects a single legit bind-mount (found 2026-12-08)
+
+`POST /project/{id}/deploy` rejects payloads over `MAX_CONFIG_FILES_BYTES`
+(128 KB, `install_service/client.rs`) because the Install Service inlines
+config_files into Ansible `--extra-vars` (ARG_MAX). A project with one
+designed static asset at 140.7 KB (two embedded woff2
+fonts) - can therefore not deploy at all: "Config files payload too large
+(147.5 KB). Simplify environment variables or reduce bind-mount file count."
+The hint misleads: the payload is one bind-mounted HTML file, not env vars.
+
+Worked around by subsetting the fonts (80.5 KB -> 38.6 KB of font data).
+Fix direction: deliver config files as a streamed artifact (the CLI already
+builds `config-bundle.tar.zst` locally) instead of inline extra-vars, or
+chunk base64 across extra-vars; failing that, size-check early in the CLI
+with a message naming the offending file and its bytes.
+
+## 68. 🟠 OPEN - agent_sweep races itself: green serial, red parallel (found 2026-12-08)
+
+`tests/agent_sweep.rs` fails nondeterministically under the default parallel
+test runner (3/9, then 2/9 on reruns) with count mismatches (`left: 0
+right: 1`, `left: 2 right: 1`) - the tests share agent rows without
+isolation. On a fresh `stacker-test-pg` and on clean `origin/main` too, so
+it is pre-existing. `cargo test --test agent_sweep -- --test-threads=1`
+passes 9/9. Fix direction: per-test database (the harness already creates
+uuid databases for app tests) or `#[serial]`; until then run this binary
+with `--test-threads=1`.
+
+Second signature (2026-12-11, CI): `stacker
+console::commands::cli::deploy::tests::test_from_deploy_skips_pre_build_but_runs_deploy_and_post_deploy`
+failed in the `Cargo and npm build` job with `Host port conflict detected
+before deploy: • port 47632 (service 'app') is already allocated on this
+host` - two parallel tests drew the same random host port. Nondeterministic:
+the same job passed on the neighbouring PR #436 the same day, and the rerun
+was cancelled when the PR merged. Failed run:
+https://github.com/trydirect/stacker/actions/runs/48748823654/job/149859151867
+(PR #438). Same class as above - parallel tests sharing a host resource - fix
+direction is the same: serialise the port-drawing deploy tests or give each
+its own port allocation.

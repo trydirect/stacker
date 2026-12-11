@@ -118,16 +118,26 @@ pub enum Framework {
     Angular,
     /// Astro: `astro.config.*`.
     Astro,
+    /// Vue CLI: `@vue/cli-service` in dependencies or `vue.config.js` - a
+    /// webpack SPA (`vue-cli-service build` -> `dist/`).
+    VueCli,
     /// Express server: `express` in dependencies.
     Express,
     /// Fastify server.
     Fastify,
     /// NestJS server.
     Nest,
+    /// SvelteKit: `svelte.config.*` or `@sveltejs/kit` in dependencies. An
+    /// SSR server by default (adapter-node emits `build/`); checked before
+    /// Vite because a SvelteKit app also has `vite.config.*`.
+    SvelteKit,
     /// Django: `manage.py` or `django` in the dependency manifests.
     Django,
     /// Flask: `Flask(` in the code or `flask` in the dependency manifests.
     Flask,
+    /// Quart: `Quart(` in the code or `quart` in the dependency manifests.
+    /// ASGI - served by uvicorn like FastAPI.
+    Quart,
     /// FastAPI: `FastAPI(` in the code (the marker, not just the dependency).
     FastAPI,
 }
@@ -303,6 +313,7 @@ fn detect_python(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
     // Framework: explicit markers in code win, dependency names follow.
     let fastapi = find_py_marker(fs, "FastAPI(");
     let flask = find_py_marker(fs, "Flask(");
+    let quart = find_py_marker(fs, "Quart(");
     let django_module = django_wsgi_module(fs);
     let framework = if django_module.is_some() || fs.exists("manage.py") {
         evidence.push("django (manage.py)".into());
@@ -313,18 +324,42 @@ fn detect_python(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
     } else if let Some((module, _)) = &flask {
         evidence.push(format!("flask (Flask( in {module}.py)"));
         Some(Framework::Flask)
+    } else if let Some((module, _)) = &quart {
+        evidence.push(format!("quart (Quart( in {module}.py)"));
+        Some(Framework::Quart)
     } else if dep_in_manifests(fs, "django") {
         evidence.push("django (dependency)".into());
         Some(Framework::Django)
     } else if dep_in_manifests(fs, "flask") {
         evidence.push("flask (dependency)".into());
         Some(Framework::Flask)
+    } else if dep_in_manifests(fs, "quart") {
+        evidence.push("quart (dependency)".into());
+        Some(Framework::Quart)
     } else if dep_in_manifests(fs, "fastapi") {
         evidence.push("fastapi (dependency, no FastAPI( marker)".into());
         Some(Framework::FastAPI)
     } else {
         None
     };
+
+    // The app target for gunicorn/uvicorn - searched, not assumed (the
+    // corpus taught the order, verified 2026-12-11): a module-level
+    // `var = Marker(` assignment first, then the factory pattern
+    // `var = create_app(...)`. mkb10 died as `module 'app.core' has no
+    // attribute 'app'` when the scan followed an assignment inside
+    // `create_app()`; its real app is `app/__init__.py`'s `app =
+    // create_app(config)` -> `app:app`. sagetendo's is `run.py`'s
+    // `app = create_app()` -> `run:app`.
+    let marker = match framework {
+        Some(Framework::FastAPI) => Some("FastAPI("),
+        Some(Framework::Flask) => Some("Flask("),
+        Some(Framework::Quart) => Some("Quart("),
+        _ => None,
+    };
+    let target = marker
+        .and_then(|marker| module_level_call(fs, marker))
+        .or_else(|| module_level_call(fs, "create_app("));
 
     // Start command: Procfile wins (the user wrote it); then the framework
     // default. Generated commands bind 0.0.0.0 explicitly - a server listening
@@ -346,24 +381,22 @@ fn detect_python(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
                 }
             },
             Some(Framework::Flask) => {
-                let (module, var) = match &flask {
-                    Some((module, var)) => (module.clone(), var.clone()),
+                let (module, var) = target
+                    .clone()
                     // Spec default: a Flask app in app.py exposing `app`.
-                    None => ("app".to_string(), "app".to_string()),
-                };
+                    .unwrap_or_else(|| ("app".to_string(), "app".to_string()));
                 let start = format!("gunicorn {module}:{var} --bind 0.0.0.0:${{PORT}}");
                 evidence.push(format!("server: start command `{start}`"));
                 (Some(start), Confidence::Confident)
             }
-            Some(Framework::FastAPI) => match &fastapi {
+            Some(Framework::FastAPI) | Some(Framework::Quart) => match &target {
                 Some((module, var)) => {
                     let start = format!("uvicorn {module}:{var} --host 0.0.0.0 --port ${{PORT}}");
                     evidence.push(format!("server: start command `{start}`"));
                     (Some(start), Confidence::Confident)
                 }
                 None => {
-                    evidence
-                        .push("fastapi without a FastAPI( marker - entry module unknown".into());
+                    evidence.push("asgi app without a resolvable module-level entry".into());
                     (None, Confidence::Unknown)
                 }
             },
@@ -448,13 +481,15 @@ fn quoted_after(content: &str, marker: &str) -> Option<String> {
     Some(body[..end].to_string())
 }
 
+/// Names a module-level app variable never has.
+const NOT_A_VARIABLE: [&str; 7] = [
+    "return", "class", "def", "import", "from", "yield", "assert",
+];
+
 /// The variable assigned right before a `Marker(` call: `app = FastAPI(` is
 /// `app`; anything that is not an identifier (`return FastAPI(`) falls back to
 /// `app`, the universal convention.
 fn var_before_call(content: &str, marker: &str) -> String {
-    const NOT_A_VARIABLE: [&str; 7] = [
-        "return", "class", "def", "import", "from", "yield", "assert",
-    ];
     let Some(at) = content.find(marker) else {
         return "app".to_string();
     };
@@ -482,6 +517,46 @@ fn find_py_marker(fs: &dyn FileSource, marker: &str) -> Option<(String, String)>
             .contains(marker)
             .then(|| (py_module(&path), var_before_call(&content, marker)))
     })
+}
+
+/// A module-level `var = <marker>(...)` assignment, as `(module, var)`.
+/// The assignment must start its line (column 0): an indented one is a
+/// function-local, not a module attribute - following one produced
+/// `module 'app.core' has no attribute 'app'` (corpus: mkb10). A `def`/`return`
+/// before the call has no `=` and is rejected the same way.
+fn module_level_call(fs: &dyn FileSource, marker: &str) -> Option<(String, String)> {
+    for path in walk_py(fs) {
+        let Some(content) = fs.read(&path) else {
+            continue;
+        };
+        if let Some(var) = module_level_var(&content, marker) {
+            return Some((py_module(&path), var));
+        }
+    }
+    None
+}
+
+/// The variable of the first module-level `var = <marker>(` in `content`.
+fn module_level_var(content: &str, marker: &str) -> Option<String> {
+    for (index, _) in content.match_indices(marker) {
+        let line_start = content[..index].rfind('\n').map(|at| at + 1).unwrap_or(0);
+        let prefix = &content[line_start..index];
+        if prefix.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some(before_eq) = prefix.trim_end().strip_suffix('=') else {
+            continue;
+        };
+        let var = before_eq.trim_end();
+        if var.is_empty()
+            || !var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || NOT_A_VARIABLE.contains(&var)
+        {
+            continue;
+        }
+        return Some(var.to_string());
+    }
+    None
 }
 
 /// Dependency manifests mention `dep` (case-insensitive substring - the
@@ -611,7 +686,16 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
     }
 
     // Framework: explicit config files win, then dependency names.
-    let framework = if fs.exists("vite.config.js")
+    let framework = if deps("@sveltejs/kit")
+        || fs.exists("svelte.config.js")
+        || fs.exists("svelte.config.ts")
+    {
+        // Before vite: SvelteKit apps ship a vite.config too, and SvelteKit
+        // is an SSR server, not a Vite SPA (corpus: railway-svelte-kit - the
+        // SPA plan then copied a /app/dist that adapter-node never emits).
+        evidence.push("sveltekit (svelte.config.js / @sveltejs/kit dependency)".into());
+        Some(Framework::SvelteKit)
+    } else if fs.exists("vite.config.js")
         || fs.exists("vite.config.ts")
         || fs.exists("vite.config.mjs")
         || pkg.contains("vite build")
@@ -628,10 +712,17 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
     } else if deps("react-scripts") {
         evidence.push("react-scripts dependency".into());
         Some(Framework::ReactScripts)
+    } else if deps("@vue/cli-service") || fs.exists("vue.config.js") {
+        evidence.push("vue-cli (@vue/cli-service dependency / vue.config.js)".into());
+        Some(Framework::VueCli)
     } else if fs.exists("angular.json") {
         evidence.push("angular.json present".into());
         Some(Framework::Angular)
-    } else if fs.exists("astro.config.js") || fs.exists("astro.config.mjs") {
+    } else if fs.exists("astro.config.js")
+        || fs.exists("astro.config.mjs")
+        || fs.exists("astro.config.ts")
+        || fs.exists("astro.config.mts")
+    {
         evidence.push("astro config present".into());
         Some(Framework::Astro)
     } else if deps("@nestjs/core") {
@@ -668,6 +759,15 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
                 Confidence::Confident,
             )
         }
+        Some(Framework::VueCli) => {
+            evidence.push("SPA: build + static serve of dist/".into());
+            (
+                Some("dist".to_string()),
+                Some(80),
+                None,
+                Confidence::Confident,
+            )
+        }
         Some(Framework::Angular) | Some(Framework::Astro) => {
             evidence.push("SPA: build + static serve of dist/".into());
             (
@@ -684,7 +784,11 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
             evidence.push(format!("server: start command `{start}`"));
             (None, Some(3000), Some(start), Confidence::Confident)
         }
-        Some(Framework::Express) | Some(Framework::Fastify) | Some(Framework::Nest) | None => {
+        Some(Framework::Express)
+        | Some(Framework::Fastify)
+        | Some(Framework::Nest)
+        | Some(Framework::SvelteKit)
+        | None => {
             // Start chain: scripts.start -> main -> index.js (Railpack's order).
             let start = script(&pkg, "start")
                 .or_else(|| extract_json_string(&pkg, "main").map(|m| format!("node {m}")))
@@ -708,7 +812,10 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
         }
         // This function detects node projects only; the python frameworks are
         // produced by `detect_python` and never reach this match.
-        Some(Framework::Django) | Some(Framework::Flask) | Some(Framework::FastAPI) => {
+        Some(Framework::Django)
+        | Some(Framework::Flask)
+        | Some(Framework::FastAPI)
+        | Some(Framework::Quart) => {
             unreachable!("python frameworks come from detect_python")
         }
     };
@@ -972,6 +1079,108 @@ mod tests {
         assert_eq!(d.kind, Kind::Python);
         assert_eq!(d.package_manager, None);
         assert_eq!(d.confidence, Confidence::Unknown);
+    }
+
+    #[test]
+    fn sveltekit_is_an_ssr_server_not_a_vite_spa() {
+        // A SvelteKit app ships vite.config too - it must not fall into the
+        // Vite SPA arm (corpus: railway-svelte-kit planned as SPA, then
+        // `"/app/dist": not found` because adapter-node never emits it).
+        let fs = MemSource::new(&[
+            (
+                "package.json",
+                r#"{"devDependencies":{"@sveltejs/kit":"^2.0.0","vite":"^5"},"scripts":{"build":"vite build","start":"node build/index.js"}}"#,
+            ),
+            ("vite.config.js", ""),
+            ("svelte.config.js", "export default { kit: {} }"),
+        ]);
+        let d = detect(&fs);
+        assert_eq!(d.framework, Some(Framework::SvelteKit));
+        assert_eq!(d.static_out, None, "SSR - nothing to serve statically");
+        assert_eq!(d.start_command.as_deref(), Some("node build/index.js"));
+    }
+
+    #[test]
+    fn vue_cli_is_a_static_spa() {
+        let fs = MemSource::new(&[
+            (
+                "package.json",
+                r#"{"devDependencies":{"@vue/cli-service":"~5.0.8"},"scripts":{"serve":"vue-cli-service serve","build":"vue-cli-service build"}}"#,
+            ),
+            ("vue.config.js", "module.exports = {}"),
+        ]);
+        let d = detect(&fs);
+        assert_eq!(d.framework, Some(Framework::VueCli));
+        assert_eq!(d.static_out.as_deref(), Some("dist"));
+        assert_eq!(d.port, Some(80));
+    }
+
+    #[test]
+    fn astro_config_ts_is_matched() {
+        // astro-paper (corpus) ships astro.config.ts - only .js/.mjs were
+        // matched and the project got no plan at all.
+        let fs = MemSource::new(&[
+            (
+                "package.json",
+                r#"{"devDependencies":{"astro":"^4"},"scripts":{"build":"astro build"}}"#,
+            ),
+            ("astro.config.ts", "export default {}"),
+            ("pnpm-lock.yaml", ""),
+        ]);
+        let d = detect(&fs);
+        assert_eq!(d.framework, Some(Framework::Astro));
+        assert_eq!(d.static_out.as_deref(), Some("dist"));
+    }
+
+    #[test]
+    fn factory_apps_resolve_to_the_module_level_assignment() {
+        // mkb10 shape: the `app = Flask(` assignment lives INSIDE create_app()
+        // in app/core.py - a function-local is not a module attribute (the old
+        // scan died as `module 'app.core' has no attribute 'app'`). The real
+        // app is the package init's factory call: `app:app`.
+        let fs = MemSource::new(&[
+            ("requirements.txt", "flask\ngunicorn\n"),
+            (
+                "app/core.py",
+                "from flask import Flask\n\ndef create_app(config):\n    app = Flask(\"app\")\n    return app\n",
+            ),
+            (
+                "app/__init__.py",
+                "from app.core import create_app\n\nconfig = \"app/config.py\"\napp = create_app(config)\n",
+            ),
+        ]);
+        let d = detect(&fs);
+        assert_eq!(d.framework, Some(Framework::Flask));
+        assert_eq!(
+            d.start_command.as_deref(),
+            Some("gunicorn app:app --bind 0.0.0.0:${PORT}")
+        );
+    }
+
+    #[test]
+    fn quart_factory_app_is_served_by_uvicorn() {
+        // sagetendo shape (corpus): Quart subclass + a module-level factory
+        // call in run.py -> `uvicorn run:app`.
+        let fs = MemSource::new(&[
+            (
+                "pyproject.toml",
+                "[project]\ndependencies = [\"quart>=0.20.0\", \"uvicorn\"]\n",
+            ),
+            (
+                "run.py",
+                "from app.factory import create_app\napp = create_app()\n",
+            ),
+            (
+                "app/factory.py",
+                "from app.app import App\n\ndef create_app() -> App:\n    return App(__name__)\n",
+            ),
+        ]);
+        let d = detect(&fs);
+        assert_eq!(d.framework, Some(Framework::Quart));
+        assert_eq!(
+            d.start_command.as_deref(),
+            Some("uvicorn run:app --host 0.0.0.0 --port ${PORT}")
+        );
     }
 
     #[test]
