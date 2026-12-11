@@ -10,13 +10,13 @@ pub(crate) mod handoff;
 pub mod health_checks;
 pub(crate) mod legacy_installations;
 pub(crate) mod managed_usage;
-pub(crate) mod oneclick_deploy;
+pub mod oneclick_deploy;
 pub(crate) mod rating;
 pub(crate) mod test;
 
 pub use health_checks::{health_check, health_metrics, prometheus_metrics};
 pub(crate) mod cloud;
-pub(crate) mod project;
+pub mod project;
 pub(crate) mod sandbox;
 pub(crate) mod server;
 
