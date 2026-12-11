@@ -3344,3 +3344,84 @@ running stack finishes in seconds with `All N/N containers running`;
 immediately with `No agent is picking up commands …` and the fix line —
 while the same command against a busy-but-alive agent still waits its
 window and succeeds.
+
+## 62. 🟡 NOT CONFIRMED - `deploy-app` 500 hides which env key was rejected (found 2026-12-03)
+
+`stacker agent deploy-app` failed with:
+
+```
+POST /api/v1/agent/commands/enqueue failed (500):
+{"message":"failed to render deploy_app runtime env for target 'previews': Failed to render env file"}
+```
+
+The env had two problems: a multiline `GITHUB_PRIVATE_KEY` service secret
+and six reserved-prefix keys from the env_file (`VAULT_*`, `STACKER_DOCKER_*`).
+`validate_env` walks a `BTreeMap` and returns the first error with the key
+name (`src/services/config_renderer.rs:330-345`); the multiline key sorts
+first. `stacker secrets push --service database` (project render path) did
+print "Invalid env value for 'GITHUB_PRIVATE_KEY': multiline values are not
+supported", but on the deploy-app path `render_env_file` wraps it in
+`.context("Failed to render env file")` (`config_renderer.rs:1072`) and
+`deploy_app_env_render_error` formats it with `{error}`
+(`src/routes/command/create.rs:939`), which prints only the outer context.
+The user gets no key name and a 500 for what is a 4xx input error.
+
+Fix direction: format the chain (`{error:#}`) or skip the context so the
+`ReservedKey` text reaches the client, and map `EnvRenderError` to 400/422.
+Not fixed here, per the "log, don't fix" rule.
+
+## 63. 🟡 NOT CONFIRMED - a multiline secret is accepted at `secrets set` and refused at render (found 2026-12-03)
+
+`stacker secrets set GITHUB_PRIVATE_KEY --service previews --body-file key.pem`
+stores the PEM as-is (`src/console/commands/cli/secrets.rs:312`); only the
+name is validated (`validate_secret_name`, `secrets.rs:169-179`). Every later
+render then fails: `validate_env` rejects any value with `\n`/`\r`
+(`src/services/config_renderer.rs:341`) because `format_env_body` writes raw
+`KEY=value` lines (`config_renderer.rs:359-367`) and a newline would break the
+file. On the deploy-app path the reason is also hidden (see #62).
+
+The compose generator already handles multiline values (GH #251, block
+scalars, `src/cli/generator/compose.rs:655-696`); the runtime `.env` writer
+does not.
+
+Fix direction: either write multiline values quoted/escaped in
+`format_env_body` (guess: compose's dotenv expands `\n` inside double quotes -
+verify) and drop the `MultilineValue` reject, or at least refuse a multiline
+value at `secrets set` time with the one-line recipe. Workaround used: store
+the PEM with literal `\n` and unescape in the app.
+
+## 64. 🟠 OPEN - `secrets push`/`deploy-app` recreates the container off the stack network (found 2026-12-04)
+
+After `stacker secrets push --service previews` the recreated container lands
+on the compose default network (`project_default`) while the rest of the stack
+runs on the shared `default_network` - the split from the agent-network note,
+now seen on a CLI-deployed stack. Every push cuts the app off from its
+siblings: Traefik's `<service>:<port>` upstream returns `Bad Gateway`, GitHub
+webhook deliveries die until someone runs
+`docker network connect --alias <service> default_network <container>`.
+Observed three times in one day on one project; the full `stacker deploy` path
+does not show this - its generated compose attaches the external
+`default_network`.
+
+Fix direction: the deploy-app composition should carry the networks the
+previous container had (the `inject_external_network` behavior the full deploy
+has), or the agent should re-attach the new container to the old one's
+networks before `up`. Until then every `secrets push` needs the manual
+connect.
+
+## 65. 🟠 OPEN - a stored platform access token goes stale: the CLI rotates tokens (found 2026-12-04)
+
+A machine caller that stores a platform user access token (the previews control
+plane keeps one as `VM_STACKER_TOKEN` for `POST /api/v1/deploy/clone`) breaks
+within the token's TTL: the CLI refreshes and rotates the access token, and the
+stored copy then fails with `400 {"message":"401 Unauthorized"}` while the same
+value freshly read from `~/.config/stacker/credentials.json` works. Confirmed by
+comparing the copies (different md5 after a few CLI calls); re-setting the
+secret restores service until the next rotation.
+
+Fix direction: a long-lived credential for machine callers - note the clone
+route also requires `user.access_token` for billing and callbacks, so an
+agent/hmac credential alone does not pass; or the caller stores the refresh
+token and rotates itself. The M2.1 plan says "previews -> Stacker -> Hetzner"
+without deciding whose token rides along (per-user vs a service account) -
+worth deciding together with where the preview UI asks the buyer for a card.
