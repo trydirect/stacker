@@ -124,6 +124,10 @@ pub enum Framework {
     Fastify,
     /// NestJS server.
     Nest,
+    /// SvelteKit: `svelte.config.*` or `@sveltejs/kit` in dependencies. An
+    /// SSR server by default (adapter-node emits `build/`); checked before
+    /// Vite because a SvelteKit app also has `vite.config.*`.
+    SvelteKit,
     /// Django: `manage.py` or `django` in the dependency manifests.
     Django,
     /// Flask: `Flask(` in the code or `flask` in the dependency manifests.
@@ -611,7 +615,16 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
     }
 
     // Framework: explicit config files win, then dependency names.
-    let framework = if fs.exists("vite.config.js")
+    let framework = if deps("@sveltejs/kit")
+        || fs.exists("svelte.config.js")
+        || fs.exists("svelte.config.ts")
+    {
+        // Before vite: SvelteKit apps ship a vite.config too, and SvelteKit
+        // is an SSR server, not a Vite SPA (corpus: railway-svelte-kit - the
+        // SPA plan then copied a /app/dist that adapter-node never emits).
+        evidence.push("sveltekit (svelte.config.js / @sveltejs/kit dependency)".into());
+        Some(Framework::SvelteKit)
+    } else if fs.exists("vite.config.js")
         || fs.exists("vite.config.ts")
         || fs.exists("vite.config.mjs")
         || pkg.contains("vite build")
@@ -684,7 +697,11 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
             evidence.push(format!("server: start command `{start}`"));
             (None, Some(3000), Some(start), Confidence::Confident)
         }
-        Some(Framework::Express) | Some(Framework::Fastify) | Some(Framework::Nest) | None => {
+        Some(Framework::Express)
+        | Some(Framework::Fastify)
+        | Some(Framework::Nest)
+        | Some(Framework::SvelteKit)
+        | None => {
             // Start chain: scripts.start -> main -> index.js (Railpack's order).
             let start = script(&pkg, "start")
                 .or_else(|| extract_json_string(&pkg, "main").map(|m| format!("node {m}")))
@@ -972,6 +989,25 @@ mod tests {
         assert_eq!(d.kind, Kind::Python);
         assert_eq!(d.package_manager, None);
         assert_eq!(d.confidence, Confidence::Unknown);
+    }
+
+    #[test]
+    fn sveltekit_is_an_ssr_server_not_a_vite_spa() {
+        // A SvelteKit app ships vite.config too - it must not fall into the
+        // Vite SPA arm (corpus: railway-svelte-kit planned as SPA, then
+        // `"/app/dist": not found` because adapter-node never emits it).
+        let fs = MemSource::new(&[
+            (
+                "package.json",
+                r#"{"devDependencies":{"@sveltejs/kit":"^2.0.0","vite":"^5"},"scripts":{"build":"vite build","start":"node build/index.js"}}"#,
+            ),
+            ("vite.config.js", ""),
+            ("svelte.config.js", "export default { kit: {} }"),
+        ]);
+        let d = detect(&fs);
+        assert_eq!(d.framework, Some(Framework::SvelteKit));
+        assert_eq!(d.static_out, None, "SSR - nothing to serve statically");
+        assert_eq!(d.start_command.as_deref(), Some("node build/index.js"));
     }
 
     #[test]
