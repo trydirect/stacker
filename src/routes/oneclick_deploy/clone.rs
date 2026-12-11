@@ -175,6 +175,13 @@ fn default_admin_email() -> String {
 #[derive(Debug, Serialize)]
 pub struct CloneResponse {
     pub server_id: i64,
+    /// The id of the clone's `server` row in Stacker's inventory - the id the
+    /// status panel resolves its npm credentials by
+    /// (`status_panel_npm_credentials_path(server.id)`), NOT the Hetzner id in
+    /// `server_id`. `None` when the inventory insert failed; readers treat the
+    /// key as optional (older responses carry no such key at all).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stacker_server_id: Option<i32>,
     pub public_ipv4: Option<String>,
     pub stack: String,
     pub provider: String,
@@ -204,6 +211,7 @@ pub async fn clone_server(
     pg_pool: Data<PgPool>,
     user_service: Data<Arc<dyn UserServiceConnector>>,
     vault_client: Data<VaultClient>,
+    settings: Data<crate::configuration::Settings>,
 ) -> impl Responder {
     tracing::debug!(
         user_id = %user.id,
@@ -807,6 +815,36 @@ pub async fn clone_server(
                     );
                 }
             }
+
+            // C4: the clone's default npm credentials - the same seeding a
+            // regular deploy gets (`routes::project::deploy::
+            // ensure_default_status_panel_npm_credentials`) under the same
+            // condition (managed NPM + a status panel). See
+            // `clone_npm_seed_features` for where the clone's condition
+            // inputs come from. Best-effort, like the key above: a failed
+            // seeding must not fail a clone that already succeeded.
+            let (extended_features, connection_mode, integrated_features) =
+                clone_npm_seed_features(&project.request_json);
+            if let Err(err) =
+                crate::routes::project::deploy::ensure_default_status_panel_npm_credentials(
+                    &user,
+                    crate::routes::project::deploy::should_seed_status_panel_npm_credentials(
+                        Some(&extended_features),
+                        connection_mode.as_deref(),
+                        Some(&integrated_features),
+                    ),
+                    &pg_pool,
+                    settings.get_ref(),
+                    &server,
+                )
+                .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    server_id = server.id,
+                    "failed to seed the clone's default npm credentials"
+                );
+            }
         }
         Err(err) => {
             tracing::warn!(
@@ -879,6 +917,7 @@ pub async fn clone_server(
 
     HttpResponse::Ok().json(CloneResponse {
         server_id: provisioned.id,
+        stacker_server_id: inventory_server_id,
         public_ipv4: provisioned.public_ipv4,
         stack: form.stack.clone(),
         provider: form.provider.clone(),
@@ -887,6 +926,56 @@ pub async fn clone_server(
         ssh_private_key: private_key,
         authorization_id: None,
     })
+}
+
+/// The feature inputs of the shared seeding condition
+/// (`routes::project::deploy::should_seed_status_panel_npm_credentials`), read
+/// off the clone's stored composition instead of a deploy form.
+///
+/// A regular deploy carries these on its form (`stack.extended_features`,
+/// `server.connection_mode`, `stack.integrated_features`); the project payload
+/// flattens the same fields to the root (see `forms::project::Payload`), and
+/// the install-side mapper (tools `custom_stack_mapper`) additionally collects
+/// app codes - `feature` apps into the extended list, `service` apps into the
+/// integrated one - merged with the root lists. The same merge is done here,
+/// so a composition that declares NPM / the panel as apps seeds exactly like
+/// the deploy of that stack would.
+pub fn clone_npm_seed_features(
+    request_json: &serde_json::Value,
+) -> (
+    Vec<serde_json::Value>,
+    Option<String>,
+    Vec<serde_json::Value>,
+) {
+    let mut extended: Vec<serde_json::Value> = request_json
+        .get("extended_features")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut integrated: Vec<serde_json::Value> = request_json
+        .get("integrated_features")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(custom) = request_json.get("custom") {
+        for (category, into) in [("feature", &mut extended), ("service", &mut integrated)] {
+            if let Some(apps) = custom.get(category).and_then(serde_json::Value::as_array) {
+                for app in apps {
+                    if let Some(code) = app.get("code").and_then(serde_json::Value::as_str) {
+                        let value = serde_json::json!(code);
+                        if !into.contains(&value) {
+                            into.push(value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let connection_mode = request_json
+        .get("connection_mode")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    (extended, connection_mode, integrated)
 }
 
 /// Store a cloned server's SSH keypair in Vault (`users/{user}/ssh_keys/{server}`,
@@ -1362,6 +1451,7 @@ mod tests {
     async fn clone_response_carries_the_project_id() {
         let resp = CloneResponse {
             server_id: 42,
+            stacker_server_id: Some(976),
             public_ipv4: Some("203.0.113.10".to_string()),
             stack: "floci".to_string(),
             provider: "hetzner".to_string(),
@@ -1375,6 +1465,41 @@ mod tests {
         assert_eq!(json["project_id"], 194);
     }
 
+    /// C4: the response must carry the id of the `server` ROW (what the status
+    /// panel resolves its npm credentials by) separately from the Hetzner id,
+    /// and omit the key entirely when there is no row - older readers must
+    /// keep seeing exactly what they saw before.
+    // `use actix_web::test` shadows the built-in attribute in this module.
+    #[actix_web::test]
+    async fn clone_response_carries_the_stacker_server_id() {
+        let with_row = CloneResponse {
+            server_id: 42,
+            stacker_server_id: Some(976),
+            public_ipv4: Some("203.0.113.10".to_string()),
+            stack: "floci".to_string(),
+            provider: "hetzner".to_string(),
+            project_id: 194,
+            deployment_hash: "deployment_abc".to_string(),
+            ssh_private_key: "<key>".to_string(),
+            authorization_id: None,
+        };
+
+        let json = serde_json::to_value(&with_row).expect("serialize");
+        assert_eq!(json["stacker_server_id"], 976);
+        // The Hetzner id keeps its own key; the two must not be conflated.
+        assert_eq!(json["server_id"], 42);
+
+        let without_row = CloneResponse {
+            stacker_server_id: None,
+            ..with_row
+        };
+        let json = serde_json::to_value(&without_row).expect("serialize");
+        assert!(
+            json.get("stacker_server_id").is_none(),
+            "a clone without an inventory row must carry no key at all: {json}"
+        );
+    }
+
     fn test_user(token: Option<String>) -> Arc<User> {
         Arc::new(User {
             id: "test-user-1".to_string(),
@@ -1386,6 +1511,86 @@ mod tests {
             mfa_verified: true,
             access_token: token,
         })
+    }
+
+    /// C4: the seeding condition inputs come off the stored composition - the
+    /// flattened project-payload fields, plus the app codes the install-side
+    /// mapper collects (tools `custom_stack_mapper`: `feature` apps into the
+    /// extended list, `service` apps into the integrated one).
+    // `use actix_web::test` shadows the built-in attribute in this module.
+    #[actix_web::test]
+    async fn npm_seed_features_read_the_flattened_payload_fields() {
+        let (extended, connection_mode, integrated) = clone_npm_seed_features(&serde_json::json!({
+            "extended_features": ["nginx_proxy_manager"],
+            "integrated_features": ["statuspanel", "fail2ban"],
+            "connection_mode": "status_panel",
+            "custom": {"web": [{"code": "wordpress"}]},
+        }));
+        assert_eq!(extended, vec![serde_json::json!("nginx_proxy_manager")]);
+        assert_eq!(connection_mode.as_deref(), Some("status_panel"));
+        assert_eq!(
+            integrated,
+            vec![
+                serde_json::json!("statuspanel"),
+                serde_json::json!("fail2ban")
+            ]
+        );
+    }
+
+    // `use actix_web::test` shadows the built-in attribute in this module.
+    #[actix_web::test]
+    async fn npm_seed_features_collect_app_codes_like_the_install_mapper() {
+        let (extended, connection_mode, integrated) = clone_npm_seed_features(&serde_json::json!({
+            "custom": {
+                "feature": [{"code": "nginx_proxy_manager"}],
+                "service": [{"code": "statuspanel"}],
+                "web": [{"code": "wordpress"}],
+            },
+        }));
+        assert_eq!(extended, vec![serde_json::json!("nginx_proxy_manager")]);
+        assert_eq!(integrated, vec![serde_json::json!("statuspanel")]);
+        assert_eq!(connection_mode, None);
+    }
+
+    // `use actix_web::test` shadows the built-in attribute in this module.
+    #[actix_web::test]
+    async fn npm_seed_features_of_a_plain_stack_are_empty() {
+        let (extended, connection_mode, integrated) = clone_npm_seed_features(&serde_json::json!({
+            "custom": {"web": [{"code": "wordpress"}]},
+        }));
+        assert!(extended.is_empty());
+        assert!(integrated.is_empty());
+        assert_eq!(connection_mode, None);
+    }
+
+    /// C4: the clone seeds under exactly the deploy condition - managed NPM +
+    /// a status panel. With both it writes; with NPM alone, the panel alone or
+    /// neither it writes nothing.
+    // `use actix_web::test` shadows the built-in attribute in this module.
+    #[actix_web::test]
+    async fn the_clone_seeds_npm_credentials_only_with_managed_npm_and_a_status_panel() {
+        use crate::routes::project::deploy::should_seed_status_panel_npm_credentials;
+
+        let seeds = |request_json: serde_json::Value| {
+            let (extended, connection_mode, integrated) = clone_npm_seed_features(&request_json);
+            should_seed_status_panel_npm_credentials(
+                Some(&extended),
+                connection_mode.as_deref(),
+                Some(&integrated),
+            )
+        };
+
+        assert!(seeds(serde_json::json!({
+            "extended_features": ["nginx_proxy_manager"],
+            "integrated_features": ["statuspanel"],
+        })));
+        assert!(!seeds(serde_json::json!({
+            "extended_features": ["nginx_proxy_manager"],
+        })));
+        assert!(!seeds(serde_json::json!({
+            "integrated_features": ["statuspanel"],
+        })));
+        assert!(!seeds(serde_json::json!({})));
     }
 
     fn valid_payload() -> serde_json::Value {
@@ -1469,6 +1674,7 @@ mod tests {
                 .app_data(web::Data::new(VaultClient::new(&test_vault_settings(
                     "http://127.0.0.1:1",
                 ))))
+                .app_data(web::Data::new(crate::configuration::Settings::default()))
                 .service(clone_server),
         )
         .await;

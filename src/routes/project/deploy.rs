@@ -554,23 +554,29 @@ fn deploy_features_contain(features: Option<&Vec<serde_json::Value>>, expected: 
     })
 }
 
-fn deploy_uses_managed_nginx_proxy_manager(form: &forms::project::Deploy) -> bool {
-    deploy_features_contain(
-        form.stack.extended_features.as_ref(),
-        MANAGED_NGINX_PROXY_MANAGER_FEATURE,
-    )
-}
-
-fn deploy_uses_status_panel_agent(form: &forms::project::Deploy) -> bool {
-    form.server.connection_mode.as_deref() == Some(STATUS_PANEL_CONNECTION_MODE)
-        || deploy_features_contain(
-            form.stack.integrated_features.as_ref(),
-            STATUS_PANEL_FEATURE,
-        )
+/// The seeding decision for the default status-panel npm credentials: the
+/// stack runs a managed Nginx Proxy Manager AND a Status Panel. Shared by the
+/// regular deploy (its `forms::project::Deploy` carries these fields) and the
+/// one-click clone (C4), which reads the same fields off its stored
+/// composition - one condition for both, not two.
+pub fn should_seed_status_panel_npm_credentials(
+    extended_features: Option<&Vec<serde_json::Value>>,
+    connection_mode: Option<&str>,
+    integrated_features: Option<&Vec<serde_json::Value>>,
+) -> bool {
+    let managed_npm =
+        deploy_features_contain(extended_features, MANAGED_NGINX_PROXY_MANAGER_FEATURE);
+    let status_panel = connection_mode == Some(STATUS_PANEL_CONNECTION_MODE)
+        || deploy_features_contain(integrated_features, STATUS_PANEL_FEATURE);
+    managed_npm && status_panel
 }
 
 fn should_seed_default_status_panel_npm_credentials(form: &forms::project::Deploy) -> bool {
-    deploy_uses_managed_nginx_proxy_manager(form) && deploy_uses_status_panel_agent(form)
+    should_seed_status_panel_npm_credentials(
+        form.stack.extended_features.as_ref(),
+        form.server.connection_mode.as_deref(),
+        form.stack.integrated_features.as_ref(),
+    )
 }
 
 fn default_status_panel_npm_credentials() -> serde_json::Value {
@@ -583,14 +589,19 @@ fn default_status_panel_npm_credentials() -> serde_json::Value {
     })
 }
 
-async fn ensure_default_status_panel_npm_credentials(
+/// Seed the server's default status-panel npm credentials. `should_seed`
+/// carries the shared condition (see
+/// [`should_seed_status_panel_npm_credentials`]); the caller supplies it so
+/// the deploy form and the one-click clone run the very same write under the
+/// very same rule.
+pub async fn ensure_default_status_panel_npm_credentials(
     user: &models::User,
-    form: &forms::project::Deploy,
+    should_seed: bool,
     pg_pool: &PgPool,
     settings: &Settings,
     server: &models::Server,
 ) -> Result<bool, String> {
-    if !should_seed_default_status_panel_npm_credentials(form) {
+    if !should_seed {
         return Ok(false);
     }
 
@@ -1873,9 +1884,15 @@ pub(crate) async fn deploy_project(
     .await
     .map_err(|msg| JsonResponse::<models::Project>::build().bad_request(msg))?;
 
-    ensure_default_status_panel_npm_credentials(user, &form, pg_pool, settings, &server)
-        .await
-        .map_err(|err| JsonResponse::<models::Project>::build().internal_server_error(err))?;
+    ensure_default_status_panel_npm_credentials(
+        user,
+        should_seed_default_status_panel_npm_credentials(&form),
+        pg_pool,
+        settings,
+        &server,
+    )
+    .await
+    .map_err(|err| JsonResponse::<models::Project>::build().internal_server_error(err))?;
 
     if let Some(template) = marketplace_template.as_ref() {
         let requirements = parse_template_requirements(template)
@@ -2174,7 +2191,7 @@ pub async fn saved_item(
 
     ensure_default_status_panel_npm_credentials(
         user.as_ref(),
-        &form,
+        should_seed_default_status_panel_npm_credentials(&form),
         pg_pool.get_ref(),
         sets.get_ref(),
         &server,
