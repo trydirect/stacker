@@ -1,0 +1,130 @@
+name: Corpus nightly
+
+# F2: the "came up without edits" metric over real repositories
+# (crates/stacker-plan/corpus/README.md) - clone -> plan -> build -> up ->
+# HTTP probe per repo, 4 shards, then the aggregate metric. Measurement and
+# regression signal, not a PR gate: only the schedule/dispatch run it.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "Only run rows whose name contains this"
+        required: false
+        default: ""
+      floor_pct:
+        description: "Fail the run when the metric is below this percent"
+        required: false
+        default: "45"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  corpus:
+    name: corpus shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Shards report their share; the floor is checked on the aggregate in
+      # the report job (a shard is not the metric).
+      - name: Run the corpus shard
+        env:
+          CORPUS_SHARD: "${{ matrix.shard }}/4"
+          CORPUS_FILTER: ${{ github.event.inputs.filter }}
+          CORPUS_RESULTS: corpus-results-${{ matrix.shard }}.tsv
+        run: cargo test -p stacker-plan --test corpus -- --ignored --nocapture
+      - name: Upload the shard report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-${{ matrix.shard }}
+          path: corpus-results-*.tsv
+          if-no-files-found: ignore
+
+  report:
+    name: metric
+    runs-on: ubuntu-latest
+    needs: corpus
+    if: always()
+    steps:
+      - uses: actions/checkout@v6
+      - name: Download the shard reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: corpus-*
+          merge-multiple: true
+      - name: Metric, job summary, floor
+        env:
+          # 45 = regression guard just below the first measured 51.5%
+          # (2026-12-10, 33 repos): a nightly that is red every night signals
+          # nothing. Raise the default as the F4 engine gaps close; the
+          # reliability plan's target stays 80%.
+          FLOOR: ${{ github.event.inputs.floor_pct || '45' }}
+          FILTER: ${{ github.event.inputs.filter }}
+        run: |
+          python3 - <<'PY'
+          import glob, os, sys
+
+          rows = []
+          for path in sorted(glob.glob("corpus-results-*.tsv")):
+              with open(path) as handle:
+                  for line in handle:
+                      cells = line.rstrip("\n").split("\t")
+                      if len(cells) >= 8 and cells[0] != "name":
+                          rows.append(cells)
+
+          # A shard that died mid-run writes no report - its rows would be
+          # missing and the metric would silently rise. The manifest is the
+          # expected size; partial data fails the job before any metric.
+          manifest = "crates/stacker-plan/corpus/repos.tsv"
+          expected = 0
+          with open(manifest) as handle:
+              for line in handle.readlines()[1:]:
+                  cells = line.rstrip("\n").split("\t")
+                  if len(cells) == 6 and (not os.environ["FILTER"] or os.environ["FILTER"] in cells[0]):
+                      expected += 1
+          if len(rows) != expected:
+              print(f"corpus rows reported: {len(rows)}, expected: {expected} - a shard died?")
+              sys.exit(1)
+
+          up = [r for r in rows if r[1] == "up"]
+          failed = [r for r in rows if r[1] != "up"]
+          metric = 100.0 * len(up) / len(rows) if rows else 0.0
+          floor = float(os.environ["FLOOR"])
+
+          summary = [
+              f"## Corpus: {len(up)}/{len(rows)} came up without edits ({metric:.1f}%)",
+              "",
+              f"Floor: {floor}% - " + ("OK" if metric >= floor else "BELOW THE FLOOR"),
+              "",
+          ]
+          if failed:
+              # A `|` inside a cell (the detail joins log lines with " | ")
+              # would break the markdown table - escape it.
+              def cell(value):
+                  return value.replace("|", "\\|").replace("\n", " ")
+
+              summary += ["| repo | result | detail |", "|---|---|---|"]
+              summary += [f"| {cell(r[0])} | {cell(r[1])} | {cell(r[7])} |" for r in failed]
+          summary.append("")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as handle:
+              handle.write("\n".join(summary))
+
+          print("\n".join(summary))
+          if metric < floor:
+              sys.exit(1)
+          PY

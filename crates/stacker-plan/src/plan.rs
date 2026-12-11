@@ -24,8 +24,10 @@ pub struct BuildPlan {
     pub stackeryml: String,
 }
 
-/// `.dockerignore` entries every generated build needs.
-pub const DOCKERIGNORE: &str = ".git\n.stacker\nnode_modules\n";
+/// `.dockerignore` entries every generated build needs. `.venv`/`venv` matter
+/// for python: a local virtualenv copied over the image's own would silently
+/// replace the installed dependencies.
+pub const DOCKERIGNORE: &str = ".git\n.stacker\nnode_modules\n.venv\nvenv\n__pycache__\n";
 
 /// Plan the project. `name` becomes the stack name in stacker.yml.
 /// Returns `None` when detection is `Unknown` or the kind has no provider yet.
@@ -35,9 +37,10 @@ pub fn plan(name: &str, detection: &Detection) -> Option<BuildPlan> {
     }
     let (dockerfile, port) = match detection.kind {
         Kind::Node => node_dockerfile(detection),
+        Kind::Python => python_dockerfile(detection),
         Kind::Static => (static_dockerfile(), 80),
         // No provider yet - do not emit a wrong-language Dockerfile.
-        Kind::Python | Kind::Go | Kind::Rust | Kind::Php | Kind::Unknown => return None,
+        Kind::Go | Kind::Rust | Kind::Php | Kind::Unknown => return None,
     };
 
     Some(BuildPlan {
@@ -117,6 +120,124 @@ fn static_dockerfile() -> String {
         .to_string()
 }
 
+/// Python: a slim image, dependencies installed by the detected package
+/// manager, and a server bound to `0.0.0.0:$PORT` explicitly. The explicit
+/// bind is required for uvicorn (verified 2026-12-10 in a container of the
+/// generated plan: `uvicorn main:app` without `--host` listens on 127.0.0.1
+/// and the published port cannot reach it, curl exit 56) and belt-and-braces
+/// for gunicorn (gunicorn 27 binds `0.0.0.0:$PORT` when the image's `PORT`
+/// is set - `gunicorn --print-config`, `env -u PORT` flips it to 127.0.0.1 -
+/// but the plan must not rely on one version's env behavior).
+/// `PORT` lives in the image env, so a `Procfile` command referencing `$PORT`
+/// works unchanged. Returns the Dockerfile and the port to publish.
+fn python_dockerfile(d: &Detection) -> (String, u16) {
+    let tag = python_image_tag(d.runtime_version.as_deref());
+    let pm = d.package_manager.unwrap_or(PackageManager::Pip);
+    let port = d.port.unwrap_or(8000);
+    let start = d
+        .start_command
+        .clone()
+        .unwrap_or_else(|| "python main.py".to_string());
+
+    // Poetry/uv manage their own virtualenv (in-project, on PATH below); pip
+    // installs into the image python. `--no-root`/virtual projects keep the
+    // install to dependencies - the app code is COPY-ed, not packaged.
+    let (install, venv) = match pm {
+        PackageManager::Poetry => (
+            "pip install --no-cache-dir poetry && poetry install --no-root --no-interaction",
+            true,
+        ),
+        PackageManager::Uv => ("pip install --no-cache-dir uv && uv sync --no-dev", true),
+        _ => (
+            if d.has_requirements {
+                "pip install --no-cache-dir -r requirements.txt"
+            } else {
+                "pip install --no-cache-dir ."
+            },
+            false,
+        ),
+    };
+
+    // The server our start command names is installed unconditionally: user
+    // manifests list the framework (flask), rarely the server (gunicorn).
+    let server = if start.contains("gunicorn") {
+        Some("gunicorn")
+    } else if start.contains("uvicorn") {
+        Some("uvicorn")
+    } else {
+        None
+    };
+
+    let dockerfile = format!(
+        "FROM python:{tag}-slim\n\
+         WORKDIR /app\n\
+         {poetry_env}\
+         COPY {manifests} ./\n\
+         RUN {install}\n\
+         {venv_path}\
+         {server_install}\
+         COPY . .\n\
+         ENV PYTHONUNBUFFERED=1\n\
+         ENV PORT={port}\n\
+         EXPOSE {port}\n\
+         CMD [\"sh\", \"-c\", \"{start}\"]\n",
+        poetry_env = if pm == PackageManager::Poetry {
+            "ENV POETRY_VIRTUALENVS_IN_PROJECT=true\n"
+        } else {
+            ""
+        },
+        manifests = python_manifests(pm),
+        venv_path = if venv {
+            "ENV PATH=/app/.venv/bin:$PATH\n"
+        } else {
+            ""
+        },
+        server_install = server
+            .map(|server| format!("RUN pip install --no-cache-dir {server}\n"))
+            .unwrap_or_default(),
+        start = json_escape(&start),
+    );
+    (dockerfile, port)
+}
+
+/// `COPY` sources for the dependency layer - globbed (a literal missing
+/// source fails the build), just like the node manifests.
+fn python_manifests(pm: PackageManager) -> &'static str {
+    match pm {
+        PackageManager::Poetry => "poetry.loc[k] pyproject.tom[l]",
+        PackageManager::Uv => "uv.loc[k] pyproject.tom[l]",
+        _ => "requirements.tx[t] pyproject.tom[l] setup.p[y]",
+    }
+}
+
+/// The `python:<tag>-slim` tag for a pin from .python-version/runtime.txt.
+/// Patch pins collapse to the minor (`3.12.1` -> `3.12`), so the image picks
+/// up patch releases of the same minor; anything without a number falls back
+/// to `3`.
+pub fn python_image_tag(pin: Option<&str>) -> String {
+    let Some(pin) = pin.map(str::trim) else {
+        return "3".to_string();
+    };
+    let Some(at) = pin.find(|c: char| c.is_ascii_digit()) else {
+        return "3".to_string();
+    };
+    let mut groups = pin[at..]
+        .split('.')
+        .map(|part| {
+            part.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+        })
+        .filter(|part| !part.is_empty());
+    let Some(major) = groups.next() else {
+        return "3".to_string();
+    };
+    match groups.next() {
+        Some(minor) => format!("{major}.{minor}"),
+        None => major,
+    }
+}
+
 /// The `node:<tag>-alpine` tag for a version pin from engines/.nvmrc.
 /// Pins like `20.x`, `^20.1`, `~20`, `v20.11.0` and `20 || 22` resolve to the
 /// major (`20`); open ranges (`>=18`), `lts/*`, `node`, and anything without a
@@ -151,7 +272,7 @@ fn pm_setup(pm: PackageManager) -> &'static str {
             "RUN npm install -g corepack@latest && corepack enable\n"
         }
         PackageManager::Bun => "RUN npm install -g bun\n",
-        PackageManager::Pip | PackageManager::Uv => "",
+        PackageManager::Pip | PackageManager::Poetry | PackageManager::Uv => "",
     }
 }
 
@@ -163,7 +284,7 @@ fn manifest_sources(pm: PackageManager) -> &'static str {
         PackageManager::Yarn => "package.json yarn.loc[k] .yarnrc.ym[l]",
         PackageManager::Pnpm => "package.json pnpm-lock.yam[l]",
         PackageManager::Bun => "package.json bun.lock*",
-        PackageManager::Pip | PackageManager::Uv => "requirements.tx[t]",
+        PackageManager::Pip | PackageManager::Poetry | PackageManager::Uv => "requirements.tx[t]",
     }
 }
 
@@ -174,13 +295,15 @@ fn install_cmd(pm: PackageManager) -> &'static str {
         PackageManager::Yarn => "yarn install",
         PackageManager::Pnpm => "pnpm install",
         PackageManager::Bun => "bun install",
-        PackageManager::Pip | PackageManager::Uv => "pip install -r requirements.txt",
+        PackageManager::Pip | PackageManager::Poetry | PackageManager::Uv => {
+            "pip install -r requirements.txt"
+        }
     }
 }
 
 fn run_script(pm: PackageManager, script: &str) -> String {
     match pm {
-        PackageManager::Npm | PackageManager::Pip | PackageManager::Uv => {
+        PackageManager::Npm | PackageManager::Pip | PackageManager::Poetry | PackageManager::Uv => {
             format!("npm run {script}")
         }
         PackageManager::Yarn => format!("yarn run {script}"),
@@ -361,7 +484,8 @@ mod tests {
 
     #[test]
     fn other_languages_get_no_node_dockerfile() {
-        assert_eq!(plan_of(&[("requirements.txt", "flask")]), None);
+        // Pipfile-only has no install rule (no pipenv support) - no plan.
+        assert_eq!(plan_of(&[("Pipfile", "[packages]\nflask = \"*\"\n")]), None);
         assert_eq!(plan_of(&[("go.mod", "module x")]), None);
         assert_eq!(plan_of(&[("Cargo.toml", "")]), None);
         assert_eq!(plan_of(&[("composer.json", "{}")]), None);
@@ -379,6 +503,14 @@ mod tests {
     #[test]
     fn plan_is_deterministic() {
         assert_eq!(vite_plan(), vite_plan());
+        let flask = || {
+            plan_of(&[
+                ("requirements.txt", "flask\n"),
+                ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+            ])
+            .unwrap()
+        };
+        assert_eq!(flask(), flask());
     }
 
     #[test]
@@ -393,6 +525,156 @@ mod tests {
         assert!(p.stackeryml.contains("name: \"stacker-video-engine\""));
         let numeric = plan("1234", &detect(&MemSource::new(&[("index.html", "")]))).unwrap();
         assert!(numeric.stackeryml.starts_with("name: \"1234\"\n"));
+    }
+
+    #[test]
+    fn python_dockerfile_installs_and_binds_the_server() {
+        let p = plan_of(&[
+            ("requirements.txt", "flask\n"),
+            ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+        ])
+        .expect("planned");
+        assert!(
+            p.dockerfile.starts_with("FROM python:3-slim\n"),
+            "{}",
+            p.dockerfile
+        );
+        assert!(p
+            .dockerfile
+            .contains("RUN pip install --no-cache-dir -r requirements.txt"));
+        // gunicorn is not in the fixture's requirements on purpose: the plan
+        // must make its own start command work.
+        assert!(p
+            .dockerfile
+            .contains("RUN pip install --no-cache-dir gunicorn"));
+        assert!(p
+            .dockerfile
+            .contains("gunicorn app:app --bind 0.0.0.0:${PORT}"));
+        assert!(p.dockerfile.contains("ENV PORT=8000"));
+        assert!(p.dockerfile.contains("EXPOSE 8000"));
+        assert!(p.dockerfile.contains("ENV PYTHONUNBUFFERED=1"));
+        assert!(p.stackeryml.contains("\"8000\""));
+    }
+
+    #[test]
+    fn fastapi_gets_uvicorn_with_the_module_found_in_code() {
+        let p = plan_of(&[
+            ("requirements.txt", "fastapi\n"),
+            (
+                "src/main.py",
+                "from fastapi import FastAPI\napi = FastAPI()\n",
+            ),
+        ])
+        .expect("planned");
+        assert!(
+            p.dockerfile
+                .contains("uvicorn src.main:api --host 0.0.0.0 --port ${PORT}"),
+            "{}",
+            p.dockerfile
+        );
+        assert!(p
+            .dockerfile
+            .contains("RUN pip install --no-cache-dir uvicorn"));
+        assert!(!p.dockerfile.contains("gunicorn"));
+    }
+
+    #[test]
+    fn django_gets_gunicorn_with_the_wsgi_module() {
+        let p = plan_of(&[
+            ("requirements.txt", "django\n"),
+            (
+                "manage.py",
+                "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'mysite.settings')\n",
+            ),
+            ("mysite/wsgi.py", "import os\n"),
+        ])
+        .expect("planned");
+        assert!(
+            p.dockerfile
+                .contains("gunicorn mysite.wsgi --bind 0.0.0.0:${PORT}"),
+            "{}",
+            p.dockerfile
+        );
+    }
+
+    #[test]
+    fn poetry_and_uv_get_their_tools_and_the_venv_on_path() {
+        let poetry = plan_of(&[
+            ("pyproject.toml", "[tool.poetry]\nname = \"app\"\n"),
+            ("poetry.lock", ""),
+            ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+        ])
+        .expect("planned");
+        assert!(poetry
+            .dockerfile
+            .contains("ENV POETRY_VIRTUALENVS_IN_PROJECT=true"));
+        assert!(poetry
+            .dockerfile
+            .contains("poetry install --no-root --no-interaction"));
+        assert!(poetry.dockerfile.contains("ENV PATH=/app/.venv/bin:$PATH"));
+        assert!(poetry
+            .dockerfile
+            .contains("COPY poetry.loc[k] pyproject.tom[l] ./"));
+
+        let uv = plan_of(&[
+            ("pyproject.toml", "[project]\nname = \"app\"\n"),
+            ("uv.lock", ""),
+            ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+        ])
+        .expect("planned");
+        assert!(uv
+            .dockerfile
+            .contains("RUN pip install --no-cache-dir uv && uv sync --no-dev"));
+        assert!(uv.dockerfile.contains("ENV PATH=/app/.venv/bin:$PATH"));
+    }
+
+    #[test]
+    fn pyproject_only_installs_the_project() {
+        let p = plan_of(&[
+            ("pyproject.toml", "[project]\nname = \"app\"\n"),
+            ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+        ])
+        .expect("planned");
+        assert!(p.dockerfile.contains("RUN pip install --no-cache-dir .\n"));
+        assert!(p
+            .dockerfile
+            .contains("COPY requirements.tx[t] pyproject.tom[l] setup.p[y] ./"));
+    }
+
+    #[test]
+    fn procfile_start_is_used_verbatim_and_its_server_is_installed() {
+        let p = plan_of(&[
+            ("requirements.txt", "flask\n"),
+            ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+            ("Procfile", "web: gunicorn app:app --bind 0.0.0.0:$PORT\n"),
+        ])
+        .expect("planned");
+        assert!(
+            p.dockerfile
+                .contains(r#"CMD ["sh", "-c", "gunicorn app:app --bind 0.0.0.0:$PORT"]"#),
+            "{}",
+            p.dockerfile
+        );
+        assert!(p
+            .dockerfile
+            .contains("RUN pip install --no-cache-dir gunicorn"));
+    }
+
+    #[test]
+    fn python_version_pins_map_to_real_image_tags() {
+        for (pin, tag) in [
+            ("3.12.1", "3.12"),
+            ("3.12", "3.12"),
+            ("3", "3"),
+            (">=3.8", "3.8"),
+            ("python-3.11.9", "3.11"),
+            ("3.12.x", "3.12"),
+            ("abc", "3"),
+            ("", "3"),
+        ] {
+            assert_eq!(python_image_tag(Some(pin)), tag, "pin {pin:?}");
+        }
+        assert_eq!(python_image_tag(None), "3");
     }
 
     /// Real `docker build` of generated plans (needs Docker + network):
@@ -449,6 +731,46 @@ mod tests {
                     ("index.js", server.into()),
                 ],
             ),
+            (
+                "flask",
+                vec![
+                    // gunicorn is absent on purpose - the plan must install
+                    // the server its start command names.
+                    ("requirements.txt", "flask\n".into()),
+                    (
+                        "app.py",
+                        "from flask import Flask\napp = Flask(__name__)\n\n@app.get(\"/\")\ndef index():\n    return \"ok\"\n".into(),
+                    ),
+                ],
+            ),
+            (
+                "fastapi",
+                vec![
+                    ("requirements.txt", "fastapi\n".into()),
+                    (
+                        "main.py",
+                        "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get(\"/\")\ndef index():\n    return {\"ok\": True}\n".into(),
+                    ),
+                ],
+            ),
+            (
+                "django",
+                vec![
+                    ("requirements.txt", "django\n".into()),
+                    (
+                        "manage.py",
+                        "#!/usr/bin/env python\nimport os\nimport sys\n\ndef main():\n    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'mysite.settings')\n    from django.core.management import execute_from_command_line\n    execute_from_command_line(sys.argv)\n\nif __name__ == '__main__':\n    main()\n".into(),
+                    ),
+                    (
+                        "mysite/settings.py",
+                        "SECRET_KEY = 'test'\nDEBUG = True\nALLOWED_HOSTS = ['*']\nINSTALLED_APPS = []\nROOT_URLCONF = 'mysite.urls'\nWSGI_APPLICATION = 'mysite.wsgi.application'\nDATABASES = {}\nUSE_TZ = True\n".into(),
+                    ),
+                    (
+                        "mysite/wsgi.py",
+                        "import os\nfrom django.core.wsgi import get_wsgi_application\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'mysite.settings')\napplication = get_wsgi_application()\n".into(),
+                    ),
+                ],
+            ),
             ("static", vec![("index.html", "<h1>hi</h1>".into())]),
         ];
         for (name, files) in &cases {
@@ -457,6 +779,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             for (path, body) in files {
+                if let Some(parent) = dir.join(path).parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
                 std::fs::write(dir.join(path), body).unwrap();
             }
             let p = plan(name, &detect(&crate::detect::FsSource::new(&dir)))
