@@ -37,10 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          override: true
+        uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Shards report their share; the floor is checked on the aggregate in
       # the report job (a shard is not the metric).
@@ -116,8 +113,13 @@ jobs:
               "",
           ]
           if failed:
+              # A `|` inside a cell (the detail joins log lines with " | ")
+              # would break the markdown table - escape it.
+              def cell(value):
+                  return value.replace("|", "\\|").replace("\n", " ")
+
               summary += ["| repo | result | detail |", "|---|---|---|"]
-              summary += [f"| {r[0]} | {r[1]} | {r[7]} |" for r in failed]
+              summary += [f"| {cell(r[0])} | {cell(r[1])} | {cell(r[7])} |" for r in failed]
           summary.append("")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as handle:
               handle.write("\n".join(summary))
