@@ -158,6 +158,41 @@ fn panel_contract(
     serde_json::from_str(raw).map_err(|e| format!("the config_contract could not be parsed: {e}"))
 }
 
+/// The one Status Panel container, from [`bake_finalize::statuspanel_find_command`]
+/// output.
+///
+/// The command matches by label AND by name, so on current boxes the same
+/// container matches both and its id is printed twice - the same shape bake
+/// step 1b parses with [`bake_finalize::parse_container_ids`], which
+/// dedupes. Only one distinct id is a panel we can work with.
+pub fn single_panel_container_id(find_output: &str) -> Result<String, String> {
+    match bake_finalize::parse_container_ids(find_output)?.as_slice() {
+        [] => Err("the snapshot has no Status Panel container".to_string()),
+        [id] => Ok(id.to_string()),
+        many => Err(format!(
+            "the snapshot has {} Status Panel containers ({}); refusing to pick one",
+            many.len(),
+            many.join(", ")
+        )),
+    }
+}
+
+/// The policy the working SSH session verifies the host key with.
+///
+/// The wait loop's probe accepted the key on first use and reported it; the
+/// session must PIN that observed fingerprint. Trusting first use again would
+/// accept a different key swapped in between the probe and the session.
+pub fn working_session_policy(
+    observed_fingerprint: Option<String>,
+) -> Result<ssh_client::HostKeyPolicy, String> {
+    match observed_fingerprint {
+        Some(fingerprint) if !fingerprint.is_empty() => {
+            Ok(ssh_client::HostKeyPolicy::Pin(Some(fingerprint)))
+        }
+        _ => Err("SSH never reported a host key".to_string()),
+    }
+}
+
 /// Required keys that are still empty in a container environment dump
 /// ([`bake_finalize::platform_env_dump_command`]). Inverse of
 /// [`bake_finalize::env_keys_with_values`]: values are never returned.
@@ -280,11 +315,13 @@ async fn bootstrap(
         None => ssh_client::HostKeyPolicy::trust_first_use(),
     };
 
-    let observed_fingerprint = wait_for_ssh(input, &private_key, &policy_for(pinned.clone()))
-        .await?
-        .ok_or_else(|| "SSH never reported a host key".to_string())?;
-    if pinned.as_deref() != Some(observed_fingerprint.as_str()) {
-        server.host_key_fingerprint = Some(observed_fingerprint);
+    let observed_fingerprint =
+        wait_for_ssh(input, &private_key, &policy_for(pinned.clone())).await?;
+    // The working session pins what the wait loop actually saw, not the
+    // pre-probe pin (which is None on a first bootstrap).
+    let session_policy = working_session_policy(observed_fingerprint.clone())?;
+    if pinned.as_deref() != observed_fingerprint.as_deref() {
+        server.host_key_fingerprint = observed_fingerprint;
         if let Err(err) = db::server::update(pool, server).await {
             // The identity is more important than the pin; warn and go on.
             tracing::warn!(error = %err, "could not pin the clone's host key fingerprint");
@@ -297,7 +334,7 @@ async fn bootstrap(
         &input.ssh_user,
         &private_key,
         SSH_CONNECT_TIMEOUT,
-        &policy_for(pinned),
+        &session_policy,
     )
     .await
     .map_err(|err| format!("SSH session failed: {err}"))?;
@@ -331,7 +368,38 @@ async fn bootstrap_on_box(
         Ok::<String, String>(stdout)
     };
 
-    // 4. The identity. Registration first: its values are what the panel gets.
+    // 4. Inspect the box BEFORE registering anything: a box without a panel
+    //    (or with a contract this cannot write by) must fail here, not after
+    //    an agent token has been issued for an identity nothing will hold.
+    let container_id =
+        single_panel_container_id(&run(bake_finalize::statuspanel_find_command()).await?)?;
+    let container_labels = run(bake_finalize::container_labels_command(&container_id)).await?;
+    let image_labels = run(bake_finalize::image_labels_command(&container_id)).await?;
+    let platform = bake_finalize::platform_contract_from_labels(
+        "status panel",
+        &container_labels,
+        &image_labels,
+    )?;
+
+    let env_path = format!("{}/.env", platform.project_dir);
+    let env_content = run(format!("cat {env_path}")).await?;
+
+    let generated: BTreeMap<String, String> = {
+        use crate::console::commands::cli::init::{
+            flatten_generated_field_policies, generator_shell_expression,
+        };
+        let contract = panel_contract(&image_labels)?;
+        flatten_generated_field_policies(&contract)
+            .into_iter()
+            .filter_map(|(key, policy)| generator_shell_expression(&policy).map(|expr| (key, expr)))
+            .collect()
+    };
+    if generated.is_empty() {
+        return Err("the panel's contract declares no generated field".to_string());
+    }
+
+    // 5. The identity. Registration only now: its values are what the panel
+    //    gets, and the box has proven it can take them.
     let capabilities = vec![
         "docker".to_string(),
         "compose".to_string(),
@@ -360,26 +428,8 @@ async fn bootstrap_on_box(
     .await
     .map_err(|err| format!("agent registration failed: {err}"))?;
 
-    // 5. The panel's .env, by the panel's own contract (the image label - the
-    //    same source bake#430 cleans by).
-    let container_id = run(bake_finalize::statuspanel_find_command())
-        .await?
-        .trim()
-        .to_string();
-    if container_id.is_empty() {
-        return Err("the snapshot has no Status Panel container".to_string());
-    }
-    let container_labels = run(bake_finalize::container_labels_command(&container_id)).await?;
-    let image_labels = run(bake_finalize::image_labels_command(&container_id)).await?;
-    let platform = bake_finalize::platform_contract_from_labels(
-        "status panel",
-        &container_labels,
-        &image_labels,
-    )?;
-
-    let env_path = format!("{}/.env", platform.project_dir);
-    let env_content = run(format!("cat {env_path}")).await?;
-
+    // The panel's .env, by the panel's own contract (the image label - the
+    // same source bake#430 cleans by).
     let mut provided = BTreeMap::new();
     provided.insert("AGENT_ID".to_string(), registration.agent_id.to_string());
     provided.insert("AGENT_TOKEN".to_string(), registration.agent_token.clone());
@@ -392,20 +442,6 @@ async fn bootstrap_on_box(
         "STACKER_SERVER_ID".to_string(),
         input.server_row_id.to_string(),
     );
-
-    let generated: BTreeMap<String, String> = {
-        use crate::console::commands::cli::init::{
-            flatten_generated_field_policies, generator_shell_expression,
-        };
-        let contract = panel_contract(&image_labels)?;
-        flatten_generated_field_policies(&contract)
-            .into_iter()
-            .filter_map(|(key, policy)| generator_shell_expression(&policy).map(|expr| (key, expr)))
-            .collect()
-    };
-    if generated.is_empty() {
-        return Err("the panel's contract declares no generated field".to_string());
-    }
 
     let plan = panel_identity_env(
         &env_content,
@@ -538,6 +574,49 @@ mod tests {
         let empty_dump = r#"["AGENT_ID=", "AGENT_TOKEN=tok", "STATUS_PANEL_PASSWORD="]"#;
         let missing = env_keys_missing_values(empty_dump, &required).expect("dump must parse");
         assert_eq!(missing, vec!["AGENT_ID", "STATUS_PANEL_PASSWORD"]);
+    }
+
+    /// `statuspanel_find_command` matches by label AND by name, so on current
+    /// boxes the same container matches both and its id is printed twice
+    /// (review 2026-12-11: `docker inspect` then got `id\nid` and the
+    /// bootstrap failed on every box).
+    #[test]
+    fn one_panel_container_even_when_the_id_is_printed_twice() {
+        assert_eq!(
+            single_panel_container_id("abc123\nabc123\n")
+                .expect("a doubled id must collapse to one"),
+            "abc123"
+        );
+        assert_eq!(
+            single_panel_container_id("abc123\n").expect("one id must be accepted"),
+            "abc123"
+        );
+        assert!(
+            single_panel_container_id("").is_err(),
+            "no panel is an error"
+        );
+        assert!(
+            single_panel_container_id("abc123\ndef456").is_err(),
+            "two different panels must be refused, not picked at random"
+        );
+    }
+
+    /// The working session must pin the fingerprint the wait loop observed: a
+    /// second trust_first_use would accept a key swapped in between the probe
+    /// and the session (review 2026-12-11).
+    #[test]
+    fn the_working_session_pins_the_observed_fingerprint() {
+        match working_session_policy(Some("SHA256:abc".to_string())).expect("must pin") {
+            ssh_client::HostKeyPolicy::Pin(Some(fingerprint)) => {
+                assert_eq!(fingerprint, "SHA256:abc")
+            }
+            other => panic!("expected Pin(Some(..)), got {other:?}"),
+        }
+        assert!(
+            working_session_policy(None).is_err(),
+            "no observed key means no session"
+        );
+        assert!(working_session_policy(Some(String::new())).is_err());
     }
 
     /// The panel identity is created AFTER boot and travels over SSH only:
