@@ -3425,3 +3425,37 @@ agent/hmac credential alone does not pass; or the caller stores the refresh
 token and rotates itself. The M2.1 plan says "previews -> Stacker -> Hetzner"
 without deciding whose token rides along (per-user vs a service account) -
 worth deciding together with where the preview UI asks the buyer for a card.
+
+## 66. 🟠 OPEN - a server deploy reuses the server's stale local image tag (found 2026-12-08)
+
+`stacker deploy` of an `app.image` project (no build) starts the container from
+whatever the server's docker has under that tag and never pulls. Observed on
+one project (`app.image` pointing at a private registry tag):
+one deployment recreated the container from a local image built 2026-12-07
+15:32 while the registry's `:latest` (pushed 21:08 the same day) was never
+fetched - the new code only landed after a manual `docker pull` + `compose up`.
+The same gap bites `docker compose up` semantics generally: an existing local
+tag satisfies compose without a pull.
+
+Impact: "deploy succeeded" silently runs yesterday's code; the operator sees
+old behaviour and blames the change. Fix direction: the deploy path should
+pull `app.image` before `up` (or compare the local image ID against the
+registry digest and pull on mismatch). Workaround meanwhile:
+`stacker agent deploy-app --app <name> --image <repo> --tag <version>` pulls
+explicitly and is the safer update route for image-only projects.
+
+## 67. 🟠 OPEN - the 128 KB config_files guard rejects a single legit bind-mount (found 2026-12-08)
+
+`POST /project/{id}/deploy` rejects payloads over `MAX_CONFIG_FILES_BYTES`
+(128 KB, `install_service/client.rs`) because the Install Service inlines
+config_files into Ansible `--extra-vars` (ARG_MAX). A project with one
+designed static asset at 140.7 KB (two embedded woff2
+fonts) - can therefore not deploy at all: "Config files payload too large
+(147.5 KB). Simplify environment variables or reduce bind-mount file count."
+The hint misleads: the payload is one bind-mounted HTML file, not env vars.
+
+Worked around by subsetting the fonts (80.5 KB -> 38.6 KB of font data).
+Fix direction: deliver config files as a streamed artifact (the CLI already
+builds `config-bundle.tar.zst` locally) instead of inline extra-vars, or
+chunk base64 across extra-vars; failing that, size-check early in the CLI
+with a message naming the offending file and its bytes.
