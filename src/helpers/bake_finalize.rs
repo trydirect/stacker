@@ -1094,7 +1094,7 @@ pub fn compose_unit_enable_commands() -> Vec<String> {
 
 /// A command shortened for an error message. A file write carries the file's
 /// own contents as a base64 argument, which must not end up in the bake log.
-fn summarize(cmd: &str) -> String {
+pub fn summarize(cmd: &str) -> String {
     const MAX: usize = 120;
     if cmd.len() <= MAX {
         return cmd.to_string();
@@ -1136,7 +1136,7 @@ pub fn write_file_commands(path: &str, content: &str) -> Vec<String> {
 }
 
 /// Write `content` to `path` on the remote box.
-async fn write_remote_file<F, Fut>(run: &F, path: &str, content: &str) -> Result<(), String>
+pub async fn write_remote_file<F, Fut>(run: &F, path: &str, content: &str) -> Result<(), String>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
