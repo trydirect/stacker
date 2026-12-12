@@ -145,23 +145,32 @@ fn python_dockerfile(d: &Detection) -> (String, u16) {
         .clone()
         .unwrap_or_else(|| "python main.py".to_string());
 
-    // Poetry/uv manage their own virtualenv (in-project, on PATH below); pip
-    // installs into the image python. `--no-root`/virtual projects keep the
-    // install to dependencies - the app code is COPY-ed, not packaged.
-    let (install, venv) = match pm {
+    // Dependencies install into /opt/venv in the builder stage; the runtime
+    // stage copies just the venv. The compiler, the libpq headers and git are
+    // build-time-only (F4 follow-up to the #438 review: they must not stay in
+    // the image the app runs from). `--no-root`/`--no-install-project` keep
+    // the install to dependencies - the app code is COPY-ed, not packaged.
+    let (dep_layers, install) = match pm {
         PackageManager::Poetry => (
+            "COPY poetry.loc[k] pyproject.tom[l] ./\n",
             "pip install --no-cache-dir poetry && poetry install --no-root --no-interaction",
-            true,
         ),
-        PackageManager::Uv => ("pip install --no-cache-dir uv && uv sync --no-dev", true),
-        _ => (
-            if d.has_requirements {
-                "pip install --no-cache-dir -r requirements.txt"
-            } else {
-                "pip install --no-cache-dir ."
-            },
-            false,
+        PackageManager::Uv => (
+            "COPY uv.loc[k] pyproject.tom[l] ./\n",
+            "pip install --no-cache-dir uv && uv sync --no-dev --no-install-project",
         ),
+        _ if d.has_requirements => (
+            // The second line carries the `requirements/` directory a chained
+            // `requirements.txt` includes (`-r requirements/heroku.txt` -
+            // flasky, `-r requirements/prod.txt` - datadog): a `requirements*`
+            // glob would dump the directory's *contents* into the /app root
+            // (Docker copies a directory's contents, not the directory).
+            "COPY requirements.tx[t] pyproject.tom[l] setup.p[y] ./\n\
+             COPY requirement[s] requirements/\n",
+            "pip install --no-cache-dir -r requirements.txt",
+        ),
+        // `pip install .` builds the project - the source must precede it.
+        _ => ("COPY . .\n", "pip install --no-cache-dir ."),
     };
 
     // The slim image ships no compiler, no libc headers and no git, and some
@@ -181,12 +190,15 @@ fn python_dockerfile(d: &Detection) -> (String, u16) {
 
     // The server our start command names is installed unconditionally: user
     // manifests list the framework (flask), rarely the server (gunicorn).
-    // gunicorn additionally imports `pkg_resources`, which setuptools 81+
-    // removed (verified: setuptools 84 has no pkg_resources, 80.10.2 does) -
-    // an app may pin gunicorn 20.x and then cannot start at all (corpus:
-    // railway-flask, gunicorn==20.0.4).
+    // gunicorn <21 imports `pkg_resources` and cannot start without it
+    // (corpus: railway-flask, gunicorn==20.0.4), but setuptools 81+ dropped
+    // pkg_resources (verified: setuptools 84 has none, 80.10.2 does). The pin
+    // is a last resort, not a global constraint: it enters the image only
+    // when the freshly installed gunicorn actually imports pkg_resources (F4
+    // follow-up to the #438 review) - a project needing modern setuptools is
+    // left alone.
     let server_install = if start.contains("gunicorn") {
-        "RUN pip install --no-cache-dir gunicorn \"setuptools<81\"\n"
+        "RUN pip install --no-cache-dir gunicorn && { python -c \"import gunicorn.util\" 2>/dev/null || pip install --no-cache-dir \"setuptools<81\"; }\n"
     } else if start.contains("uvicorn") {
         "RUN pip install --no-cache-dir uvicorn\n"
     } else {
@@ -194,52 +206,36 @@ fn python_dockerfile(d: &Detection) -> (String, u16) {
     };
 
     let dockerfile = format!(
-        "FROM python:{tag}-slim\n\
+        "FROM python:{tag}-slim AS build\n\
          WORKDIR /app\n\
-         {poetry_env}\
+         ENV VIRTUAL_ENV=/opt/venv\n\
+         ENV UV_PROJECT_ENVIRONMENT=/opt/venv\n\
+         ENV POETRY_VIRTUALENVS_CREATE=false\n\
+         ENV PATH=/opt/venv/bin:$PATH\n\
          {toolchain}\
-         {manifests}\
+         RUN python -m venv /opt/venv\n\
+         {dep_layers}\
          RUN {install}\n\
-         {venv_path}\
          {server_install}\
+         \n\
+         FROM python:{tag}-slim\n\
+         WORKDIR /app\n\
+         {runtime_libs}\
+         COPY --from=build /opt/venv /opt/venv\n\
+         ENV VIRTUAL_ENV=/opt/venv\n\
+         ENV PATH=/opt/venv/bin:$PATH\n\
          COPY . .\n\
          ENV PYTHONUNBUFFERED=1\n\
          ENV PORT={port}\n\
          EXPOSE {port}\n\
          CMD [\"sh\", \"-c\", \"{start}\"]\n",
-        poetry_env = if pm == PackageManager::Poetry {
-            "ENV POETRY_VIRTUALENVS_IN_PROJECT=true\n"
-        } else {
-            ""
-        },
-        manifests = python_manifests(pm),
-        venv_path = if venv {
-            "ENV PATH=/app/.venv/bin:$PATH\n"
-        } else {
-            ""
-        },
+        // A module built in the builder may link a shared library the slim
+        // runtime lacks - psycopg2 links libpq.so.5 (microblog builds
+        // psycopg2-binary from its sdist). The -dev headers stay behind.
+        runtime_libs = "RUN apt-get update && apt-get install -y --no-install-recommends libpq5 && rm -rf /var/lib/apt/lists/*\n",
         start = json_escape(&start),
     );
     (dockerfile, port)
-}
-
-/// The `COPY` lines of the dependency layer. Sources are globbed (a literal
-/// missing source fails the build), just like the node manifests. The pip
-/// variant carries a second line for the `requirements/` directory: a
-/// `requirements.txt` may include it (`-r requirements/heroku.txt` - flasky,
-/// `-r requirements/prod.txt` - datadog) and copying it through
-/// `requirements*` would dump the directory's *contents* into the /app root
-/// (Docker copies a directory's contents, not the directory). Verified on the
-/// corpus: `Could not open requirements file '/app/requirements/...'`.
-fn python_manifests(pm: PackageManager) -> &'static str {
-    match pm {
-        PackageManager::Poetry => "COPY poetry.loc[k] pyproject.tom[l] ./\n",
-        PackageManager::Uv => "COPY uv.loc[k] pyproject.tom[l] ./\n",
-        _ => {
-            "COPY requirements.tx[t] pyproject.tom[l] setup.p[y] ./\n\
-             COPY requirement[s] requirements/\n"
-        }
-    }
 }
 
 /// The `python:<tag>-slim` tag for a pin from .python-version/runtime.txt.
@@ -582,7 +578,7 @@ mod tests {
         ])
         .expect("planned");
         assert!(
-            p.dockerfile.starts_with("FROM python:3.12-slim\n"),
+            p.dockerfile.starts_with("FROM python:3.12-slim AS build\n"),
             "{}",
             p.dockerfile
         );
@@ -592,18 +588,29 @@ mod tests {
         // The slim image has no compiler/libc headers - sdists must still
         // build (corpus: psycopg2 2.9.9 is source-only; bare gcc died on
         // `stdlib.h: No such file`) - and no git for git+ dependencies
-        // (sagetendo: `Git executable not found`).
+        // (sagetendo: `Git executable not found`) - in the builder only.
         assert!(
             p.dockerfile.contains("build-essential libpq-dev git"),
             "{}",
             p.dockerfile
         );
+        assert!(
+            p.dockerfile
+                .contains("COPY --from=build /opt/venv /opt/venv"),
+            "{}",
+            p.dockerfile
+        );
         // gunicorn is not in the fixture's requirements on purpose: the plan
-        // must make its own start command work. `setuptools<81` because
-        // pinned old gunicorn imports pkg_resources (removed in setuptools 81).
-        assert!(p
-            .dockerfile
-            .contains("RUN pip install --no-cache-dir gunicorn \"setuptools<81\""));
+        // must make its own start command work. `setuptools<81` is a last
+        // resort - it enters the image only when the installed gunicorn
+        // actually imports `pkg_resources` (removed in setuptools 81).
+        assert!(
+            p.dockerfile.contains(
+                "RUN pip install --no-cache-dir gunicorn && { python -c \"import gunicorn.util\" 2>/dev/null || pip install --no-cache-dir \"setuptools<81\"; }"
+            ),
+            "{}",
+            p.dockerfile
+        );
         assert!(p
             .dockerfile
             .contains("gunicorn app:app --bind 0.0.0.0:${PORT}"));
@@ -611,6 +618,28 @@ mod tests {
         assert!(p.dockerfile.contains("EXPOSE 8000"));
         assert!(p.dockerfile.contains("ENV PYTHONUNBUFFERED=1"));
         assert!(p.stackeryml.contains("\"8000\""));
+    }
+
+    #[test]
+    fn the_toolchain_stays_in_the_builder() {
+        // The compiler/headers/git are build-time-only (F4 follow-up to the
+        // #438 review): the runtime stage carries the venv, libpq5 (a module
+        // built against libpq links it) and the code - nothing else.
+        let p = plan_of(&[
+            ("requirements.txt", "flask\n"),
+            ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+        ])
+        .expect("planned");
+        let runtime = p
+            .dockerfile
+            .split("FROM python:")
+            .nth(2)
+            .expect("two stages");
+        assert!(!runtime.contains("build-essential"), "{}", runtime);
+        assert!(!runtime.contains("libpq-dev"), "{}", runtime);
+        assert!(!runtime.contains("gcc"), "{}", runtime);
+        assert!(runtime.contains("libpq5"), "{}", runtime);
+        assert!(runtime.contains("COPY --from=build /opt/venv /opt/venv"));
     }
 
     #[test]
@@ -633,6 +662,9 @@ mod tests {
             .dockerfile
             .contains("RUN pip install --no-cache-dir uvicorn"));
         assert!(!p.dockerfile.contains("gunicorn"));
+        // The setuptools pin is gunicorn's last resort only - a uvicorn
+        // image must carry no setuptools constraint at all (F4 follow-up).
+        assert!(!p.dockerfile.contains("setuptools"), "{}", p.dockerfile);
     }
 
     #[test]
@@ -662,16 +694,22 @@ mod tests {
             ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
         ])
         .expect("planned");
+        // Both managers install into the builder's /opt/venv - poetry with
+        // virtualenvs.create off (the active venv), uv via the project
+        // environment - and the runtime stage copies just that venv.
         assert!(poetry
             .dockerfile
-            .contains("ENV POETRY_VIRTUALENVS_IN_PROJECT=true"));
+            .contains("ENV POETRY_VIRTUALENVS_CREATE=false"));
         assert!(poetry
             .dockerfile
             .contains("poetry install --no-root --no-interaction"));
-        assert!(poetry.dockerfile.contains("ENV PATH=/app/.venv/bin:$PATH"));
+        assert!(poetry.dockerfile.contains("ENV PATH=/opt/venv/bin:$PATH"));
         assert!(poetry
             .dockerfile
             .contains("COPY poetry.loc[k] pyproject.tom[l] ./"));
+        assert!(poetry
+            .dockerfile
+            .contains("COPY --from=build /opt/venv /opt/venv"));
 
         let uv = plan_of(&[
             ("pyproject.toml", "[project]\nname = \"app\"\n"),
@@ -679,10 +717,13 @@ mod tests {
             ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
         ])
         .expect("planned");
+        assert!(uv.dockerfile.contains(
+            "RUN pip install --no-cache-dir uv && uv sync --no-dev --no-install-project"
+        ));
         assert!(uv
             .dockerfile
-            .contains("RUN pip install --no-cache-dir uv && uv sync --no-dev"));
-        assert!(uv.dockerfile.contains("ENV PATH=/app/.venv/bin:$PATH"));
+            .contains("ENV UV_PROJECT_ENVIRONMENT=/opt/venv"));
+        assert!(uv.dockerfile.contains("ENV PATH=/opt/venv/bin:$PATH"));
     }
 
     #[test]
@@ -692,11 +733,14 @@ mod tests {
             ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
         ])
         .expect("planned");
-        assert!(p.dockerfile.contains("RUN pip install --no-cache-dir .\n"));
-        assert!(p
-            .dockerfile
-            .contains("COPY requirements.tx[t] pyproject.tom[l] setup.p[y] ./"));
-        assert!(p.dockerfile.contains("COPY requirement[s] requirements/"));
+        // `pip install .` builds the project - the source must be copied
+        // before it (there is no dependency layer to split out).
+        assert!(
+            p.dockerfile
+                .contains("COPY . .\nRUN pip install --no-cache-dir ."),
+            "{}",
+            p.dockerfile
+        );
     }
 
     #[test]
@@ -733,9 +777,9 @@ mod tests {
             "{}",
             p.dockerfile
         );
-        assert!(p
-            .dockerfile
-            .contains("RUN pip install --no-cache-dir gunicorn \"setuptools<81\""));
+        // The Procfile names gunicorn - the plan still provides it (with the
+        // pkg_resources last resort, same as the generated command).
+        assert!(p.dockerfile.contains("python -c \"import gunicorn.util\""));
     }
 
     #[test]
@@ -897,6 +941,22 @@ mod tests {
                     (
                         "mysite/wsgi.py",
                         "import os\nfrom django.core.wsgi import get_wsgi_application\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'mysite.settings')\napplication = get_wsgi_application()\n".into(),
+                    ),
+                ],
+            ),
+            (
+                "pyproject-pip",
+                vec![
+                    // No requirements.txt: the plan installs the project
+                    // (`pip install .`) - which needs the source copied
+                    // before the install layer.
+                    (
+                        "pyproject.toml",
+                        "[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[tool.setuptools]\npy-modules = [\"app\"]\n".into(),
+                    ),
+                    (
+                        "app.py",
+                        "from flask import Flask\napp = Flask(__name__)\n\n@app.get(\"/\")\ndef index():\n    return \"ok\"\n".into(),
                     ),
                 ],
             ),
