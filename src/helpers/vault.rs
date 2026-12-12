@@ -286,6 +286,70 @@ impl VaultClient {
         Ok(runtime)
     }
 
+    /// The status panel's login password for a deployment, from the KV record
+    /// `…/{deployment_hash}/panel_password` — written by the platform's tfa
+    /// post-clone step (tfa#179, contract key `password`).
+    ///
+    /// `None` when no record exists (a clone whose panel predates the record).
+    /// The value never reaches a log or an error here (`skip_all` above; the
+    /// errors below name the outcome, never the content). Readers are
+    /// tolerant of the shape the writer used: a generic Vault write may wrap
+    /// the fields in `data` and a KV v2 mount nests them again.
+    #[tracing::instrument(name = "Fetch panel password from Vault", skip_all)]
+    pub async fn fetch_panel_password(
+        &self,
+        deployment_hash: &str,
+    ) -> Result<Option<String>, String> {
+        let base = self.address.trim_end_matches('/');
+        let prefix = self.agent_path_prefix.trim_matches('/');
+        let api_prefix = self.api_prefix.trim_matches('/');
+        let path = if api_prefix.is_empty() {
+            format!("{}/{}/{}/panel_password", base, prefix, deployment_hash)
+        } else {
+            format!(
+                "{}/{}/{}/{}/panel_password",
+                base, api_prefix, prefix, deployment_hash
+            )
+        };
+
+        let response = self
+            .client
+            .get(&path)
+            .header("X-Vault-Token", &self.token)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::error!("Failed to fetch the panel password from Vault: {:?}", e);
+                format!("Vault fetch error: {}", e)
+            })?;
+
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+
+        let body: serde_json::Value = response
+            .error_for_status()
+            .map_err(|e| {
+                tracing::error!("Vault returned error status: {:?}", e);
+                format!("Vault error: {}", e)
+            })?
+            .json()
+            .await
+            .map_err(|e| {
+                tracing::error!("Failed to parse the panel password response: {:?}", e);
+                format!("Vault parse error: {}", e)
+            })?;
+
+        let password = body
+            .pointer("/data/data/password")
+            .or_else(|| body.pointer("/data/password"))
+            .or_else(|| body.pointer("/password"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        Ok(password)
+    }
+
     /// Delete runtime preference from Vault
     #[tracing::instrument(name = "Delete runtime preference from Vault", skip_all)]
     pub async fn delete_runtime_preference(&self, deployment_hash: &str) -> Result<(), String> {
