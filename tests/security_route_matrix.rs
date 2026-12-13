@@ -461,6 +461,12 @@ const ROUTES: &[(&str, &str, Kind, &str)] = &[
         Sweep,
         "",
     ),
+    (
+        "GET",
+        "/api/v1/agent/panel-password/{deployment_hash}",
+        Sweep,
+        "owner only (C5)",
+    ),
     ("POST", "/api/v1/agent/commands/enqueue", Sweep, ""),
     ("GET", "/api/v1/agent/audit", Sweep, ""),
     ("POST", "/api/v1/handoff/mint", Sweep, ""),
@@ -1265,6 +1271,12 @@ fn sweep_requests() -> BTreeMap<(&'static str, &'static str), (&'static str, &'s
             "POST",
             "/api/v1/agent/rotate-token/{deployment_hash}",
             "/api/v1/agent/rotate-token/{hash}",
+            "",
+        ),
+        (
+            "GET",
+            "/api/v1/agent/panel-password/{deployment_hash}",
+            "/api/v1/agent/panel-password/{hash}",
             "",
         ),
         (
