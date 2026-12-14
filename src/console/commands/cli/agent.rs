@@ -2153,10 +2153,7 @@ fn best_service_for_container<'a>(name: &str, codes: &[&'a str]) -> Option<&'a s
 /// One row per service container; services without a container get a
 /// "not created" row, so stopped and absent services stay visible. Every
 /// container is assigned to at most one service (its best match).
-fn service_rows(
-    apps: &[serde_json::Value],
-    containers: &[serde_json::Value],
-) -> Vec<ServiceRow> {
+fn service_rows(apps: &[serde_json::Value], containers: &[serde_json::Value]) -> Vec<ServiceRow> {
     let port_lookup = build_app_port_lookup(apps);
     let codes: Vec<&str> = apps
         .iter()
@@ -2284,7 +2281,11 @@ fn parse_compose_ps_json(stdout: &str) -> Vec<serde_json::Value> {
 
 /// Best-effort ports for a `docker compose ps --format json` entry.
 fn format_compose_ps_ports(entry: &serde_json::Value) -> String {
-    if let Some(s) = entry.get("ports").or_else(|| entry.get("Ports")).and_then(|v| v.as_str()) {
+    if let Some(s) = entry
+        .get("ports")
+        .or_else(|| entry.get("Ports"))
+        .and_then(|v| v.as_str())
+    {
         return s.to_string();
     }
     if let Some(publishers) = entry.get("Publishers").and_then(|v| v.as_array()) {
