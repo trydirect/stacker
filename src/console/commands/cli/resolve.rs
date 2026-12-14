@@ -81,7 +81,8 @@ impl CallableTrait for ResolveCommand {
                     reason: format!("Project '{}' not found on server.", project_name),
                 })?;
 
-                ctx.client
+                let info = ctx
+                    .client
                     .get_deployment_status_by_project(project.id)
                     .await?
                     .ok_or_else(|| CliError::DeployFailed {
@@ -92,7 +93,12 @@ impl CallableTrait for ResolveCommand {
                              stacker resolve -y --deployment=<hash>",
                             project_name
                         ),
-                    })?
+                    })?;
+                crate::cli::deployment_context::report_resolved_deployment(
+                    &info.deployment_hash,
+                    "API: newest deployment of project",
+                );
+                info
             };
 
             let allowed = ["paused", "error"];

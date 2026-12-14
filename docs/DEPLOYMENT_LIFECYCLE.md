@@ -50,20 +50,37 @@ Resolution order (BUGS.md #55, implemented):
 
 1. `--deployment <hash>` — explicit, one command;
 2. `deploy.deployment_hash` in `stacker.yml` — the pin, written by
-   `stacker deployment use <hash>`, cleared by `--clear`;
+   `stacker deployment use <hash>` (cleared by `--clear`) and, in one path, by
+   the re-register flow of `stacker agent install`
+   (`src/console/commands/cli/agent.rs:3751`) — the known exception to
+   PR #375's "pinning is the user's act" wording (behavior unchanged);
 3. the lock of the active deploy target (`.stacker/deployment-*.lock`);
 4. the newest lock.
 
+The pin is read from the raw `stacker.yml` — no `${VAR}` substitution — so a
+missing env var can never hide it (BUGS.md #70). A `stacker.yml` that cannot
+be parsed is an error naming the file and the cause, never a silent
+fallthrough to the locks. When the pin wins over a lock that names a
+different deployment, one line says so:
+`warning: stacker.yml pins <pin>, but .stacker/deployment-<target>.lock points to <hash> — using the pin`.
+
 Every implicit resolution prints what it picked and where it read that from
-(`resolved deployment <hash> (from …)`). If a newer lock exists than the one
+(`resolved deployment <hash> (from …)`) — including `deployment state/events`,
+`secrets push` and `resolve`. If a newer lock exists than the one
 chosen, the command warns with both dates.
 
-**Who writes the lock:** a deploy writes it as a side effect. `agent install`
-does not — which is exactly how a freshly installed agent becomes invisible:
-the install created deployment *N+1* while the lock kept pointing at *N*, so
-the next `stacker agent status` queried a deployment whose agent no longer
-runs (BUGS.md #59). Until that is fixed, the rule is: after `agent install`
-or `deploy`, take the newest hash from `stacker deployments` and pin it.
+**Exception — `deployment state|events|plan|rollback`:** these default to the
+newest deployment of the project from the API. With `--pinned` the pin (read
+the same raw way) wins; when `--pinned` finds no pin it warns
+(`warning: --pinned given but stacker.yml has no deploy.deployment_hash —
+using the newest deployment of the project`) and falls back to the newest
+deployment. Deployment locks are not consulted on this path yet — unifying
+the mechanisms is a later change.
+
+**Who writes the lock:** a deploy writes it as a side effect, and — since
+PRs #375/#376 (BUGS.md #59) — so does `agent install` for the deployment it
+creates (an install that re-registers on an existing deployment changes no
+hash and no lock).
 
 **Agent status and the heartbeat rule.** An agent is `offline` when its
 heartbeat is older than 5 minutes, or when it never reported

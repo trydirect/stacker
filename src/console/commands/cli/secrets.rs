@@ -1265,6 +1265,10 @@ impl CallableTrait for SecretsPushCommand {
                 let (_, hash) = ctx
                     .block_on(ctx.client.agent_snapshot_by_project(project.id))
                     .map_err(|error| remap_remote_secret_error(operation, error))?;
+                crate::cli::deployment_context::report_resolved_deployment(
+                    &hash,
+                    &format!("active agent for project '{}'", project.name),
+                );
                 Some(hash)
             }
         };

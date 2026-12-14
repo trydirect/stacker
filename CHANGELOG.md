@@ -747,7 +747,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed — Per-Target Deployment Lock Files
 
-- Deployment lock files are now namespaced by target: `.stacker/<target>.lock` (e.g. `local.lock`, `cloud.lock`, `server.lock`)
+- Deployment lock files are now namespaced by target: `.stacker/deployment-<target>.lock` (e.g. `deployment-local.lock`, `deployment-cloud.lock`, `deployment-server.lock`)
 - Local deploys no longer overwrite cloud/server connection details
 - Existing `deployment.lock` files automatically migrated on read
 

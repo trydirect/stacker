@@ -2077,6 +2077,25 @@ impl StackerConfig {
         Ok(config)
     }
 
+    /// Load config like [`from_file`], but tolerate missing `${VAR}`
+    /// substitutions by falling back to [`from_file_raw`].
+    ///
+    /// Deployment choice and other local reads must not be blocked by env
+    /// vars that only the deploy pipeline needs: a missing variable would
+    /// hide `deploy.deployment_hash` and let a stale deployment lock win
+    /// silently (BUGS.md #70). A file that cannot be parsed at all is still
+    /// an error carrying the path and the cause — never a silent fallthrough.
+    pub fn from_file_env_tolerant(path: &Path) -> Result<Self, CliError> {
+        match Self::from_file(path) {
+            Ok(config) => Ok(config),
+            Err(CliError::EnvVarNotFound { .. }) => {
+                Self::from_file_raw(path).map_err(|err| config_parse_error(path, err))
+            }
+            Err(err @ CliError::ConfigNotFound { .. }) => Err(err),
+            Err(err) => Err(config_parse_error(path, err)),
+        }
+    }
+
     /// Load config from a YAML string **without** resolving `${VAR}` placeholders.
     ///
     /// Use this for validation/preview where referenced variables (e.g.
@@ -2864,6 +2883,17 @@ fn host_port_binding(port_str: &str) -> Option<String> {
 
 /// Resolve `${VAR_NAME}` references in a string using process environment.
 #[allow(dead_code)]
+/// Uniform parse failure for `stacker.yml`: the file path and the cause, so a
+/// broken file is an error to report — never a silent fallthrough to the
+/// deployment locks (BUGS.md #70).
+pub(crate) fn config_parse_error(path: &Path, cause: impl std::fmt::Display) -> CliError {
+    CliError::ConfigValidation(format!(
+        "stacker.yml at {} could not be parsed: {}",
+        path.display(),
+        cause
+    ))
+}
+
 fn resolve_env_vars(content: &str) -> Result<String, CliError> {
     resolve_env_vars_with_fallback(content, &HashMap::new())
 }

@@ -4601,6 +4601,7 @@ impl CallableTrait for DeployCommand {
                 let base_url =
                     crate::console::commands::cli::status::resolve_stacker_base_url(&ctx.creds);
                 crate::console::commands::cli::deployment::fetch_remote_deployment_plan(
+                    &project_dir,
                     &config,
                     &base_url,
                     &ctx.client,
@@ -7096,7 +7097,10 @@ services:
         // 47634: a unique high host port — the port-conflict pre-check probes
         // real sockets, so parallel tests must not share the port.
         let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n  ports:\n  - '47634:80'\nhooks:\n  pre_build: hook.sh\n";
-        let files = [("stacker.yml", config), ("hook.sh", "#!/bin/sh\necho pre\n")];
+        let files = [
+            ("stacker.yml", config),
+            ("hook.sh", "#!/bin/sh\necho pre\n"),
+        ];
 
         // Positive control: without --dry-run the pre-build hook DOES run, so
         // the dry-run assertion below is meaningful and not vacuous.
@@ -7237,7 +7241,7 @@ services:
             HookPolicy::default(),
             StepSelection::from_cli(Some("deploy"), None).unwrap(),
         );
-        let err = result.err().expect("deploy without artifacts must fail");
+        let err = result.expect_err("deploy without artifacts must fail");
         assert!(
             err.to_string().contains("--only generate"),
             "error should point at the generate step: {err}"
