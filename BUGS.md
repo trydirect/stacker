@@ -3535,7 +3535,7 @@ state. The same `${VAR}`-first read fed `deployment state|events` and
 `status` (there it failed loudly instead, so the same project answered
 differently per command).
 
-### ✅ Fixed (2026-12-14) - stacker `fix/deployment-resolution-pin-lock`
+### ✅ Fixed (2026-12-14) - PR #455 (`fix/deployment-resolution-pin-lock`)
 
 - The pin is read from the raw YAML with no `${VAR}` substitution
   (`DeploymentLock::read_pinned_hash`), by `resolve_remote_hash_inner`,
