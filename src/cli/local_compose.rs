@@ -12,11 +12,7 @@ const DEFAULT_CONFIG_FILE: &str = "stacker.yml";
 pub fn compose_services(compose_path: &Path) -> Result<Vec<(String, Option<String>)>, CliError> {
     let content = std::fs::read_to_string(compose_path).map_err(CliError::Io)?;
     let doc: serde_yaml::Value = serde_yaml::from_str(&content).map_err(|e| {
-        CliError::ConfigValidation(format!(
-            "cannot parse {}: {}",
-            compose_path.display(),
-            e
-        ))
+        CliError::ConfigValidation(format!("cannot parse {}: {}", compose_path.display(), e))
     })?;
     let mut services = Vec::new();
     if let Some(map) = doc.get("services").and_then(|v| v.as_mapping()) {
@@ -221,8 +217,14 @@ mod tests {
         .unwrap();
         let services = compose_services(&compose).unwrap();
         assert_eq!(services.len(), 3);
-        assert_eq!(services[0], ("app".to_string(), Some("nginx:alpine".to_string())));
-        assert_eq!(services[1], ("db".to_string(), Some("postgres:16-alpine".to_string())));
+        assert_eq!(
+            services[0],
+            ("app".to_string(), Some("nginx:alpine".to_string()))
+        );
+        assert_eq!(
+            services[1],
+            ("db".to_string(), Some("postgres:16-alpine".to_string()))
+        );
         // build-only services have no image
         assert_eq!(services[2], ("worker".to_string(), None));
     }

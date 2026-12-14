@@ -33,10 +33,7 @@ pub async fn insert_channel(
     .map_err(|e| format!("Failed to insert notification channel: {}", e))
 }
 
-pub async fn fetch_channel(
-    pool: &PgPool,
-    id: i32,
-) -> Result<Option<NotificationChannel>, String> {
+pub async fn fetch_channel(pool: &PgPool, id: i32) -> Result<Option<NotificationChannel>, String> {
     sqlx::query_as::<_, NotificationChannel>(
         r#"
         SELECT *

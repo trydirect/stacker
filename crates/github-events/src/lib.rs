@@ -17,7 +17,8 @@ pub fn verify_signature(
     body: &[u8],
     signature_header: Option<&str>,
 ) -> Result<(), String> {
-    let header = signature_header.ok_or_else(|| "Missing X-Hub-Signature-256 header".to_string())?;
+    let header =
+        signature_header.ok_or_else(|| "Missing X-Hub-Signature-256 header".to_string())?;
     let hex_signature = header
         .strip_prefix("sha256=")
         .ok_or_else(|| "X-Hub-Signature-256 must start with 'sha256='".to_string())?;
@@ -31,7 +32,7 @@ pub fn verify_signature(
 }
 
 fn hex_decode(input: &str) -> Result<Vec<u8>, String> {
-    if input.len() % 2 != 0 {
+    if !input.len().is_multiple_of(2) {
         return Err("hex signature has odd length".to_string());
     }
     (0..input.len())
@@ -173,8 +174,8 @@ pub fn parse_event(event_name: &str, body: &serde_json::Value) -> Result<GitEven
                 .unwrap_or_default(),
             repos: repo_names(body.get("repositories").unwrap_or(&serde_json::Value::Null)),
         })),
-        "installation_repositories" => {
-            Ok(GitEvent::InstallationRepositories(InstallationRepositoriesEvent {
+        "installation_repositories" => Ok(GitEvent::InstallationRepositories(
+            InstallationRepositoriesEvent {
                 action: str_field(body, &["action"]),
                 installation_id: body
                     .get("installation")
@@ -182,14 +183,15 @@ pub fn parse_event(event_name: &str, body: &serde_json::Value) -> Result<GitEven
                     .and_then(|v| v.as_i64())
                     .unwrap_or_default(),
                 repos_added: repo_names(
-                    body.get("repositories_added").unwrap_or(&serde_json::Value::Null),
+                    body.get("repositories_added")
+                        .unwrap_or(&serde_json::Value::Null),
                 ),
                 repos_removed: repo_names(
                     body.get("repositories_removed")
                         .unwrap_or(&serde_json::Value::Null),
                 ),
-            }))
-        }
+            },
+        )),
         other => Ok(GitEvent::Other(other.to_string())),
     }
 }
@@ -284,10 +286,7 @@ mod tests {
                 assert_eq!(push.repo, "alice/shop");
                 assert_eq!(push.branch, "main");
                 assert_eq!(push.head_sha, "abc123");
-                assert_eq!(
-                    push.changed_files,
-                    vec!["old.txt", "src/a.rs", "src/b.rs"]
-                );
+                assert_eq!(push.changed_files, vec!["old.txt", "src/a.rs", "src/b.rs"]);
             }
             other => panic!("expected push, got {:?}", other),
         }

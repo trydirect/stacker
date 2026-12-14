@@ -66,14 +66,13 @@ async fn when_identity_applied_empty(world: &mut StepWorld) {
 fn apply(world: &mut StepWorld) {
     // A generated field the scenarios use gets the real generator shape: the
     // policy under test is "minted on the box", whatever the expression is.
-    for key in ["STATUS_PANEL_PASSWORD"] {
-        if world.agent_bootstrap.protected.contains(key) {
-            world
-                .agent_bootstrap
-                .generated
-                .entry(key.to_string())
-                .or_insert_with(|| "openssl rand -hex 16".to_string());
-        }
+    let key = "STATUS_PANEL_PASSWORD";
+    if world.agent_bootstrap.protected.contains(key) {
+        world
+            .agent_bootstrap
+            .generated
+            .entry(key.to_string())
+            .or_insert_with(|| "openssl rand -hex 16".to_string());
     }
     let scratch = &mut world.agent_bootstrap;
     match panel_identity_env(
@@ -101,7 +100,7 @@ async fn then_env_has(world: &mut StepWorld, key: String, value: String) {
     assert!(
         plan.env_content
             .lines()
-            .any(|line| line == &format!("{key}={value}")),
+            .any(|line| line == format!("{key}={value}")),
         "expected `{key}={value}` in:\n{}",
         plan.env_content
     );

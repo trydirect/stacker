@@ -60,8 +60,7 @@ pub async fn create_handler(
     .await
     .map_err(|error| {
         if error.contains("duplicate key") {
-            JsonResponse::<String>::build()
-                .conflict("This repo and branch are already connected")
+            JsonResponse::<String>::build().conflict("This repo and branch are already connected")
         } else {
             JsonResponse::internal_server_error(error)
         }
@@ -136,8 +135,7 @@ pub async fn update_handler(
     .await
     .map_err(|error| {
         if error.contains("duplicate key") {
-            JsonResponse::<String>::build()
-                .conflict("This repo and branch are already connected")
+            JsonResponse::<String>::build().conflict("This repo and branch are already connected")
         } else {
             JsonResponse::internal_server_error(error)
         }
