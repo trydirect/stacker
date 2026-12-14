@@ -150,27 +150,39 @@ fn python_dockerfile(d: &Detection) -> (String, u16) {
     // build-time-only (F4 follow-up to the #438 review: they must not stay in
     // the image the app runs from). `--no-root`/`--no-install-project` keep
     // the install to dependencies - the app code is COPY-ed, not packaged.
+    //
+    // No optional-glob `COPY` may match nothing: BuildKit skips an empty
+    // match, the classic builder (`DOCKER_BUILDKIT=0`, still the fallback of
+    // some compose setups) fails the build with "COPY failed: no source files
+    // were specified" (verified 2026-12-14, docker 29.9.3). A multi-source
+    // `COPY` is fine there as long as one source matches (verified the same
+    // day), so each line below carries the file detection guarantees -
+    // `uv.lock`/`poetry.lock` pick the manager, `has_requirements` is
+    // `requirements.txt` - and anything optional is decided here.
     let (dep_layers, install) = match pm {
         PackageManager::Poetry => (
-            "COPY poetry.loc[k] pyproject.tom[l] ./\n",
+            "COPY poetry.loc[k] pyproject.tom[l] ./\n".to_string(),
             "pip install --no-cache-dir poetry && poetry install --no-root --no-interaction",
         ),
         PackageManager::Uv => (
-            "COPY uv.loc[k] pyproject.tom[l] ./\n",
+            "COPY uv.loc[k] pyproject.tom[l] ./\n".to_string(),
             "pip install --no-cache-dir uv && uv sync --no-dev --no-install-project",
         ),
-        _ if d.has_requirements => (
-            // The second line carries the `requirements/` directory a chained
-            // `requirements.txt` includes (`-r requirements/heroku.txt` -
-            // flasky, `-r requirements/prod.txt` - datadog): a `requirements*`
-            // glob would dump the directory's *contents* into the /app root
-            // (Docker copies a directory's contents, not the directory).
-            "COPY requirements.tx[t] pyproject.tom[l] setup.p[y] ./\n\
-             COPY requirement[s] requirements/\n",
-            "pip install --no-cache-dir -r requirements.txt",
-        ),
+        _ if d.has_requirements => {
+            // The `requirements/` directory a chained `requirements.txt`
+            // includes (`-r requirements/heroku.txt` - flasky, `-r
+            // requirements/prod.txt` - datadog) lands as ./requirements/
+            // (Docker copies a directory's *contents*, so the target is
+            // named). Only when detection saw it - see
+            // `Detection::has_requirements_dir`.
+            let mut layers = "COPY requirements.tx[t] pyproject.tom[l] setup.p[y] ./\n".to_string();
+            if d.has_requirements_dir {
+                layers.push_str("COPY requirements/ requirements/\n");
+            }
+            (layers, "pip install --no-cache-dir -r requirements.txt")
+        }
         // `pip install .` builds the project - the source must precede it.
-        _ => ("COPY . .\n", "pip install --no-cache-dir ."),
+        _ => ("COPY . .\n".to_string(), "pip install --no-cache-dir ."),
     };
 
     // The slim image ships no compiler, no libc headers and no git, and some
@@ -316,14 +328,20 @@ fn pm_setup(pm: PackageManager) -> &'static str {
 }
 
 /// `COPY` sources for the dependency layer. Lock files are globbed so a repo
-/// without one still builds (a literal missing source fails the build).
+/// without one still builds (a literal missing source fails the build). Every
+/// line also names `package.json`, which node detection requires (`detect`
+/// enters `detect_node` only when it exists), so the `COPY` always has a
+/// match - the classic builder (`DOCKER_BUILDKIT=0`) fails one that matches
+/// nothing, BuildKit does not.
 fn manifest_sources(pm: PackageManager) -> &'static str {
     match pm {
         PackageManager::Npm => "package*.json",
         PackageManager::Yarn => "package.json yarn.loc[k] .yarnrc.ym[l]",
         PackageManager::Pnpm => "package.json pnpm-lock.yam[l]",
         PackageManager::Bun => "package.json bun.lock*",
-        PackageManager::Pip | PackageManager::Poetry | PackageManager::Uv => "requirements.tx[t]",
+        // Unreachable: node detection yields only npm/yarn/pnpm/bun. Kept
+        // literal, not an optional glob.
+        PackageManager::Pip | PackageManager::Poetry | PackageManager::Uv => "package.json",
     }
 }
 
@@ -757,7 +775,49 @@ mod tests {
         ])
         .expect("planned");
         assert!(
-            p.dockerfile.contains("COPY requirement[s] requirements/"),
+            p.dockerfile.contains("COPY requirements/ requirements/\n"),
+            "{}",
+            p.dockerfile
+        );
+    }
+
+    #[test]
+    fn no_requirements_directory_means_no_requirements_copy() {
+        // The classic builder (`DOCKER_BUILDKIT=0`) fails `COPY requirement[s]
+        // requirements/` when nothing matches ("COPY failed: no source files
+        // were specified", reproduced 2026-12-14); BuildKit skipped it. The
+        // decision is made at generation time instead.
+        let p = plan_of(&[
+            ("requirements.txt", "fastapi\n"),
+            (
+                "app/main.py",
+                "from fastapi import FastAPI\napp = FastAPI()\n",
+            ),
+        ])
+        .expect("planned");
+        assert!(!p.dockerfile.contains("requirements/"), "{}", p.dockerfile);
+        assert!(!p.dockerfile.contains("requirement[s]"), "{}", p.dockerfile);
+        assert!(
+            p.dockerfile.contains(
+                "COPY requirements.tx[t] pyproject.tom[l] setup.p[y] ./\nRUN pip install"
+            ),
+            "{}",
+            p.dockerfile
+        );
+    }
+
+    #[test]
+    fn a_requirements_directory_is_copied_even_without_an_include() {
+        // `requirements/` next to a flat requirements.txt (a `-c` file, a
+        // dev split): carried as before 0.2.1, now by a literal source.
+        let p = plan_of(&[
+            ("requirements.txt", "flask\n"),
+            ("requirements/dev.txt", "pytest\n"),
+            ("app.py", "from flask import Flask\napp = Flask(__name__)\n"),
+        ])
+        .expect("planned");
+        assert!(
+            p.dockerfile.contains("COPY requirements/ requirements/\n"),
             "{}",
             p.dockerfile
         );
@@ -850,15 +910,13 @@ mod tests {
         );
     }
 
-    /// Real `docker build` of generated plans (needs Docker + network):
-    /// `cargo test -p stacker-plan -- --ignored`. Text assertions above cannot
-    /// catch a Dockerfile that does not build - this does.
-    #[test]
-    #[ignore]
-    fn generated_dockerfiles_build_with_docker() {
+    /// Projects the `docker build` tests below plan and build: every
+    /// package-manager branch, including the optional-glob `COPY` lines
+    /// (lock-less node repos, python with and without `requirements/`).
+    fn build_cases() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
         let server = r#"require("http").createServer((q,s)=>s.end("ok")).listen(3000)"#;
         let start = r#""scripts":{"start":"node index.js"}"#;
-        let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+        vec![
             (
                 "npm-no-lock",
                 vec![
@@ -961,13 +1019,77 @@ mod tests {
                 ],
             ),
             ("static", vec![("index.html", "<h1>hi</h1>".into())]),
-        ];
-        for (name, files) in &cases {
-            let dir = std::env::temp_dir()
-                .join(format!("stacker-plan-build-{name}-{}", std::process::id()));
+            (
+                "fastapi-app-package",
+                vec![
+                    // The reported shape: app/main.py + requirements.txt and
+                    // no requirements/ directory.
+                    ("requirements.txt", "fastapi\n".into()),
+                    (
+                        "app/main.py",
+                        "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get(\"/\")\ndef index():\n    return {\"ok\": True}\n".into(),
+                    ),
+                    ("app/__init__.py", String::new()),
+                ],
+            ),
+            (
+                "requirements-chain",
+                vec![
+                    ("requirements.txt", "-r requirements/prod.txt\n".into()),
+                    ("requirements/prod.txt", "flask\n".into()),
+                    (
+                        "app.py",
+                        "from flask import Flask\napp = Flask(__name__)\n".into(),
+                    ),
+                ],
+            ),
+            (
+                "uv",
+                vec![
+                    (
+                        "pyproject.toml",
+                        "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\ndependencies = []\n".into(),
+                    ),
+                    // `uv lock` 0.13 output for the pyproject above.
+                    (
+                        "uv.lock",
+                        "version = 1\nrevision = 5\nrequires-python = \">=3.12\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = { virtual = \".\" }\n".into(),
+                    ),
+                    ("main.py", "print('ok')\n".into()),
+                ],
+            ),
+            (
+                "poetry",
+                vec![
+                    (
+                        "pyproject.toml",
+                        "[tool.poetry]\nname = \"app\"\nversion = \"0.1.0\"\ndescription = \"\"\nauthors = []\npackage-mode = false\n\n[tool.poetry.dependencies]\npython = \"^3.12\"\n".into(),
+                    ),
+                    // `poetry lock` 2.5 output for the pyproject above (the
+                    // content hash must match it, or poetry refuses).
+                    (
+                        "poetry.lock",
+                        "package = []\n\n[metadata]\nlock-version = \"2.1\"\npython-versions = \"^3.12\"\ncontent-hash = \"34e39677d8527182346093002688d17a5d2fc204b9eb3e094b2e6ac519028228\"\n".into(),
+                    ),
+                    ("main.py", "print('ok')\n".into()),
+                ],
+            ),
+        ]
+    }
+
+    /// Plan every case into a temp dir and `docker build` it; `classic` sets
+    /// `DOCKER_BUILDKIT=0`. Returns the combined build output of each case.
+    fn build_all(classic: bool) -> Vec<(&'static str, String)> {
+        let mut outputs = Vec::new();
+        for (name, files) in build_cases() {
+            let dir = std::env::temp_dir().join(format!(
+                "stacker-plan-build-{name}-{}-{}",
+                if classic { "classic" } else { "buildkit" },
+                std::process::id()
+            ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            for (path, body) in files {
+            for (path, body) in &files {
                 if let Some(parent) = dir.join(path).parent() {
                     std::fs::create_dir_all(parent).unwrap();
                 }
@@ -977,18 +1099,56 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name}: no plan"));
             std::fs::write(dir.join("Dockerfile"), &p.dockerfile).unwrap();
             std::fs::write(dir.join(".dockerignore"), &p.dockerignore).unwrap();
-            let out = std::process::Command::new("docker")
-                .args(["build", "-q", "."])
-                .current_dir(&dir)
-                .output()
-                .expect("docker is installed");
+            let mut cmd = std::process::Command::new("docker");
+            cmd.args(["build", "."]).current_dir(&dir);
+            if classic {
+                cmd.env("DOCKER_BUILDKIT", "0");
+            }
+            let out = cmd.output().expect("docker is installed");
             let _ = std::fs::remove_dir_all(&dir);
+            let log = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
             assert!(
                 out.status.success(),
-                "{name}: docker build failed\n{}\n--- Dockerfile\n{}",
-                String::from_utf8_lossy(&out.stderr),
+                "{name}: docker build failed\n{log}\n--- Dockerfile\n{}",
                 p.dockerfile
             );
+            outputs.push((name, log));
+        }
+        outputs
+    }
+
+    /// Real `docker build` of generated plans (needs Docker + network):
+    /// `cargo test -p stacker-plan -- --ignored`. Text assertions above cannot
+    /// catch a Dockerfile that does not build - this does.
+    #[test]
+    #[ignore]
+    fn generated_dockerfiles_build_with_docker() {
+        build_all(false);
+    }
+
+    /// The same plans through the classic builder (`DOCKER_BUILDKIT=0`): it
+    /// fails a `COPY` whose sources match nothing, where BuildKit skips the
+    /// empty glob - generated Dockerfiles must not rely on that. Needs Docker
+    /// + network: `cargo test -p stacker-plan -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn generated_dockerfiles_build_with_the_classic_builder() {
+        for (name, log) in build_all(true) {
+            // `Step N/M :` is the classic builder's output format - proof
+            // that DOCKER_BUILDKIT=0 was honoured, not silently ignored.
+            assert!(
+                log.contains("Step 1/"),
+                "{name}: not the classic builder\n{log}"
+            );
+            let copies: Vec<&str> = log
+                .lines()
+                .filter(|line| line.starts_with("Step ") && line.contains(" : COPY "))
+                .collect();
+            println!("{name}: classic builder OK; {}", copies.join(" | "));
         }
     }
 }

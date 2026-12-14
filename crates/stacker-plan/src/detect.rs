@@ -183,6 +183,14 @@ pub struct Detection {
     /// `requirements.txt` exists - pip installs from it; without it pip
     /// installs the project itself (pyproject.toml / setup.py).
     pub has_requirements: bool,
+    /// A `requirements/` directory the dependency layer must carry: it exists
+    /// with entries, or `requirements.txt` includes a file from it
+    /// (`-r requirements/prod.txt`). Decided here, at generation time, so the
+    /// Dockerfile never needs an optional-glob `COPY` - the classic builder
+    /// (`DOCKER_BUILDKIT=0`) fails such a COPY when nothing matches ("COPY
+    /// failed: no source files were specified"), BuildKit skips it (added
+    /// 0.2.1).
+    pub has_requirements_dir: bool,
     pub confidence: Confidence,
     /// Why each decision was made - goes into the PR comment and AI context.
     pub evidence: Vec<String>,
@@ -259,6 +267,7 @@ fn empty(evidence: Vec<String>) -> Detection {
         static_out: None,
         has_build_script: false,
         has_requirements: false,
+        has_requirements_dir: false,
         confidence: Confidence::Unknown,
         evidence,
     }
@@ -309,6 +318,10 @@ fn detect_python(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
     }
 
     let has_requirements = fs.exists("requirements.txt");
+    let has_requirements_dir = has_requirements && requirements_dir(fs);
+    if has_requirements_dir {
+        evidence.push("requirements/ directory (present or included by requirements.txt)".into());
+    }
 
     // Framework: explicit markers in code win, dependency names follow.
     let fastapi = find_py_marker(fs, "FastAPI(");
@@ -423,9 +436,37 @@ fn detect_python(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
         static_out: None,
         has_build_script: false,
         has_requirements,
+        has_requirements_dir,
         confidence,
         evidence: evidence.clone(),
     }
+}
+
+/// Whether the dependency layer needs `requirements/`: the directory has
+/// entries, or `requirements.txt` pulls a file from it through `-r`/`-c`
+/// (`--requirement`/`--constraint`). The include check covers a
+/// [`FileSource`] without `list()`. Only the root `requirements.txt` is read:
+/// it is the only file the generated `pip install -r` starts from, and a
+/// chain that leaves it for `requirements/` needs the directory either way.
+fn requirements_dir(fs: &dyn FileSource) -> bool {
+    if !fs.list("requirements").is_empty() {
+        return true;
+    }
+    fs.read("requirements.txt").is_some_and(|content| {
+        content.lines().any(|line| {
+            let line = line.trim();
+            ["-r", "--requirement", "-c", "--constraint"]
+                .iter()
+                .any(|flag| {
+                    // `-r x`, `-rx` and `--requirement=x` are all pip syntax.
+                    line.strip_prefix(flag).is_some_and(|rest| {
+                        rest.trim_start_matches(|c: char| c == '=' || c.is_whitespace())
+                            .trim_start_matches("./")
+                            .starts_with("requirements/")
+                    })
+                })
+        })
+    })
 }
 
 /// `web: <command>` from the Procfile - the user's explicit start command.
@@ -830,6 +871,7 @@ fn detect_node(fs: &dyn FileSource, evidence: &mut Vec<String>) -> Detection {
         static_out,
         has_build_script: script(&pkg, "build").is_some(),
         has_requirements: false,
+        has_requirements_dir: false,
         confidence,
         evidence: evidence.clone(),
     }
@@ -985,6 +1027,44 @@ mod tests {
         let pip = detect(&MemSource::new(&[("requirements.txt", "flask\n")]));
         assert_eq!(pip.package_manager, Some(PackageManager::Pip));
         assert!(pip.has_requirements);
+    }
+
+    #[test]
+    fn requirements_directory_is_seen_by_listing_or_include() {
+        let flat = detect(&MemSource::new(&[("requirements.txt", "flask\n")]));
+        assert!(flat.has_requirements && !flat.has_requirements_dir);
+        // Listed: the directory has entries.
+        let listed = detect(&MemSource::new(&[
+            ("requirements.txt", "flask\n"),
+            ("requirements/dev.txt", "pytest\n"),
+        ]));
+        assert!(listed.has_requirements_dir);
+        // Included, every pip spelling - covers a source without `list()`.
+        for include in [
+            "-r requirements/prod.txt",
+            "-rrequirements/prod.txt",
+            "--requirement=requirements/prod.txt",
+            "--requirement ./requirements/prod.txt",
+            "-c requirements/constraints.txt",
+        ] {
+            let d = detect(&MemSource::new(&[(
+                "requirements.txt",
+                &format!("{include}\nflask\n"),
+            )]));
+            assert!(d.has_requirements_dir, "{include}");
+        }
+        // An include of a root-level file is not the directory.
+        let root_include = detect(&MemSource::new(&[
+            ("requirements.txt", "-r base.txt\n"),
+            ("base.txt", "flask\n"),
+        ]));
+        assert!(!root_include.has_requirements_dir);
+        // No requirements.txt: pip installs the project, no directory layer.
+        let pyproject = detect(&MemSource::new(&[
+            ("pyproject.toml", "[project]\n"),
+            ("requirements/dev.txt", "pytest\n"),
+        ]));
+        assert!(!pyproject.has_requirements_dir);
     }
 
     #[test]
