@@ -3490,3 +3490,27 @@ https://github.com/trydirect/stacker/actions/runs/48748823654/job/149859151867
 (PR #438). Same class as above - parallel tests sharing a host resource - fix
 direction is the same: serialise the port-drawing deploy tests or give each
 its own port allocation.
+
+## 69. ✅ FIXED - `deployment use` and other config edits strip every comment from stacker.yml (found 2026-12-14)
+
+`stacker deployment use <hash>` set `deploy.deployment_hash` and rewrote the
+whole file through a serde_yaml round-trip: every comment in `app:` and
+`services:` was gone, leaving a `stacker.yml.bak`. BUGS #37 fixed this for
+`proxy add` only. The shared path, `DeploymentLock::edit_config_value`, said
+so itself ("serde_yaml drops comments on round-trip") and served
+`deployment use` / `--clear`, `config setup server` (whose doc comment
+claimed "byte-for-byte intact"), `config unlock` and `--lock` /
+`config apply-lock`.
+
+### ✅ Fixed (2026-12-14) - stacker `fix/config-edits-keep-comments`
+`src/cli/yaml_edit.rs::splice` rewrites only the text the change touches: a
+scalar child of a top-level section (`deploy.deployment_hash`) is one
+replaced, added or removed line; any other change re-renders only its
+top-level section, like #37. The result is parsed back and compared with the
+intended document; on any mismatch (flow style, quoted keys, multi-line
+values) `edit_config_value` falls back to the old full rewrite, so the value
+written is never wrong. Comments inside a re-rendered section are still
+lost - a `deploy.server` change rewrites `deploy:`.
+
+Verify: put comments in `app:` of a stacker.yml, run `stacker deployment use
+<hash>` and `--clear`; `git diff` shows one line each time.

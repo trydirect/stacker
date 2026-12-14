@@ -37,6 +37,7 @@ pub mod service_catalog;
 pub mod service_import;
 pub mod stacker_client;
 pub mod user_config;
+pub mod yaml_edit;
 
 #[cfg(test)]
 pub(crate) mod test_support {
