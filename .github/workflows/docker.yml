@@ -159,12 +159,16 @@ jobs:
       # not hide the state of the other. Not `always()`: that also runs them
       # after an earlier *setup* step fails, and then reports something
       # unrelated — a missing apt package once surfaced as "no such command:
-      # nextest", because the install step had been skipped.
+      # nextest", because the install step had been skipped. Nor
+      # `success() || failure()`: that also runs the bdd suite after Rustfmt
+      # or Cargo check fail. Run it when everything passed so far, or when the
+      # only failure is the nextest step itself.
       - name: Cargo test
+        id: nextest
         run: cargo nextest run --tests -E 'not binary(bdd)'
 
       - name: Cargo test (bdd suite)
-        if: success() || failure()
+        if: success() || steps.nextest.outcome == 'failure'
         run: cargo test --test bdd
 
       # `actions-rs/toolchain` only installs a toolchain: it has no `command`
