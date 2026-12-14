@@ -3288,9 +3288,9 @@ fn get_command(
         StackerCommands::Apps { json, deployment } => Box::new(
             stacker::console::commands::cli::agent::AppsCommand::new(json, deployment),
         ),
-        StackerCommands::Services { json, deployment } => Box::new(
-            stacker::console::commands::cli::agent::ServicesCommand::new(json, deployment),
-        ),
+        StackerCommands::Services { json, deployment } => {
+            Box::new(stacker::console::commands::cli::agent::ServicesCommand::new(json, deployment))
+        }
         StackerCommands::Templates {
             category,
             tag,

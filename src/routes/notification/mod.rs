@@ -1,7 +1,7 @@
 use crate::db;
 use crate::forms::{
-    CreateNotificationChannelRequest, NotificationChannelResponse,
-    NotificationDispatchResponse, UpdateNotificationChannelRequest,
+    CreateNotificationChannelRequest, NotificationChannelResponse, NotificationDispatchResponse,
+    UpdateNotificationChannelRequest,
 };
 use crate::helpers::{JsonResponse, MqManager};
 use crate::models;
@@ -182,7 +182,9 @@ pub async fn list_handler(
         };
         items.push(NotificationChannelResponse::from_channel(channel, hint));
     }
-    Ok(JsonResponse::build().set_list(items).ok("Notification channels"))
+    Ok(JsonResponse::build()
+        .set_list(items)
+        .ok("Notification channels"))
 }
 
 #[tracing::instrument(name = "Update notification channel", skip_all)]

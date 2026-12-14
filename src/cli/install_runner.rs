@@ -3246,7 +3246,9 @@ mod tests {
         let executor = MockExecutor::success();
         let conflicts = check_local_host_port_conflicts(&compose_path, "test-project", &executor);
         assert!(
-            conflicts.iter().any(|line| line.contains(&port.to_string())),
+            conflicts
+                .iter()
+                .any(|line| line.contains(&port.to_string())),
             "an actually-occupied port must be reported: {conflicts:?}"
         );
     }
