@@ -646,16 +646,13 @@ impl DeploymentLock {
         mutate: impl FnOnce(&mut serde_yaml::Mapping) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
         let raw = std::fs::read_to_string(config_path).map_err(CliError::Io)?;
-        // serde_yaml drops comments on round-trip. The `@stacker-origin`
-        // marker is a comment but carries trust semantics (it gates hook
-        // execution), so preserve it explicitly rather than silently
-        // downgrading a marketplace-origin file to "user-authored".
         let had_origin_marker = raw.contains(MARKETPLACE_ORIGIN_MARKER);
         let mut doc: serde_yaml::Value = serde_yaml::from_str(&raw)
             .map_err(|e| CliError::ConfigValidation(format!("Failed to parse config: {}", e)))?;
         let root = doc.as_mapping_mut().ok_or_else(|| {
             CliError::ConfigValidation("stacker.yml root must be a mapping".to_string())
         })?;
+        let before = root.clone();
 
         mutate(root)?;
 
@@ -664,12 +661,28 @@ impl DeploymentLock {
             std::fs::copy(config_path, &backup_path).map_err(CliError::Io)?;
         }
 
-        let mut yaml = serde_yaml::to_string(&doc).map_err(|e| {
-            CliError::ConfigValidation(format!("Failed to serialize config: {}", e))
-        })?;
-        if had_origin_marker && !yaml.contains(MARKETPLACE_ORIGIN_MARKER) {
-            yaml = format!("{}\n{}", MARKETPLACE_ORIGIN_MARKER, yaml);
-        }
+        // Edit only the text the change touches, so comments, blank lines and
+        // quoting elsewhere survive (BUGS.md #69). The full rewrite below is
+        // the fallback for layouts the splice cannot handle safely.
+        let spliced = doc
+            .as_mapping()
+            .and_then(|after| crate::cli::yaml_edit::splice(&raw, &before, after));
+        let yaml = match spliced {
+            Some(text) => text,
+            None => {
+                // serde_yaml drops comments on round-trip. The `@stacker-origin`
+                // marker is a comment but carries trust semantics (it gates hook
+                // execution), so preserve it explicitly rather than silently
+                // downgrading a marketplace-origin file to "user-authored".
+                let mut yaml = serde_yaml::to_string(&doc).map_err(|e| {
+                    CliError::ConfigValidation(format!("Failed to serialize config: {}", e))
+                })?;
+                if had_origin_marker && !yaml.contains(MARKETPLACE_ORIGIN_MARKER) {
+                    yaml = format!("{}\n{}", MARKETPLACE_ORIGIN_MARKER, yaml);
+                }
+                yaml
+            }
+        };
         std::fs::write(config_path, &yaml).map_err(CliError::Io)?;
 
         Ok(())
@@ -1054,6 +1067,37 @@ mod tests {
         let doc: serde_yaml::Value =
             serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(doc["deploy"].get("deployment_hash").is_none());
+    }
+
+    #[test]
+    fn set_deploy_deployment_hash_keeps_the_rest_of_the_file_byte_for_byte() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("stacker.yml");
+        let original = "\
+# Project notes
+name: demo
+app:
+  environment:
+    # why A is here
+    A: ${A}
+
+deploy:
+  target: server
+  deployment_hash: null
+";
+        std::fs::write(&path, original).unwrap();
+
+        DeploymentLock::set_deploy_deployment_hash(&path, Some("deployment_1545")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original.replace("deployment_hash: null", "deployment_hash: deployment_1545")
+        );
+
+        DeploymentLock::set_deploy_deployment_hash(&path, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original.replace("  deployment_hash: null\n", "")
+        );
     }
 
     #[test]
