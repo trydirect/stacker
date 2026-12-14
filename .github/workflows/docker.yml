@@ -138,6 +138,11 @@ jobs:
       - name: Disk before the build
         run: df -h /
 
+      # Formatting needs no compilation, so it runs before the build and fails
+      # the job in seconds instead of after the test suites.
+      - name: Rustfmt
+        run: cargo fmt --all -- --check
+
       - name: Cargo check
         uses: actions-rs/cargo@v1
         with:
@@ -162,25 +167,12 @@ jobs:
         if: success() || failure()
         run: cargo test --test bdd
 
-      - name: Rustfmt
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          profile: minimal
-          override: true
-          components: rustfmt
-          command: fmt
-          args: --all -- --check
-
-      - name: Rustfmt
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          profile: minimal
-          override: true
-          components: clippy
-          command: clippy
-          args: -- -D warnings
+      # `actions-rs/toolchain` only installs a toolchain: it has no `command`
+      # or `args` inputs and ignores them, so the two steps that used to be
+      # here ran nothing and were always green. rustfmt and clippy are already
+      # installed by "Install stable toolchain" above; call them directly.
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       # One invocation, so the four binaries share a single compilation of the
       # workspace instead of four sequential ones. These are the binaries the
