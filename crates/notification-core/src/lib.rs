@@ -299,10 +299,22 @@ mod tests {
 
     #[test]
     fn test_deploy_event_type_is_edge_triggered() {
-        assert_eq!(deploy_event_type("in_progress", "completed"), Some("deploy.succeeded"));
-        assert_eq!(deploy_event_type("in_progress", "complete"), Some("deploy.succeeded"));
-        assert_eq!(deploy_event_type("in_progress", "failed"), Some("deploy.failed"));
-        assert_eq!(deploy_event_type("in_progress", "error"), Some("deploy.failed"));
+        assert_eq!(
+            deploy_event_type("in_progress", "completed"),
+            Some("deploy.succeeded")
+        );
+        assert_eq!(
+            deploy_event_type("in_progress", "complete"),
+            Some("deploy.succeeded")
+        );
+        assert_eq!(
+            deploy_event_type("in_progress", "failed"),
+            Some("deploy.failed")
+        );
+        assert_eq!(
+            deploy_event_type("in_progress", "error"),
+            Some("deploy.failed")
+        );
         // No repeated notification for the same terminal status.
         assert_eq!(deploy_event_type("failed", "failed"), None);
         assert_eq!(deploy_event_type("completed", "completed"), None);
@@ -361,9 +373,17 @@ mod tests {
 
     #[test]
     fn test_validate_secret() {
-        assert!(validate_secret("slack", &serde_json::json!({ "url": "https://x.example/h" })).is_ok());
+        assert!(validate_secret(
+            "slack",
+            &serde_json::json!({ "url": "https://x.example/h" })
+        )
+        .is_ok());
         assert!(validate_secret("slack", &serde_json::json!({ "url": "ftp://x" })).is_err());
-        assert!(validate_secret("telegram", &serde_json::json!({ "botToken": "t", "chatId": "1" })).is_ok());
+        assert!(validate_secret(
+            "telegram",
+            &serde_json::json!({ "botToken": "t", "chatId": "1" })
+        )
+        .is_ok());
         assert!(validate_secret("telegram", &serde_json::json!({ "botToken": "t" })).is_err());
         assert!(validate_secret("email", &serde_json::json!({ "to": "a@b.c" })).is_ok());
         assert!(validate_secret("email", &serde_json::json!({ "to": "nope" })).is_err());
@@ -371,7 +391,14 @@ mod tests {
 
     #[test]
     fn test_build_event_shape() {
-        let event = build_event("deploy.failed", Some(7), "deployment", "42", "checkout", "boom");
+        let event = build_event(
+            "deploy.failed",
+            Some(7),
+            "deployment",
+            "42",
+            "checkout",
+            "boom",
+        );
         assert_eq!(event["eventType"], "deploy.failed");
         assert_eq!(event["projectId"], 7);
         assert_eq!(event["subject"]["kind"], "deployment");

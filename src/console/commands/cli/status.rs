@@ -592,7 +592,7 @@ fn run_remote_status(
         )));
     }
 
-    let config = StackerConfig::from_file(&config_path)?
+    let config = StackerConfig::from_file_env_tolerant(&config_path)?
         .with_resolved_deploy_target(None)
         .map_err(|e| CliError::ConfigValidation(format!("Invalid stacker.yml: {}", e)))?;
 
@@ -625,10 +625,12 @@ fn run_remote_status(
         // last resort: the deploy renames the project to the stacker.yml
         // `name`, so a namesake project on the account can answer with ITS
         // months-old deployment instead of the one just run.
+        // BUGS.md #70: the pin is read raw (no ${VAR} substitution) so a
+        // missing env var can never hide it.
         let ranked = crate::cli::deployment_lock::DeploymentLock::rank_locks(&project_dir, None)?;
-        if let Some((reference, source)) =
-            status_deployment_ref(config.deploy.deployment_hash.as_deref(), &ranked)
-        {
+        let pinned_hash =
+            crate::cli::deployment_lock::DeploymentLock::read_pinned_hash(&project_dir)?;
+        if let Some((reference, source)) = status_deployment_ref(pinned_hash.as_deref(), &ranked) {
             let resolved_hash = match reference {
                 StatusDeploymentRef::Hash(hash) => Some(hash),
                 StatusDeploymentRef::DeploymentId(id) => client
@@ -637,10 +639,16 @@ fn run_remote_status(
                     .map(|info| info.deployment_hash),
             };
             if let Some(deployment_hash) = resolved_hash.as_deref() {
-                eprintln!(
-                    "  \u{2139} resolved deployment {} (from {})",
-                    deployment_hash, source
-                );
+                if let Some(pin) = &pinned_hash {
+                    if let Some(warning) = crate::cli::deployment_context::pin_lock_mismatch_warning(
+                        &project_dir,
+                        None,
+                        pin,
+                    ) {
+                        eprintln!("{}", warning);
+                    }
+                }
+                crate::cli::deployment_context::report_resolved_deployment(deployment_hash, &source);
                 let ctx = StatusContext {
                     server: None,
                     config: Some(&config),

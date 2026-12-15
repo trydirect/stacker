@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::cli::config_parser::{ServerConfig, StackerConfig, MARKETPLACE_ORIGIN_MARKER};
+use crate::cli::config_parser::{
+    config_parse_error, ServerConfig, StackerConfig, MARKETPLACE_ORIGIN_MARKER,
+};
 use crate::cli::error::CliError;
 use crate::cli::install_runner::DeployResult;
 
@@ -755,6 +757,65 @@ impl DeploymentLock {
         })
     }
 
+    /// Path to the `stacker.yml` of a project directory.
+    fn config_path(project_dir: &Path) -> PathBuf {
+        project_dir.join("stacker.yml")
+    }
+
+    /// Parse `stacker.yml` into a raw [`serde_yaml::Value`] — no `${VAR}`
+    /// substitution, no validation. `None` when the file does not exist; an
+    /// error with the path and the cause when it cannot be parsed
+    /// (BUGS.md #70 — a broken file must never fall through to the locks).
+    pub fn read_raw_config(project_dir: &Path) -> Result<Option<serde_yaml::Value>, CliError> {
+        let path = Self::config_path(project_dir);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(CliError::Io)?;
+        let doc = serde_yaml::from_str(&raw).map_err(|err| config_parse_error(&path, err))?;
+        Ok(Some(doc))
+    }
+
+    /// Read `deploy.deployment_hash` (the pin) straight from `stacker.yml`,
+    /// **without** `${VAR}` substitution and without full config validation.
+    ///
+    /// The pin must stay visible even when the shell is missing env vars the
+    /// rest of the config references — otherwise a missing variable hides the
+    /// pin and a stale deployment lock silently wins (BUGS.md #70). A pin
+    /// value containing a `${…}` placeholder is an error: it names no
+    /// deployment.
+    pub fn read_pinned_hash(project_dir: &Path) -> Result<Option<String>, CliError> {
+        let Some(doc) = Self::read_raw_config(project_dir)? else {
+            return Ok(None);
+        };
+        let path = Self::config_path(project_dir);
+        let Some(value) = doc
+            .get("deploy")
+            .and_then(|deploy| deploy.get("deployment_hash"))
+        else {
+            return Ok(None);
+        };
+        let hash = value.as_str().ok_or_else(|| {
+            CliError::ConfigValidation(format!(
+                "deploy.deployment_hash in {} must be a string",
+                path.display()
+            ))
+        })?;
+        let hash = hash.trim();
+        if hash.is_empty() {
+            return Ok(None);
+        }
+        if hash.contains("${") {
+            return Err(CliError::ConfigValidation(format!(
+                "deploy.deployment_hash in {} must be a literal deployment hash, not a variable \
+                 placeholder: '{}'",
+                path.display(),
+                hash
+            )));
+        }
+        Ok(Some(hash.to_string()))
+    }
+
     /// Persist this lock's server details into `deploy.server` in stacker.yml,
     /// preserving all unrelated content. Value-based equivalent of
     /// `apply_to_config` + `write_config`, used by `--lock` and `config
@@ -1067,6 +1128,61 @@ mod tests {
         let doc: serde_yaml::Value =
             serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(doc["deploy"].get("deployment_hash").is_none());
+    }
+
+    // BUGS.md #70: the pin must be readable without the env vars the rest of
+    // the config references — a missing var used to hide the pin and hand the
+    // command a stale lock instead.
+    #[test]
+    fn read_pinned_hash_ignores_env_placeholders_in_the_rest_of_the_config() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("stacker.yml"),
+            "name: demo\napp:\n  environment:\n    TOKEN: ${MISSING_VAR}\ndeploy:\n  target: server\n  deployment_hash: deployment_abc\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            DeploymentLock::read_pinned_hash(tmp.path()).unwrap(),
+            Some("deployment_abc".to_string())
+        );
+    }
+
+    #[test]
+    fn read_pinned_hash_rejects_a_placeholder_pin() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("stacker.yml"),
+            "name: demo\ndeploy:\n  deployment_hash: ${DEPLOYMENT_HASH}\n",
+        )
+        .unwrap();
+
+        let err = DeploymentLock::read_pinned_hash(tmp.path()).unwrap_err();
+        let msg = format!("{}", err);
+        assert!(msg.contains("literal deployment hash"), "got: {msg}");
+    }
+
+    #[test]
+    fn read_pinned_hash_reports_a_broken_file_with_path_and_cause() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("stacker.yml"),
+            "deploy:\n  target: [unclosed\n",
+        )
+        .unwrap();
+
+        let err = DeploymentLock::read_pinned_hash(tmp.path()).unwrap_err();
+        let msg = format!("{}", err);
+        assert!(msg.contains("stacker.yml"), "got: {msg}");
+        assert!(msg.contains("could not be parsed"), "got: {msg}");
+    }
+
+    #[test]
+    fn read_pinned_hash_is_none_without_a_file_or_a_pin() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(DeploymentLock::read_pinned_hash(tmp.path()).unwrap(), None);
+        std::fs::write(tmp.path().join("stacker.yml"), "name: demo\n").unwrap();
+        assert_eq!(DeploymentLock::read_pinned_hash(tmp.path()).unwrap(), None);
     }
 
     #[test]

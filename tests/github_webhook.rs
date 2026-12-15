@@ -200,13 +200,12 @@ async fn installation_event_is_recorded() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
 
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM github_installation WHERE installation_id = $1",
-    )
-    .bind(installation_id as i64)
-    .fetch_one(&app.db_pool)
-    .await
-    .expect("count installations");
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM github_installation WHERE installation_id = $1")
+            .bind(installation_id as i64)
+            .fetch_one(&app.db_pool)
+            .await
+            .expect("count installations");
     assert_eq!(count, 1);
 }
 
@@ -355,16 +354,14 @@ async fn matched_push_redeploys_onto_saved_server() {
 
     let project_id = common::create_test_project(&app.db_pool, common::USER_A_ID).await;
     // The deploy pipeline reads ProjectForm{custom} from project.metadata.
-    sqlx::query(
-        "UPDATE project SET metadata = $1 WHERE id = $2",
-    )
-    .bind(serde_json::json!({
-        "custom": { "web": [], "custom_stack_code": "test-stack" }
-    }))
-    .bind(project_id)
-    .execute(&app.db_pool)
-    .await
-    .expect("set project metadata");
+    sqlx::query("UPDATE project SET metadata = $1 WHERE id = $2")
+        .bind(serde_json::json!({
+            "custom": { "web": [], "custom_stack_code": "test-stack" }
+        }))
+        .bind(project_id)
+        .execute(&app.db_pool)
+        .await
+        .expect("set project metadata");
 
     // A previously deployed project: it has a saved server row and an app.
     common::create_test_server(&app.db_pool, common::USER_A_ID, project_id, "active", None).await;

@@ -73,8 +73,10 @@ impl NotifyCommand {
                 secret,
                 events,
             } => {
-                let secret_value: serde_json::Value = serde_json::from_str(secret)
-                    .map_err(|e| CliError::ConfigValidation(format!("--secret must be JSON: {}", e)))?;
+                let secret_value: serde_json::Value =
+                    serde_json::from_str(secret).map_err(|e| {
+                        CliError::ConfigValidation(format!("--secret must be JSON: {}", e))
+                    })?;
                 let mut body = serde_json::json!({
                     "name": name,
                     "channelType": channel_type,
@@ -133,7 +135,9 @@ impl CallableTrait for NotifyCommand {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|e| CliError::ConfigValidation(format!("Failed to initialize runtime: {}", e)))?;
+            .map_err(|e| {
+                CliError::ConfigValidation(format!("Failed to initialize runtime: {}", e))
+            })?;
         rt.block_on(self.run())
     }
 }

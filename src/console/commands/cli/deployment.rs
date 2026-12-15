@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::cli::config_parser::StackerConfig;
 use crate::cli::credentials::CredentialsManager;
 use crate::cli::deployment_context::resolve_deploy_placement;
@@ -292,6 +294,7 @@ fn print_events(feed: &DeploymentEventFeed, json: bool) -> Result<(), CliError> 
 }
 
 pub(crate) async fn fetch_remote_deployment_plan(
+    project_dir: &Path,
     config: &StackerConfig,
     base_url: &str,
     client: &StackerClient,
@@ -302,7 +305,8 @@ pub(crate) async fn fetch_remote_deployment_plan(
     expected_fingerprint: Option<&str>,
 ) -> Result<DeployPlan, CliError> {
     let deployment_hash =
-        resolve_deployment_hash(config, base_url, client, requested_hash, true).await?;
+        resolve_deployment_hash(project_dir, config, base_url, client, requested_hash, true)
+            .await?;
     client
         .get_deployment_plan_by_hash(
             &deployment_hash,
@@ -324,7 +328,18 @@ pub(crate) async fn fetch_remote_deployment_plan(
         })
 }
 
+/// Resolve the deployment hash for `deployment state|events` and the
+/// plan/rollback fetches.
+///
+/// Order: explicit `--deployment`, then — when `pinned` — the
+/// `deploy.deployment_hash` read raw from stacker.yml (no `${VAR}`
+/// substitution; BUGS.md #70), then the newest deployment of the project on
+/// the API. Deployment locks are deliberately not consulted here; `--pinned`
+/// without a pin falls back to the newest deployment (documented in
+/// docs/DEPLOYMENT_LIFECYCLE.md). Every implicit choice prints what was
+/// resolved and from where.
 async fn resolve_deployment_hash(
+    project_dir: &Path,
     config: &StackerConfig,
     base_url: &str,
     client: &StackerClient,
@@ -340,16 +355,22 @@ async fn resolve_deployment_hash(
     }
 
     if pinned {
-        if let Some(hash) = config
-            .deploy
-            .deployment_hash
-            .as_ref()
-            .map(|hash| hash.trim())
-            .filter(|hash| !hash.is_empty())
-            .map(ToOwned::to_owned)
-        {
+        if let Some(hash) = DeploymentLock::read_pinned_hash(project_dir)? {
+            if let Some(warning) =
+                crate::cli::deployment_context::pin_lock_mismatch_warning(project_dir, None, &hash)
+            {
+                eprintln!("{}", warning);
+            }
+            crate::cli::deployment_context::report_resolved_deployment(
+                &hash,
+                "stacker.yml deploy.deployment_hash",
+            );
             return Ok(hash);
         }
+        eprintln!(
+            "warning: --pinned given but stacker.yml has no deploy.deployment_hash — using the \
+             newest deployment of the project"
+        );
     }
 
     let project_name = resolve_project_name(config);
@@ -361,7 +382,7 @@ async fn resolve_deployment_hash(
     })?;
 
     let latest = client.get_deployment_status_by_project(project.id).await?;
-    latest
+    let hash = latest
         .map(|deployment| deployment.deployment_hash)
         .ok_or_else(|| CliError::DeployFailed {
             target: deploy_target,
@@ -369,7 +390,12 @@ async fn resolve_deployment_hash(
                 "No deployments found for project '{}' on {}",
                 project_name, base_url
             ),
-        })
+        })?;
+    crate::cli::deployment_context::report_resolved_deployment(
+        &hash,
+        "API: newest deployment of project",
+    );
+    Ok(hash)
 }
 
 fn run_remote_deployment_state(
@@ -386,7 +412,7 @@ fn run_remote_deployment_state(
         )));
     }
 
-    let config = StackerConfig::from_file(&config_path)?
+    let config = StackerConfig::from_file_env_tolerant(&config_path)?
         .with_resolved_deploy_target(None)
         .map_err(|e| CliError::ConfigValidation(format!("Invalid stacker.yml: {}", e)))?;
     let deploy_target = config.deploy.target;
@@ -405,8 +431,15 @@ fn run_remote_deployment_state(
 
     rt.block_on(async {
         let client = StackerClient::new(&base_url, &creds.access_token);
-        let deployment_hash =
-            resolve_deployment_hash(&config, &base_url, &client, requested_hash, pinned).await?;
+        let deployment_hash = resolve_deployment_hash(
+            &project_dir,
+            &config,
+            &base_url,
+            &client,
+            requested_hash,
+            pinned,
+        )
+        .await?;
         let state = client
             .get_deployment_state_by_hash(&deployment_hash)
             .await?
@@ -457,7 +490,7 @@ fn run_remote_deployment_events(
         )));
     }
 
-    let config = StackerConfig::from_file(&config_path)?
+    let config = StackerConfig::from_file_env_tolerant(&config_path)?
         .with_resolved_deploy_target(None)
         .map_err(|e| CliError::ConfigValidation(format!("Invalid stacker.yml: {}", e)))?;
     let deploy_target = config.deploy.target;
@@ -476,8 +509,15 @@ fn run_remote_deployment_events(
 
     rt.block_on(async {
         let client = StackerClient::new(&base_url, &creds.access_token);
-        let deployment_hash =
-            resolve_deployment_hash(&config, &base_url, &client, requested_hash, pinned).await?;
+        let deployment_hash = resolve_deployment_hash(
+            &project_dir,
+            &config,
+            &base_url,
+            &client,
+            requested_hash,
+            pinned,
+        )
+        .await?;
         let events = client
             .get_deployment_events_by_hash(&deployment_hash)
             .await?
@@ -532,6 +572,7 @@ pub(crate) fn run_remote_deployment_plan(
     rt.block_on(async {
         let client = StackerClient::new(&base_url, &creds.access_token);
         let plan = fetch_remote_deployment_plan(
+            &project_dir,
             &config,
             &base_url,
             &client,
@@ -612,7 +653,7 @@ impl CallableTrait for DeploymentRollbackCommand {
             )));
         }
 
-        let config = StackerConfig::from_file(&config_path)?
+        let config = StackerConfig::from_file_env_tolerant(&config_path)?
             .with_resolved_deploy_target(None)
             .map_err(|e| CliError::ConfigValidation(format!("Invalid stacker.yml: {}", e)))?;
         let project_name = resolve_project_name(&config);
@@ -633,6 +674,7 @@ impl CallableTrait for DeploymentRollbackCommand {
         rt.block_on(async {
             let client = StackerClient::new(&base_url, &creds.access_token);
             let plan = fetch_remote_deployment_plan(
+                &project_dir,
                 &config,
                 &base_url,
                 &client,
