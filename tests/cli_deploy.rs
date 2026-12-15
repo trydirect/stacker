@@ -241,3 +241,70 @@ fn test_deploy_invalid_target_fails() {
         .assert()
         .failure();
 }
+
+/// `deploy --dry-run` to a server target previews without a login: nothing
+/// in the server dry-run path calls the Stacker API (`ServerDeploy::deploy`
+/// returns the preview before it loads credentials). The host ends in
+/// `.local`, which `is_private_host` classifies as intranet, so the SSH
+/// pre-check is skipped and no network is touched.
+#[test]
+fn test_deploy_server_dry_run_does_not_require_login() {
+    let dir = TempDir::new().unwrap();
+    let empty_config_home = TempDir::new().unwrap();
+    let config = r#"
+name: server-dry-run
+version: "1.0"
+app:
+  type: custom
+  image: nginx:alpine
+deploy:
+  target: server
+  server:
+    host: dry-run-box.local
+    user: root
+"#;
+    fs::write(dir.path().join("stacker.yml"), config).unwrap();
+
+    stacker_cmd()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", empty_config_home.path())
+        .env("HOME", empty_config_home.path())
+        .env_remove("STACKER_TOKEN")
+        .args(["deploy", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Login required").not())
+        .stderr(predicate::str::contains("previewed successfully (dry-run)"));
+}
+
+/// The cloud dry run still needs a login: it selects remote cloud
+/// credentials and plans through the Stacker API.
+#[test]
+fn test_deploy_cloud_dry_run_still_requires_login() {
+    let dir = TempDir::new().unwrap();
+    let empty_config_home = TempDir::new().unwrap();
+    let config = r#"
+name: cloud-dry-run
+version: "1.0"
+app:
+  type: custom
+  image: nginx:alpine
+deploy:
+  target: cloud
+  cloud:
+    provider: hetzner
+    region: fsn1
+    size: cpx22
+"#;
+    fs::write(dir.path().join("stacker.yml"), config).unwrap();
+
+    stacker_cmd()
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", empty_config_home.path())
+        .env("HOME", empty_config_home.path())
+        .env_remove("STACKER_TOKEN")
+        .args(["deploy", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Login required for cloud deploy"));
+}

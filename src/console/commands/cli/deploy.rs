@@ -2465,10 +2465,14 @@ fn build_troubleshoot_error_log(project_dir: &Path, reason: &str) -> String {
 }
 
 fn print_ai_deploy_help(project_dir: &Path, config_file: Option<&str>, err: &CliError) {
-    let reason = match err {
-        CliError::DeployFailed { reason, .. } => reason,
+    let reason: String = match err {
+        CliError::DeployFailed { reason, .. } => reason.clone(),
+        // Transport errors were `DeployFailed` before the dedicated variant
+        // existed; keep offering the same troubleshooting help for them.
+        CliError::StackerUnreachable { .. } => err.to_string(),
         _ => return,
     };
+    let reason = reason.as_str();
 
     eprintln!("\nTroubleshooting help:");
 
@@ -4008,7 +4012,21 @@ fn run_deploy_steps_inner<S: CredentialStore>(
         } else {
             "server deploy"
         };
-        Some(cred_manager.require_valid_token(purpose)?)
+        if dry_run && deploy_target == DeployTarget::Server {
+            // A server dry run never talks to the Stacker API: the SSH
+            // pre-check below is local, and `ServerDeploy::deploy` returns
+            // its preview before it loads credentials. So login is optional
+            // here — use a valid token when there is one, continue without
+            // it otherwise. Cloud dry runs still require login: step 3b and
+            // the cloud plan call the API.
+            match cred_manager.require_valid_token(purpose) {
+                Ok(creds) => Some(creds),
+                Err(CliError::LoginRequired { .. }) | Err(CliError::TokenExpired) => None,
+                Err(other) => return Err(other),
+            }
+        } else {
+            Some(cred_manager.require_valid_token(purpose)?)
+        }
     } else {
         None
     };
@@ -4555,6 +4573,15 @@ fn run_deploy_steps_inner<S: CredentialStore>(
                         let chained = match err {
                             CliError::DeployFailed { target, reason } => CliError::DeployFailed {
                                 target,
+                                reason: format!("{}\n\n{}", reason, rejection_text),
+                            },
+                            CliError::StackerUnreachable {
+                                target,
+                                base_url,
+                                reason,
+                            } => CliError::StackerUnreachable {
+                                target,
+                                base_url,
                                 reason: format!("{}\n\n{}", reason, rejection_text),
                             },
                             other => CliError::DeployFailed {
@@ -7646,7 +7673,8 @@ deploy:\n  target: server\n  server:\n    host: ${EXISTING_SERVER_HOST}\n    use
         );
 
         match result {
-            Err(CliError::DeployFailed { target, .. }) => {
+            Err(CliError::DeployFailed { target, .. })
+            | Err(CliError::StackerUnreachable { target, .. }) => {
                 assert_eq!(
                     target,
                     DeployTarget::Cloud,
