@@ -517,6 +517,22 @@ pub struct DeployPipeApiRequest {
 // StackerClient — HTTP client for the Stacker server
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+/// Map a transport-level HTTP error (no response came back) to
+/// `CliError::StackerUnreachable`. Used for every `send()` failure in this
+/// client so commands that deploy nothing (agent, secrets, marketplace, ...)
+/// do not report "Deployment to <target> failed".
+fn stacker_unreachable(
+    target: DeployTarget,
+    base_url: &str,
+    cause: impl std::fmt::Display,
+) -> CliError {
+    CliError::StackerUnreachable {
+        target,
+        base_url: base_url.to_string(),
+        reason: cause.to_string(),
+    }
+}
+
 pub struct StackerClient {
     base_url: String,
     token: String,
@@ -567,10 +583,10 @@ impl StackerClient {
                 request = request.json(payload);
             }
 
-            let resp = request.send().await.map_err(|e| CliError::DeployFailed {
-                target: self.target.clone(),
-                reason: format!("Stacker server unreachable: {}", e),
-            })?;
+            let resp = request
+                .send()
+                .await
+                .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
             if resp.status().is_success() {
                 return Ok(resp);
@@ -601,9 +617,8 @@ impl StackerClient {
             request = request.json(payload);
         }
 
-        request.send().await.map_err(|e| CliError::DeployFailed {
-            target: self.target.clone(),
-            reason: format!("Stacker server {} failed: {}", action_label, e),
+        request.send().await.map_err(|e| {
+            stacker_unreachable(self.target, &self.base_url, format!("{action_label}: {e}"))
         })
     }
 
@@ -624,9 +639,8 @@ impl StackerClient {
         if let Some(payload) = body {
             request = request.json(payload);
         }
-        request.send().await.map_err(|e| CliError::DeployFailed {
-            target: self.target.clone(),
-            reason: format!("Stacker server failed: notify request: {}", e),
+        request.send().await.map_err(|e| {
+            stacker_unreachable(self.target, &self.base_url, format!("notify request: {e}"))
         })
     }
 
@@ -677,9 +691,8 @@ impl StackerClient {
         if let Some(payload) = body {
             request = request.json(payload);
         }
-        request.send().await.map_err(|e| CliError::DeployFailed {
-            target: self.target.clone(),
-            reason: format!("Stacker server failed: backup request: {}", e),
+        request.send().await.map_err(|e| {
+            stacker_unreachable(self.target, &self.base_url, format!("backup request: {e}"))
         })
     }
 
@@ -743,9 +756,12 @@ impl StackerClient {
             })
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    base_url.trim_end_matches('/'),
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -1002,9 +1018,12 @@ impl StackerClient {
             req = req.query(&[("limit", limit)]);
         }
 
-        let resp = req.send().await.map_err(|e| CliError::DeployFailed {
-            target: crate::cli::config_parser::DeployTarget::Cloud,
-            reason: format!("Stacker server unreachable: {}", e),
+        let resp = req.send().await.map_err(|e| {
+            stacker_unreachable(
+                crate::cli::config_parser::DeployTarget::Cloud,
+                &self.base_url,
+                &e,
+            )
         })?;
 
         if !resp.status().is_success() {
@@ -1181,9 +1200,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -1232,9 +1254,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if resp.status().as_u16() == 404 {
@@ -1331,9 +1356,12 @@ impl StackerClient {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -1404,9 +1432,12 @@ impl StackerClient {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -1441,10 +1472,7 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: self.target.clone(),
-                reason: format!("Stacker server unreachable: {}", e),
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -1779,9 +1807,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -1820,10 +1851,7 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: self.target.clone(),
-                reason: format!("Stacker server unreachable: {}", e),
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -1877,10 +1905,7 @@ impl StackerClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: self.target,
-                reason: format!("Stacker server unreachable: {}", e),
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -1922,10 +1947,7 @@ impl StackerClient {
             .json(request)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: self.target,
-                reason: format!("Stacker server unreachable: {}", e),
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -1974,9 +1996,12 @@ impl StackerClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -2050,9 +2075,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -2091,9 +2119,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if resp.status().as_u16() == 404 {
@@ -2184,9 +2215,7 @@ impl StackerClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| {
-                CliError::MarketplaceFailed(format!("Stacker server unreachable: {}", e))
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -2312,9 +2341,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if resp.status().as_u16() == 404 {
@@ -2359,10 +2391,7 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: self.target.clone(),
-                reason: format!("Stacker server unreachable: {}", e),
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if resp.status().as_u16() == 404 {
             return Ok(None);
@@ -2405,10 +2434,7 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: self.target.clone(),
-                reason: format!("Stacker server unreachable: {}", e),
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if resp.status().as_u16() == 404 {
             return Ok(None);
@@ -2477,10 +2503,7 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: self.target.clone(),
-                reason: format!("Stacker server unreachable: {}", e),
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if resp.status().as_u16() == 404 {
             return Ok(None);
@@ -2527,10 +2550,7 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: self.target.clone(),
-                reason: format!("Stacker server unreachable: {}", e),
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if resp.status().as_u16() == 404 {
             return Ok(None);
@@ -2573,9 +2593,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if resp.status().as_u16() == 404 {
@@ -2626,9 +2649,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -2690,9 +2716,7 @@ impl StackerClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| {
-                CliError::ConfigValidation(format!("Stacker server unreachable: {}", e))
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -2735,9 +2759,12 @@ impl StackerClient {
             .json(request)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -2787,9 +2814,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if resp.status().as_u16() == 404 {
@@ -2888,9 +2918,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if resp.status().as_u16() == 404 {
@@ -2943,9 +2976,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -2978,9 +3014,12 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| CliError::DeployFailed {
-                target: crate::cli::config_parser::DeployTarget::Cloud,
-                reason: format!("Stacker server unreachable: {}", e),
+            .map_err(|e| {
+                stacker_unreachable(
+                    crate::cli::config_parser::DeployTarget::Cloud,
+                    &self.base_url,
+                    &e,
+                )
             })?;
 
         if !resp.status().is_success() {
@@ -3619,9 +3658,7 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| {
-                CliError::MarketplaceFailed(format!("Stacker server unreachable: {}", e))
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -3656,9 +3693,7 @@ impl StackerClient {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| {
-                CliError::MarketplaceFailed(format!("Stacker server unreachable: {}", e))
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -3731,9 +3766,7 @@ impl StackerClient {
             }))
             .send()
             .await
-            .map_err(|e| {
-                CliError::MarketplaceFailed(format!("Stacker server unreachable: {}", e))
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -3766,9 +3799,7 @@ impl StackerClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| {
-                CliError::MarketplaceFailed(format!("Stacker server unreachable: {}", e))
-            })?;
+            .map_err(|e| stacker_unreachable(self.target, &self.base_url, &e))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
