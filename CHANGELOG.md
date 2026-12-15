@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed — stacker-plan 0.3.0 (breaking): `Detection` is `#[non_exhaustive]`
+
+- `Detection` gains a public field (`has_requirements_dir`) and is now
+  `#[non_exhaustive]`: build it with `detect()`, not a struct literal. Reading
+  its fields is unchanged. Future facts are no longer breaking changes.
+
+### Fixed — stacker-plan 0.3.0: generated Dockerfiles build with the classic builder
+
+- A Python plan with a `requirements.txt` no longer emits
+  `COPY requirement[s] requirements/`. When the repository had no
+  `requirements/` directory, BuildKit skipped the empty glob, but the classic
+  builder (`DOCKER_BUILDKIT=0`, the fallback of some compose setups) failed
+  with `COPY failed: no source files were specified`. The plan now emits
+  `COPY requirements/ requirements/` only when detection sees the directory
+  (it has entries, or `requirements.txt` includes a file from it with
+  `-r`/`-c`), via the new `Detection::has_requirements_dir`.
+- The remaining optional-glob `COPY` lines are kept: each names a file
+  detection guarantees (`package.json` for node, `uv.lock`/`poetry.lock`
+  for uv/poetry, `requirements.txt` for pip), and the classic builder
+  accepts a multi-source `COPY` when one source matches.
+- New ignored test `generated_dockerfiles_build_with_the_classic_builder`
+  builds every generated plan with `DOCKER_BUILDKIT=0`.
+
 ### Fixed — the status panel's .env no longer ships the build box's identity
 
 - The bake cleans the status panel (a platform service in its own Compose
