@@ -3514,3 +3514,105 @@ lost - a `deploy.server` change rewrites `deploy:`.
 
 Verify: put comments in `app:` of a stacker.yml, run `stacker deployment use
 <hash>` and `--clear`; `git diff` shows one line each time.
+
+## 70. ✅ FIXED - a missing `${VAR}` hides `deploy.deployment_hash`, and a stale deployment lock silently wins (found 2026-12-14)
+
+With `deploy.deployment_hash` pinned in `stacker.yml`, some commands resolved
+the pinned deployment while others resolved a days-older deployment from
+`.stacker/deployment-*.lock` and then failed on its dead agent.
+`--deployment <hash>` always worked.
+
+### Root cause: deployment choice silently swallowed the config parse
+
+`resolve_remote_hash_inner` (`src/cli/deployment_context.rs`) loaded
+`stacker.yml` through the full `${VAR}`-substituting parse
+(`StackerConfig::from_file`) and discarded every failure with `.ok()`. A
+shell missing any one of the env vars the config references makes that parse
+fail with `EnvVarNotFound`; the pin became invisible and the resolution fell
+through to the deployment locks — no error, no warning. Which deployment a
+command used therefore depended on the shell environment, not on the project
+state. The same `${VAR}`-first read fed `deployment state|events` and
+`status` (there it failed loudly instead, so the same project answered
+differently per command).
+
+### ✅ Fixed (2026-12-14) - PR #455 (`fix/deployment-resolution-pin-lock`)
+
+- The pin is read from the raw YAML with no `${VAR}` substitution
+  (`DeploymentLock::read_pinned_hash`), by `resolve_remote_hash_inner`,
+  `status`, `deployment state|events|plan|rollback --pinned` and `explain`;
+  a pin value containing `${…}` is rejected with a clear message.
+- A `stacker.yml` that cannot be parsed is an error naming the file and the
+  cause — never a silent fallthrough to the locks.
+- When the pin wins over the lock the command would otherwise have used, one
+  line names both: `warning: stacker.yml pins <pin>, but
+  .stacker/deployment-<target>.lock points to <hash> — using the pin`.
+- Every implicit choice prints `resolved deployment <hash> (from …)` on
+  stderr — `deployment state/events`, `secrets push` and `resolve` included.
+- `deployment state|events|plan|rollback --pinned` without a pin keeps its
+  documented newest-deployment fallback, now with a warning
+  (`warning: --pinned given but stacker.yml has no deploy.deployment_hash —
+  using the newest deployment of the project`). Locks join that chain in a
+  later, separate change.
+
+Wording fix while here: PR #375 said "the pin in `stacker.yml` is never
+rewritten — pinning is the user's act". Not true of the re-register flow of
+`stacker agent install`, which persists the hash
+(`src/console/commands/cli/agent.rs:3751`). Behavior unchanged; the docs now
+say so (`docs/DEPLOYMENT_LIFECYCLE.md`, `docs/STACKER_YML_REFERENCE.md`).
+
+Tests: `tests/cli_deployment_resolution.rs` — matrix (a)-(e) for
+`agent logs`, `agent restart`, `deployment state --pinned` and `status`;
+(c) is the lock for `agent logs`, `agent restart` and `status`, and for
+`deployment state` it asserts the newest-deployment fallback plus its
+warning. Plus unit tests on `read_pinned_hash` and the pin-vs-lock warning.
+
+## 71. ✅ FIXED - an unreachable Stacker API is reported as "Deployment to cloud failed" (found 2026-12-15)
+
+With the Stacker API unreachable, `stacker agent status --deployment <hash>`
+printed `Error: Deployment to cloud failed: Stacker server unreachable: error
+sending request for url (...)`. Nothing was being deployed.
+
+### Root cause: every transport error was a `DeployFailed`
+
+`StackerClient` (`src/cli/stacker_client.rs`) mapped every `send()` failure to
+`CliError::DeployFailed { target, reason: "Stacker server unreachable: ..." }`,
+and `DeployFailed` renders as `Deployment to {target} failed: {reason}`
+(`src/cli/error.rs`). The same client serves `agent`, `secrets`,
+`marketplace`, `status` and other commands that deploy nothing.
+
+### ✅ Fixed (2026-12-15) - PR #459 (`fix/cli-unreachable-error-and-server-dry-run`)
+
+- New `CliError::StackerUnreachable { target, base_url, reason }`:
+  `Stacker server unreachable (<base url>): <cause>. Check your network, or
+  the Stacker API URL set by stacker login --server-url / STACKER_URL.`
+- All 36 transport-error sites in `stacker_client.rs` use it (they were
+  `DeployFailed`, `MarketplaceFailed` and `ConfigValidation`).
+- Behaviour kept for the code that matched `DeployFailed`: AI troubleshooting
+  help after a failed deploy, `on_failure` hook-rejection chaining, and the
+  remote-secrets error remap. Exit code unchanged (1).
+
+Tests: `tests/cli_stacker_unreachable.rs` (real binary against a closed
+port), unit tests in `src/cli/error.rs` and `secrets.rs`.
+
+## 72. ✅ FIXED - `stacker deploy --dry-run` demands a login for a server target (found 2026-12-15)
+
+`stacker deploy --dry-run` with `deploy.target: server` and no login failed
+with `Login required for server deploy. Run: stacker login`.
+
+### Root cause: the login gate ignored `--dry-run`
+
+`run_deploy` (`src/console/commands/cli/deploy.rs`, step 3) required a valid
+token for any cloud/server run that included `validate` or `deploy`. The
+server dry run never calls the Stacker API: the SSH pre-check is local, and
+`ServerDeploy::deploy` (`src/cli/install_runner.rs`) returns the preview
+before it loads credentials.
+
+### ✅ Fixed (2026-12-15) - PR #459 (`fix/cli-unreachable-error-and-server-dry-run`)
+
+On `--dry-run` with a server target, login is optional: a valid token is still
+loaded when present, a missing or expired one is skipped, and any other
+credential error still fails. Cloud dry runs still require login (they select
+remote cloud credentials and plan through the API).
+
+Tests: `tests/cli_deploy.rs` - server dry run without login succeeds; cloud
+dry run without login still asks for it.

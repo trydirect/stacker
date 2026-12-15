@@ -2465,10 +2465,14 @@ fn build_troubleshoot_error_log(project_dir: &Path, reason: &str) -> String {
 }
 
 fn print_ai_deploy_help(project_dir: &Path, config_file: Option<&str>, err: &CliError) {
-    let reason = match err {
-        CliError::DeployFailed { reason, .. } => reason,
+    let reason: String = match err {
+        CliError::DeployFailed { reason, .. } => reason.clone(),
+        // Transport errors were `DeployFailed` before the dedicated variant
+        // existed; keep offering the same troubleshooting help for them.
+        CliError::StackerUnreachable { .. } => err.to_string(),
         _ => return,
     };
+    let reason = reason.as_str();
 
     eprintln!("\nTroubleshooting help:");
 
@@ -4008,7 +4012,21 @@ fn run_deploy_steps_inner<S: CredentialStore>(
         } else {
             "server deploy"
         };
-        Some(cred_manager.require_valid_token(purpose)?)
+        if dry_run && deploy_target == DeployTarget::Server {
+            // A server dry run never talks to the Stacker API: the SSH
+            // pre-check below is local, and `ServerDeploy::deploy` returns
+            // its preview before it loads credentials. So login is optional
+            // here — use a valid token when there is one, continue without
+            // it otherwise. Cloud dry runs still require login: step 3b and
+            // the cloud plan call the API.
+            match cred_manager.require_valid_token(purpose) {
+                Ok(creds) => Some(creds),
+                Err(CliError::LoginRequired { .. }) | Err(CliError::TokenExpired) => None,
+                Err(other) => return Err(other),
+            }
+        } else {
+            Some(cred_manager.require_valid_token(purpose)?)
+        }
     } else {
         None
     };
@@ -4557,6 +4575,15 @@ fn run_deploy_steps_inner<S: CredentialStore>(
                                 target,
                                 reason: format!("{}\n\n{}", reason, rejection_text),
                             },
+                            CliError::StackerUnreachable {
+                                target,
+                                base_url,
+                                reason,
+                            } => CliError::StackerUnreachable {
+                                target,
+                                base_url,
+                                reason: format!("{}\n\n{}", reason, rejection_text),
+                            },
                             other => CliError::DeployFailed {
                                 target: crate::cli::config_parser::DeployTarget::Local,
                                 reason: format!("{}\n\n{}", other, rejection_text),
@@ -4601,6 +4628,7 @@ impl CallableTrait for DeployCommand {
                 let base_url =
                     crate::console::commands::cli::status::resolve_stacker_base_url(&ctx.creds);
                 crate::console::commands::cli::deployment::fetch_remote_deployment_plan(
+                    &project_dir,
                     &config,
                     &base_url,
                     &ctx.client,
@@ -7096,7 +7124,10 @@ services:
         // 47634: a unique high host port — the port-conflict pre-check probes
         // real sockets, so parallel tests must not share the port.
         let config = "name: test-app\napp:\n  type: static\n  path: .\n  image: nginx:latest\n  ports:\n  - '47634:80'\nhooks:\n  pre_build: hook.sh\n";
-        let files = [("stacker.yml", config), ("hook.sh", "#!/bin/sh\necho pre\n")];
+        let files = [
+            ("stacker.yml", config),
+            ("hook.sh", "#!/bin/sh\necho pre\n"),
+        ];
 
         // Positive control: without --dry-run the pre-build hook DOES run, so
         // the dry-run assertion below is meaningful and not vacuous.
@@ -7237,7 +7268,7 @@ services:
             HookPolicy::default(),
             StepSelection::from_cli(Some("deploy"), None).unwrap(),
         );
-        let err = result.err().expect("deploy without artifacts must fail");
+        let err = result.expect_err("deploy without artifacts must fail");
         assert!(
             err.to_string().contains("--only generate"),
             "error should point at the generate step: {err}"
@@ -7642,7 +7673,8 @@ deploy:\n  target: server\n  server:\n    host: ${EXISTING_SERVER_HOST}\n    use
         );
 
         match result {
-            Err(CliError::DeployFailed { target, .. }) => {
+            Err(CliError::DeployFailed { target, .. })
+            | Err(CliError::StackerUnreachable { target, .. }) => {
                 assert_eq!(
                     target,
                     DeployTarget::Cloud,

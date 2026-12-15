@@ -20,7 +20,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// them nothing is written at all.
 ///
 /// Run the clone's exact call chain so the test fails if the wiring drifts.
-
 fn npm_credentials_path(server_id: i32) -> String {
     format!(
         "/v1/secret/debug/status_panel/hosts/{}/npm_credentials",

@@ -18,6 +18,13 @@
 //! Agent-mediated commands use [`resolve_agent_deployment_hash`], which never
 //! gates on a local placement — a pinned `deploy.deployment_hash` stays
 //! reachable even when the active target is `local`.
+//!
+//! The pinned `deploy.deployment_hash` is read from the raw `stacker.yml`
+//! (no `${VAR}` substitution) so a missing env var can never hide it; a
+//! `stacker.yml` that cannot be parsed is an error with the path and the
+//! cause, never a silent fallthrough to the locks (BUGS.md #70). When the
+//! pin wins over a lock that names a different deployment, that is said out
+//! loud.
 
 use std::path::Path;
 
@@ -380,11 +387,49 @@ deployment you mean.",
     ))
 }
 
+/// Warning for BUGS.md #70: `Some(message)` when the pin wins over the lock
+/// the command would otherwise have used and that lock names a different
+/// deployment. The two local facts disagree — a silent choice between them is
+/// what sent commands to a deployment nobody serves.
+pub(crate) fn pin_lock_mismatch_warning(
+    project_dir: &Path,
+    preferred_target: Option<&str>,
+    pin: &str,
+) -> Option<String> {
+    let chosen = choose_lock(project_dir, preferred_target).ok()??;
+    // Locks from before #55 carry only a deployment id — nothing to compare
+    // without the API.
+    let lock_hash = chosen
+        .lock
+        .deployment_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|hash| !hash.is_empty())?;
+    if lock_hash == pin.trim() {
+        return None;
+    }
+    Some(format!(
+        "warning: stacker.yml pins {}, but .stacker/{} points to {} — using the pin",
+        pin.trim(),
+        chosen.source_file,
+        lock_hash
+    ))
+}
+
+/// The one line every implicit resolution prints (BUGS.md #55): what was
+/// resolved and where it came from. Shared so `status`, `deployment
+/// state/events`, `secrets push` and `resolve` print it identically.
+pub(crate) fn report_resolved_deployment(hash: &str, source: &str) {
+    eprintln!("  \u{2139} resolved deployment {} (from {})", hash, source);
+}
+
 /// Resolve the deployment hash for a remote deployment.
 ///
 /// Chain:
 /// 1. `stacker.yml` `deploy.deployment_hash` (pinned by `stacker deployment
-///    use` / `stacker agent install`).
+///    use` / `stacker agent install`), read from the raw YAML with no
+///    `${VAR}` substitution (BUGS.md #70); a file that cannot be parsed is an
+///    error, and a lock naming a different deployment draws a warning.
 /// 2. Deployment lock → recorded `deployment_hash`, or `deployment_id` →
 ///    Stacker API lookup. When `preferred_target` is set, that target's lock
 ///    is used; otherwise the active target's lock, then the newest — never a
@@ -410,10 +455,7 @@ pub(crate) fn resolve_remote_hash_detailed(
     ctx: &CliRuntime,
 ) -> Result<ResolvedDeployment, CliError> {
     let resolved = resolve_remote_hash_inner(project_dir, preferred_target, ctx)?;
-    eprintln!(
-        "  \u{2139} resolved deployment {} (from {})",
-        resolved.hash, resolved.source
-    );
+    report_resolved_deployment(&resolved.hash, &resolved.source);
     Ok(resolved)
 }
 
@@ -422,26 +464,18 @@ fn resolve_remote_hash_inner(
     preferred_target: Option<&str>,
     ctx: &CliRuntime,
 ) -> Result<ResolvedDeployment, CliError> {
-    let config_path = project_dir.join(DEFAULT_CONFIG_FILE);
-    let config = if config_path.exists() {
-        StackerConfig::from_file(&config_path)
-            .and_then(|config| config.with_resolved_deploy_target(None))
-            .ok()
-    } else {
-        None
-    };
-
-    // 1. Explicit deployment hash pinned in stacker.yml (`stacker deployment use`).
-    if let Some(hash) = config
-        .as_ref()
-        .and_then(|c| c.deploy.deployment_hash.as_ref())
-    {
-        if !hash.trim().is_empty() {
-            return Ok(ResolvedDeployment {
-                hash: hash.clone(),
-                source: "stacker.yml deploy.deployment_hash".to_string(),
-            });
+    // 1. Explicit deployment hash pinned in stacker.yml (`stacker deployment
+    // use`), read from the raw YAML — a missing env var must never hide the
+    // pin (BUGS.md #70), and a broken stacker.yml must never fall through to
+    // the locks.
+    if let Some(hash) = DeploymentLock::read_pinned_hash(project_dir)? {
+        if let Some(warning) = pin_lock_mismatch_warning(project_dir, preferred_target, &hash) {
+            eprintln!("{}", warning);
         }
+        return Ok(ResolvedDeployment {
+            hash,
+            source: "stacker.yml deploy.deployment_hash".to_string(),
+        });
     }
 
     // 2. Locks: preferred/active target first, then newest-first.
@@ -476,16 +510,27 @@ fn resolve_remote_hash_inner(
         }
     }
 
-    // Project identity, falling back to config name.
-    let project_name = config.as_ref().map(|config| {
-        config
-            .project
-            .identity
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| config.name.clone())
-    });
-    let project_name = project_name.as_deref().map(str::trim).unwrap_or("");
+    // Project identity, falling back to config name — the same env-free raw
+    // read as the pin (BUGS.md #70).
+    let project_name = DeploymentLock::read_raw_config(project_dir)?
+        .and_then(|doc| {
+            let identity = doc
+                .get("project")
+                .and_then(|project| project.get("identity"))
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned);
+            let name = doc
+                .get("name")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned);
+            identity.or(name)
+        })
+        .unwrap_or_default();
+    let project_name = project_name.as_str();
 
     if !project_name.is_empty() {
         if let Ok(Some(proj)) = ctx.block_on(ctx.client.find_project_by_name(project_name)) {
@@ -640,6 +685,96 @@ mod tests {
         let ranked = DeploymentLock::rank_locks(dir.path(), None).unwrap();
         let chosen = choose_lock(dir.path(), None).unwrap().expect("a lock");
         assert!(newer_lock_warning(&ranked, &chosen).is_none());
+    }
+
+    fn write_lock_with_hash(dir: &Path, target: &str, deployed_at: &str, deployment_hash: &str) {
+        let mut lock = DeploymentLock::for_local();
+        lock.target = target.to_string();
+        lock.deployed_at = deployed_at.to_string();
+        lock.deployment_hash = Some(deployment_hash.to_string());
+        lock.save(dir).unwrap();
+    }
+
+    // BUGS.md #70: a missing env var must not hide the pin — deployment
+    // choice reads stacker.yml without ${VAR} substitution.
+    #[test]
+    fn resolve_prefers_the_pin_even_when_env_substitution_fails() {
+        let dir = TempDir::new().unwrap();
+        write_lock_with_hash(
+            dir.path(),
+            "server",
+            "2026-12-01T10:00:00+00:00",
+            "deployment_old",
+        );
+        DeploymentLock::write_active_target(dir.path(), "server").unwrap();
+        write_config(
+            dir.path(),
+            "name: demo\napp:\n  environment:\n    TOKEN: ${MISSING_VAR}\ndeploy:\n  \
+             target: server\n  deployment_hash: deployment_pinned\n",
+        );
+
+        let resolved = resolve_remote_hash(dir.path(), None, &CliRuntime::for_tests()).unwrap();
+        assert_eq!(resolved, "deployment_pinned");
+    }
+
+    #[test]
+    fn pin_lock_mismatch_warning_names_both_hashes_and_is_silent_on_a_match() {
+        let dir = TempDir::new().unwrap();
+        write_lock_with_hash(
+            dir.path(),
+            "server",
+            "2026-12-01T10:00:00+00:00",
+            "deployment_old",
+        );
+        DeploymentLock::write_active_target(dir.path(), "server").unwrap();
+
+        let warning =
+            pin_lock_mismatch_warning(dir.path(), None, "deployment_pinned").expect("a mismatch");
+        assert!(warning.contains("pins deployment_pinned"), "{warning}");
+        assert!(warning.contains("deployment-server.lock"), "{warning}");
+        assert!(warning.contains("points to deployment_old"), "{warning}");
+
+        assert!(pin_lock_mismatch_warning(dir.path(), None, "deployment_old").is_none());
+    }
+
+    // BUGS.md #70: a broken stacker.yml is an error with the path and the
+    // cause — never a silent fallthrough to a stale lock.
+    #[test]
+    fn resolve_reports_a_broken_stacker_yml_instead_of_falling_back_to_the_lock() {
+        let dir = TempDir::new().unwrap();
+        write_lock_with_hash(
+            dir.path(),
+            "server",
+            "2026-12-01T10:00:00+00:00",
+            "deployment_old",
+        );
+        DeploymentLock::write_active_target(dir.path(), "server").unwrap();
+        std::fs::write(
+            dir.path().join("stacker.yml"),
+            "deploy:\n  target: [unclosed\n",
+        )
+        .unwrap();
+
+        let err = resolve_remote_hash(dir.path(), None, &CliRuntime::for_tests()).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("stacker.yml"), "{msg}");
+        assert!(msg.contains("could not be parsed"), "{msg}");
+    }
+
+    #[test]
+    fn resolve_falls_back_to_the_lock_when_no_pin_is_set() {
+        let dir = TempDir::new().unwrap();
+        write_lock_with_hash(
+            dir.path(),
+            "server",
+            "2026-12-01T10:00:00+00:00",
+            "deployment_old",
+        );
+        DeploymentLock::write_active_target(dir.path(), "server").unwrap();
+        write_config(dir.path(), "name: demo\ndeploy:\n  target: server\n");
+
+        let resolved = resolve_remote_hash(dir.path(), None, &CliRuntime::for_tests()).unwrap();
+        assert_eq!(resolved, "deployment_old");
     }
 
     fn write_local_lock(dir: &Path) {

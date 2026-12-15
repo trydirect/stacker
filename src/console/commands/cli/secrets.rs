@@ -332,6 +332,12 @@ fn remap_remote_secret_error(operation: &str, error: CliError) -> CliError {
             feature: operation.to_string(),
             reason,
         },
+        // Transport errors used to arrive here as `DeployFailed` with reason
+        // "Stacker server unreachable: ..."; keep the operation name in front.
+        unreachable @ CliError::StackerUnreachable { .. } => CliError::FeatureFailed {
+            feature: operation.to_string(),
+            reason: unreachable.to_string(),
+        },
         other => other,
     }
 }
@@ -1265,6 +1271,10 @@ impl CallableTrait for SecretsPushCommand {
                 let (_, hash) = ctx
                     .block_on(ctx.client.agent_snapshot_by_project(project.id))
                     .map_err(|error| remap_remote_secret_error(operation, error))?;
+                crate::cli::deployment_context::report_resolved_deployment(
+                    &hash,
+                    &format!("active agent for project '{}'", project.name),
+                );
                 Some(hash)
             }
         };
@@ -1962,6 +1972,23 @@ mod tests {
             }
             SecretsSetMode::Local { .. } => panic!("expected remote command mode"),
         }
+    }
+
+    #[test]
+    fn test_remote_secret_error_keeps_operation_for_unreachable_api() {
+        let error = remap_remote_secret_error(
+            "remote secrets list",
+            CliError::StackerUnreachable {
+                target: crate::cli::config_parser::DeployTarget::Cloud,
+                base_url: "http://127.0.0.1:9".to_string(),
+                reason: "error sending request".to_string(),
+            },
+        );
+
+        let rendered = error.to_string();
+        assert!(rendered.starts_with("remote secrets list failed"));
+        assert!(rendered.contains("Stacker server unreachable"));
+        assert!(!rendered.contains("Deployment to"));
     }
 
     #[test]

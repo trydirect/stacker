@@ -124,11 +124,10 @@ impl ExplainEnvCommand {
     fn run(&self) -> Result<(), CliError> {
         let project_dir = std::env::current_dir()?;
         let config = load_config(&project_dir)?;
-        let deployment_hash = config
-            .deploy
-            .deployment_hash
-            .clone()
-            .unwrap_or_else(|| "unbound".to_string());
+        // The pin is read raw (no ${VAR} substitution) — BUGS.md #70.
+        let deployment_hash =
+            crate::cli::deployment_lock::DeploymentLock::read_pinned_hash(&project_dir)?
+                .unwrap_or_else(|| "unbound".to_string());
         let local_env_path = resolve_local_env_path(&project_dir, &config)?;
         let stack_code = sanitize_project_name(&config.name);
         let explain = build_explain_env(
@@ -182,10 +181,13 @@ impl CallableTrait for ExplainTopologyCommand {
     fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
         let project_dir = std::env::current_dir()?;
         let config = load_config(&project_dir)?;
+        // The pin is read raw (no ${VAR} substitution) — BUGS.md #70.
+        let pinned_hash =
+            crate::cli::deployment_lock::DeploymentLock::read_pinned_hash(&project_dir)?;
         let deployment_hash = self
             .deployment
             .clone()
-            .or_else(|| config.deploy.deployment_hash.clone())
+            .or(pinned_hash)
             .or_else(|| {
                 // BUGS.md #55: this printed `for unbound` for projects that
                 // are deployed — ask the shared resolution instead of reading

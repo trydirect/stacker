@@ -665,6 +665,18 @@ deploy:
 
 > **Pipe mode**: The `deploy.target` value also affects how `stacker pipe` commands behave. When target is `local`, pipes are created without a `deployment_hash` and execute against local Docker containers (`docker exec`). Use `stacker target` to switch modes at runtime without editing `stacker.yml`. See the [DAG Pipes CLI Guide — Local Mode](./DAG_PIPES_PART1_CLI_GUIDE.md#local-mode-experimental) for details.
 
+### `deploy.deployment_hash`
+
+*Optional* · `string` · Default: none
+
+The pinned deployment this directory works with. Written by `stacker deployment use <hash>` (cleared with `--clear`) and by the re-register flow of `stacker agent install`; command resolution prefers it over the deployment locks (see [DEPLOYMENT_LIFECYCLE.md](DEPLOYMENT_LIFECYCLE.md)). Must be a literal hash — a `${…}` placeholder here is rejected, since it names no deployment. The value is read from the raw YAML without `${VAR}` substitution, so unrelated missing env vars cannot hide it.
+
+```yaml
+deploy:
+  target: server
+  deployment_hash: deployment_1a2b3c4d
+```
+
 ### `deploy.compose_file`
 
 *Optional* · `string` (path) · Default: none
@@ -1931,7 +1943,7 @@ Every command supports:
 - `--json` — machine-readable JSON output
 - `--deployment <HASH>` — target a specific deployment (auto-resolved if omitted)
 
-**Deployment hash resolution order:** `--deployment` flag → `DeploymentLock` (from a previous deploy) → `stacker.yml` project identity → API lookup.
+**Deployment hash resolution order:** `--deployment` flag → `deploy.deployment_hash` in `stacker.yml` (the pin, read from the raw YAML — no `${VAR}` substitution) → the lock of the active deploy target (`.stacker/deployment-*.lock`) → the newest lock → the project's active agent on the API → the project's newest deployment on the API. Every implicit choice prints `resolved deployment <hash> (from …)` on stderr, and a pin that disagrees with the lock draws a warning. See [DEPLOYMENT_LIFECYCLE.md](DEPLOYMENT_LIFECYCLE.md).
 
 ```bash
 # Health & status
@@ -2293,7 +2305,7 @@ A: Yes. Set `deploy.compose_file: ./docker-compose.yml` and Stacker will use it 
 A: Hetzner, DigitalOcean, AWS, Linode, and Vultr. You must `stacker login` first and have the appropriate API keys configured in your TryDirect account.
 
 **Q: Can I have more than one agent for a project?**
-A: Yes. A Stacker project can have multiple deployments, and each deployment runs its own Status Panel agent. For example, the same project can have separate staging and production deployments on different servers. When you run agent commands without `--deployment <hash>`, the CLI resolves the target in this order: explicit `--deployment`, local deployment lock, then project name from `stacker.yml` (which resolves to the most recently active deployment). To target a specific agent in a multi-deployment project, pass `--deployment <hash>` explicitly.
+A: Yes. A Stacker project can have multiple deployments, and each deployment runs its own Status Panel agent. For example, the same project can have separate staging and production deployments on different servers. When you run agent commands without `--deployment <hash>`, the CLI resolves the target in this order: explicit `--deployment`, the pinned `deploy.deployment_hash` in `stacker.yml`, the lock of the active deploy target (`.stacker/deployment-*.lock`), the newest lock, then the project lookup on the API (active agent, newest deployment). To target a specific agent in a multi-deployment project, pass `--deployment <hash>` explicitly.
 
 ---
 

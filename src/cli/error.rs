@@ -39,6 +39,20 @@ pub enum CliError {
         target: DeployTarget,
         reason: String,
     },
+    /// The Stacker API could not be reached at all (connect refused, DNS,
+    /// TLS, timeout — a transport error from the HTTP client, before any
+    /// HTTP status came back). Distinct from `DeployFailed` because the
+    /// same client serves `agent status`, `secrets`, `marketplace` and
+    /// other commands that deploy nothing; "Deployment to cloud failed"
+    /// was misleading for all of them.
+    ///
+    /// `target` is kept (not displayed) so deploy-path callers that
+    /// inspected `DeployFailed { target, .. }` keep that information.
+    StackerUnreachable {
+        target: DeployTarget,
+        base_url: String,
+        reason: String,
+    },
     /// A deploy hook (`pre_build`, `post_deploy`, `on_failure`) was
     /// rejected BEFORE execution by the security scanner or the trust
     /// policy — path traversal, malicious content pattern, or
@@ -164,6 +178,16 @@ impl fmt::Display for CliError {
             }
             Self::DeployFailed { target, reason } => {
                 write!(f, "Deployment to {target} failed: {reason}")
+            }
+            Self::StackerUnreachable {
+                base_url, reason, ..
+            } => {
+                write!(
+                    f,
+                    "Stacker server unreachable ({base_url}): {reason}. \
+                     Check your network, or the Stacker API URL set by \
+                     `stacker login --server-url` / STACKER_URL."
+                )
             }
             Self::HookRejected { hook_name, reason } => {
                 write!(f, "Hook '{hook_name}' rejected before execution: {reason}")
@@ -379,6 +403,20 @@ mod tests {
             "Expected 'Configuration file not found' in: {msg}"
         );
         assert!(msg.contains("/tmp/stacker.yml"), "Expected path in: {msg}");
+    }
+
+    #[test]
+    fn test_cli_error_display_stacker_unreachable_is_not_a_deploy_failure() {
+        let err = CliError::StackerUnreachable {
+            target: DeployTarget::Cloud,
+            base_url: "http://127.0.0.1:9".to_string(),
+            reason: "error sending request".to_string(),
+        };
+        let msg = format!("{err}");
+        assert!(msg.contains("Stacker server unreachable (http://127.0.0.1:9)"));
+        assert!(msg.contains("error sending request"));
+        assert!(msg.contains("stacker login"));
+        assert!(!msg.contains("Deployment to"), "got: {msg}");
     }
 
     #[test]
