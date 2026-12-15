@@ -3565,3 +3565,54 @@ Tests: `tests/cli_deployment_resolution.rs` — matrix (a)-(e) for
 (c) is the lock for `agent logs`, `agent restart` and `status`, and for
 `deployment state` it asserts the newest-deployment fallback plus its
 warning. Plus unit tests on `read_pinned_hash` and the pin-vs-lock warning.
+
+## 71. ✅ FIXED - an unreachable Stacker API is reported as "Deployment to cloud failed" (found 2026-12-15)
+
+With the Stacker API unreachable, `stacker agent status --deployment <hash>`
+printed `Error: Deployment to cloud failed: Stacker server unreachable: error
+sending request for url (...)`. Nothing was being deployed.
+
+### Root cause: every transport error was a `DeployFailed`
+
+`StackerClient` (`src/cli/stacker_client.rs`) mapped every `send()` failure to
+`CliError::DeployFailed { target, reason: "Stacker server unreachable: ..." }`,
+and `DeployFailed` renders as `Deployment to {target} failed: {reason}`
+(`src/cli/error.rs`). The same client serves `agent`, `secrets`,
+`marketplace`, `status` and other commands that deploy nothing.
+
+### ✅ Fixed (2026-12-15) - PR #459 (`fix/cli-unreachable-error-and-server-dry-run`)
+
+- New `CliError::StackerUnreachable { target, base_url, reason }`:
+  `Stacker server unreachable (<base url>): <cause>. Check your network, or
+  the Stacker API URL set by stacker login --server-url / STACKER_URL.`
+- All 36 transport-error sites in `stacker_client.rs` use it (they were
+  `DeployFailed`, `MarketplaceFailed` and `ConfigValidation`).
+- Behaviour kept for the code that matched `DeployFailed`: AI troubleshooting
+  help after a failed deploy, `on_failure` hook-rejection chaining, and the
+  remote-secrets error remap. Exit code unchanged (1).
+
+Tests: `tests/cli_stacker_unreachable.rs` (real binary against a closed
+port), unit tests in `src/cli/error.rs` and `secrets.rs`.
+
+## 72. ✅ FIXED - `stacker deploy --dry-run` demands a login for a server target (found 2026-12-15)
+
+`stacker deploy --dry-run` with `deploy.target: server` and no login failed
+with `Login required for server deploy. Run: stacker login`.
+
+### Root cause: the login gate ignored `--dry-run`
+
+`run_deploy` (`src/console/commands/cli/deploy.rs`, step 3) required a valid
+token for any cloud/server run that included `validate` or `deploy`. The
+server dry run never calls the Stacker API: the SSH pre-check is local, and
+`ServerDeploy::deploy` (`src/cli/install_runner.rs`) returns the preview
+before it loads credentials.
+
+### ✅ Fixed (2026-12-15) - PR #459 (`fix/cli-unreachable-error-and-server-dry-run`)
+
+On `--dry-run` with a server target, login is optional: a valid token is still
+loaded when present, a missing or expired one is skipped, and any other
+credential error still fails. Cloud dry runs still require login (they select
+remote cloud credentials and plan through the API).
+
+Tests: `tests/cli_deploy.rs` - server dry run without login succeeds; cloud
+dry run without login still asks for it.
