@@ -809,7 +809,7 @@ mod tests {
     #[test]
     fn a_requirements_directory_is_copied_even_without_an_include() {
         // `requirements/` next to a flat requirements.txt (a `-c` file, a
-        // dev split): carried as before 0.2.1, now by a literal source.
+        // dev split): carried as before 0.3.0, now by a literal source.
         let p = plan_of(&[
             ("requirements.txt", "flask\n"),
             ("requirements/dev.txt", "pytest\n"),

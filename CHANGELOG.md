@@ -4,7 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Fixed — stacker-plan 0.2.1: generated Dockerfiles build with the classic builder
+### Changed — stacker-plan 0.3.0 (breaking): `Detection` is `#[non_exhaustive]`
+
+- `Detection` gains a public field (`has_requirements_dir`) and is now
+  `#[non_exhaustive]`: build it with `detect()`, not a struct literal. Reading
+  its fields is unchanged. Future facts are no longer breaking changes.
+
+### Fixed — stacker-plan 0.3.0: generated Dockerfiles build with the classic builder
 
 - A Python plan with a `requirements.txt` no longer emits
   `COPY requirement[s] requirements/`. When the repository had no

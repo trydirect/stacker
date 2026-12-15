@@ -164,7 +164,11 @@ pub enum Confidence {
 }
 
 /// The detection result: every fact carries the evidence that produced it.
+///
+/// `#[non_exhaustive]` (0.3.0): build it with [`detect`], not a struct
+/// literal, so a new fact is no longer a breaking change.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Detection {
     pub kind: Kind,
     pub framework: Option<Framework>,
@@ -189,7 +193,7 @@ pub struct Detection {
     /// Dockerfile never needs an optional-glob `COPY` - the classic builder
     /// (`DOCKER_BUILDKIT=0`) fails such a COPY when nothing matches ("COPY
     /// failed: no source files were specified"), BuildKit skips it (added
-    /// 0.2.1).
+    /// 0.3.0).
     pub has_requirements_dir: bool,
     pub confidence: Confidence,
     /// Why each decision was made - goes into the PR comment and AI context.
