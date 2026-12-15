@@ -171,7 +171,13 @@ fn agent_deploy_ships_server_side_env_references_instead_of_failing_locally() {
         .args(["agent", "deploy", "db", "--deployment", HASH])
         .assert()
         .success()
-        .stderr(predicate::str::contains("Materialized service 'db'"));
+        .stderr(predicate::str::contains("Materialized service 'db'").and(
+            predicate::str::contains(
+                "ℹ ${G10TEST_DB_PASSWORD} (services[0].environment.DB_PASSWORD) will be resolved \
+                 on the server — make sure it is set there (stacker secrets set \
+                 G10TEST_DB_PASSWORD --scope service --service db)",
+            ),
+        ));
     enqueue.assert();
 }
 

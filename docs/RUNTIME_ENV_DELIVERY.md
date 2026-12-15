@@ -66,6 +66,11 @@ A missing variable is an error naming the reference and what was consulted:
 services[0].environment.DB_PASSWORD)` followed by
 `Consulted: process environment, .env.example, .env`.
 
+A kept reference with **no** local value prints one line instead of passing
+silently — Compose would substitute an empty string for it on the server if
+it is missing there too:
+`ℹ ${X} (services[0].environment.DB_PASSWORD) will be resolved on the server — make sure it is set there (stacker secrets set X --scope service --service <svc>)`.
+
 ## Path 1 — agent `deploy_app` (`stacker secrets push`, `stacker agent deploy-app`)
 
 1. **CLI** (`src/console/commands/cli/agent.rs`,

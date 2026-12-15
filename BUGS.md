@@ -3566,7 +3566,9 @@ Tests: `tests/cli_deployment_resolution.rs` — matrix (a)-(e) for
 `deployment state` it asserts the newest-deployment fallback plus its
 warning. Plus unit tests on `read_pinned_hash` and the pin-vs-lock warning.
 
-## 71. ✅ FIXED - `agent deploy-app`/`update` and `secrets push` fail on a `${VAR}` that exists only on the server (found 2026-12-14)
+## 73. ✅ FIXED - `agent deploy-app`/`update` and `secrets push` fail on a `${VAR}` that exists only on the server (found 2026-12-14)
+
+(Numbered #73 — #71/#72 belong to the entries of PR #459.)
 
 The CLI interpolates the whole `stacker.yml` locally before building the
 config bundle (`StackerConfig::from_file`, `src/cli/config_parser.rs`). A
