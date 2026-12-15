@@ -6,6 +6,21 @@ All notable changes to this project will be documented in this file.
 
 ## [0.3.12] — 2026-12-15
 
+### Fixed — an unreachable Stacker API no longer reports a failed deployment (BUGS #71, #459)
+
+- Every command that talks to the Stacker API reported a transport error as
+  `Deployment to <target> failed: Stacker server unreachable: …`, even
+  `agent status`, which deploys nothing. It now reads
+  `Stacker server unreachable (<base url>): <cause>. Check your network, or the
+  Stacker API URL …`. Exit code unchanged (1).
+
+### Fixed — `deploy --dry-run` to a server target works without a login (BUGS #72, #459)
+
+- A server dry run never calls the Stacker API, yet it demanded
+  `Login required for server deploy`. It now runs without a login and still
+  uses a valid token when there is one. A cloud dry run still requires a
+  login: it selects cloud credentials from the API.
+
 ### Fixed — the pinned `deploy.deployment_hash` wins regardless of the shell environment (BUGS #70, #455)
 
 - The pin is read from the raw `stacker.yml`, without `${VAR}` substitution.
