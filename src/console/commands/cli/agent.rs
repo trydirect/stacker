@@ -1096,7 +1096,9 @@ fn collect_local_config_files_for_agent_deploy(
 
     let active_target =
         crate::cli::deployment_lock::DeploymentLock::read_active_target(project_dir)?;
-    let mut config = StackerConfig::from_file(&config_path)?
+    // Research G10: container-bound env values keep their `${VAR}` references
+    // here — the bundle ships them as written and the server resolves them.
+    let mut config = StackerConfig::from_file_for_remote(&config_path)?
         .with_resolved_deploy_target(active_target.as_deref())?;
     let active_environment = read_active_environment(project_dir)?;
     let requested_environment = environment_override.or(active_environment.as_deref());

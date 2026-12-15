@@ -2029,6 +2029,28 @@ impl StackerConfig {
         path: &Path,
         target_override: Option<&str>,
     ) -> Result<Self, CliError> {
+        Self::from_file_with_env_policy(path, target_override, false)
+    }
+
+    /// Load config for a command that ships the project to a remote target
+    /// (`agent deploy-app`/`add`/`update`, `secrets push`).
+    ///
+    /// Everything the CLI itself consumes is resolved as usual, but the env
+    /// maps whose values are destined for containers — `app.environment`,
+    /// `services[].environment`, top-level `env:` — keep their `${VAR}`
+    /// references: the server resolves them at deploy time (Vault service
+    /// secrets, the runtime `.env` union, Docker Compose on the host).
+    /// A value that exists only on the server must not fail a local command
+    /// (research G10); the references are shipped as written.
+    pub fn from_file_for_remote(path: &Path) -> Result<Self, CliError> {
+        Self::from_file_with_env_policy(path, None, true)
+    }
+
+    fn from_file_with_env_policy(
+        path: &Path,
+        target_override: Option<&str>,
+        keep_container_env: bool,
+    ) -> Result<Self, CliError> {
         if !path.exists() {
             return Err(CliError::ConfigNotFound {
                 path: path.to_path_buf(),
@@ -2038,15 +2060,17 @@ impl StackerConfig {
         let raw_content = std::fs::read_to_string(path)?;
         let origin = detect_origin_from_raw(&raw_content);
         let mut parsed: serde_yaml::Value = serde_yaml::from_str(&raw_content)?;
-        let env_file_vars = load_env_file_vars_from_yaml(path, &raw_content);
+        let (env_file_vars, consulted) = load_env_file_vars_from_yaml(path, &raw_content);
 
         let (skip_server, skip_cloud) = inactive_deploy_sections(&parsed, target_override);
-        resolve_env_placeholders_in_value_skipping_deploy(
-            &mut parsed,
-            &env_file_vars,
+        let env = EnvSubstitution {
+            fallback_vars: &env_file_vars,
+            consulted: &consulted,
             skip_server,
             skip_cloud,
-        )?;
+            keep_container_env,
+        };
+        resolve_env_placeholders_in_value_skipping_deploy(&mut parsed, &env)?;
         let app_present = parsed.get("app").is_some();
         let mut config = deserialize_config_value(parsed)?;
         config.origin = origin;
@@ -2662,10 +2686,16 @@ fn validate_deploy_semantics(
     }
 }
 
-fn load_env_file_vars_from_yaml(path: &Path, raw_content: &str) -> HashMap<String, String> {
+/// Fallback values for `${VAR}` substitution: `.env.example`, then the
+/// top-level `env_file:` (or `.env`) — plus the files actually read, so error
+/// messages can say what was consulted.
+fn load_env_file_vars_from_yaml(
+    path: &Path,
+    raw_content: &str,
+) -> (HashMap<String, String>, Vec<PathBuf>) {
     let parsed: serde_yaml::Value = match serde_yaml::from_str(raw_content) {
         Ok(v) => v,
-        Err(_) => return HashMap::new(),
+        Err(_) => return (HashMap::new(), Vec::new()),
     };
 
     let env_file_value = parsed
@@ -2683,13 +2713,16 @@ fn load_env_file_vars_from_yaml(path: &Path, raw_content: &str) -> HashMap<Strin
 
     let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut vars = HashMap::new();
+    let mut consulted: Vec<PathBuf> = Vec::new();
 
     // BUGS.md #12: `.env.example` supplies the template's documented
     // defaults; the env file overrides them. `stacker install` writes
     // stacker.yml into a fresh directory, and without these defaults every
     // `${VAR}` whose value is a `.env.example` line failed to resolve.
-    if let Ok(content) = std::fs::read_to_string(config_dir.join(".env.example")) {
+    let env_example = config_dir.join(".env.example");
+    if let Ok(content) = std::fs::read_to_string(&env_example) {
         parse_env_content(&content, &mut vars);
+        consulted.push(env_example);
     }
 
     let env_file_path = Path::new(env_file);
@@ -2701,9 +2734,10 @@ fn load_env_file_vars_from_yaml(path: &Path, raw_content: &str) -> HashMap<Strin
 
     if let Ok(content) = std::fs::read_to_string(&resolved_path) {
         parse_env_content(&content, &mut vars);
+        consulted.push(resolved_path);
     }
 
-    vars
+    (vars, consulted)
 }
 
 /// Parse `KEY=value` lines into `vars`, overriding earlier entries.
@@ -2895,7 +2929,14 @@ pub(crate) fn config_parse_error(path: &Path, cause: impl std::fmt::Display) -> 
 }
 
 fn resolve_env_vars(content: &str) -> Result<String, CliError> {
-    resolve_env_vars_with_fallback(content, &HashMap::new())
+    let env = EnvSubstitution {
+        fallback_vars: &HashMap::new(),
+        consulted: &[],
+        skip_server: false,
+        skip_cloud: false,
+        keep_container_env: false,
+    };
+    resolve_env_vars_with_fallback(content, &env, &[])
 }
 
 /// Decide which of `deploy.server` / `deploy.cloud` (legacy single-block
@@ -2950,61 +2991,73 @@ fn inactive_deploy_sections(
     }
 }
 
-/// Like [`resolve_env_placeholders_in_value`], but leaves `deploy.server`
-/// and/or `deploy.cloud` completely untouched (placeholders and all) when
-/// `skip_server`/`skip_cloud` say that section is inactive for this deploy.
-fn resolve_env_placeholders_in_value_skipping_deploy(
-    value: &mut serde_yaml::Value,
-    fallback_vars: &HashMap<String, String>,
+/// What `${VAR}` substitution may touch. Both skips are path policies: the
+/// GH #239 inactive deploy section, and the G10 container-bound env maps.
+struct EnvSubstitution<'a> {
+    fallback_vars: &'a HashMap<String, String>,
+    /// Files the fallback values were read from, for error messages.
+    consulted: &'a [PathBuf],
+    /// Leave the inactive `deploy.server`/`deploy.cloud` untouched.
     skip_server: bool,
     skip_cloud: bool,
-) -> Result<(), CliError> {
-    if !skip_server && !skip_cloud {
-        return resolve_env_placeholders_in_value(value, fallback_vars);
-    }
-
-    let Some(root) = value.as_mapping_mut() else {
-        return resolve_env_placeholders_in_value(value, fallback_vars);
-    };
-
-    for (key, map_value) in root.iter_mut() {
-        if key.as_str() != Some("deploy") {
-            resolve_env_placeholders_in_value(map_value, fallback_vars)?;
-            continue;
-        }
-        let Some(deploy_map) = map_value.as_mapping_mut() else {
-            continue;
-        };
-        for (deploy_key, deploy_value) in deploy_map.iter_mut() {
-            let skip = (deploy_key.as_str() == Some("server") && skip_server)
-                || (deploy_key.as_str() == Some("cloud") && skip_cloud);
-            if skip {
-                continue;
-            }
-            resolve_env_placeholders_in_value(deploy_value, fallback_vars)?;
-        }
-    }
-
-    Ok(())
+    /// Keep `${VAR}` references in the env maps whose values are destined for
+    /// containers — `app.environment`, `services[].environment` and the
+    /// top-level `env:` (research G10). The server resolves them at deploy
+    /// time, so a value that exists only there must not fail a local command.
+    keep_container_env: bool,
 }
 
+/// Resolve `${VAR}` placeholders across the document, honouring the skip
+/// policy of `env` (GH #239 inactive deploy sections, G10 container env).
+fn resolve_env_placeholders_in_value_skipping_deploy(
+    value: &mut serde_yaml::Value,
+    env: &EnvSubstitution,
+) -> Result<(), CliError> {
+    let mut path = Vec::new();
+    resolve_env_placeholders_at(value, env, &mut path)
+}
+
+/// Resolve `${VAR}` placeholders across the whole document.
 fn resolve_env_placeholders_in_value(
     value: &mut serde_yaml::Value,
     fallback_vars: &HashMap<String, String>,
 ) -> Result<(), CliError> {
+    let env = EnvSubstitution {
+        fallback_vars,
+        consulted: &[],
+        skip_server: false,
+        skip_cloud: false,
+        keep_container_env: false,
+    };
+    resolve_env_placeholders_in_value_skipping_deploy(value, &env)
+}
+
+fn resolve_env_placeholders_at(
+    value: &mut serde_yaml::Value,
+    env: &EnvSubstitution,
+    path: &mut Vec<String>,
+) -> Result<(), CliError> {
     match value {
         serde_yaml::Value::String(raw) => {
-            let resolved = resolve_env_vars_with_fallback(raw, fallback_vars)?;
+            let resolved = resolve_env_vars_with_fallback(raw, env, path)?;
             *raw = resolved;
         }
         serde_yaml::Value::Sequence(items) => {
-            for item in items.iter_mut() {
-                resolve_env_placeholders_in_value(item, fallback_vars)?;
+            for (index, item) in items.iter_mut().enumerate() {
+                path.push(format!("[{index}]"));
+                resolve_env_placeholders_at(item, env, path)?;
+                path.pop();
             }
         }
         serde_yaml::Value::Mapping(map) => {
-            for (_key, map_value) in map.iter_mut() {
-                resolve_env_placeholders_in_value(map_value, fallback_vars)?;
+            for (key, map_value) in map.iter_mut() {
+                let key_str = key.as_str().unwrap_or_default().to_string();
+                if skip_child(env, path, &key_str) {
+                    continue;
+                }
+                path.push(key_str);
+                resolve_env_placeholders_at(map_value, env, path)?;
+                path.pop();
             }
         }
         _ => {}
@@ -3013,9 +3066,43 @@ fn resolve_env_placeholders_in_value(
     Ok(())
 }
 
+/// GH #239: the inactive `deploy` section keeps its placeholders — its
+/// variables are only needed by the deploy that uses it. G10: container env
+/// maps keep theirs — the server resolves them at deploy time.
+fn skip_child(env: &EnvSubstitution, path: &[String], key: &str) -> bool {
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    if path.as_slice() == ["deploy"] {
+        return (key == "server" && env.skip_server) || (key == "cloud" && env.skip_cloud);
+    }
+    if env.keep_container_env {
+        return matches!(
+            (path.as_slice(), key),
+            ([], "env") | (["app"], "environment") | (["services", _], "environment")
+        );
+    }
+    false
+}
+
+/// `services[0].environment.KEY`-style rendering of a resolver path.
+fn format_yaml_path(parts: &[String]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        if part.starts_with('[') {
+            out.push_str(part);
+        } else {
+            if !out.is_empty() {
+                out.push('.');
+            }
+            out.push_str(part);
+        }
+    }
+    out
+}
+
 fn resolve_env_vars_with_fallback(
     content: &str,
-    fallback_vars: &HashMap<String, String>,
+    env: &EnvSubstitution,
+    path: &[String],
 ) -> Result<String, CliError> {
     let mut result = content.to_string();
     let re = regex::Regex::new(r"\$\{([^}]+)\}").expect("valid regex");
@@ -3031,15 +3118,16 @@ fn resolve_env_vars_with_fallback(
         .collect();
 
     for (full_match, var_name) in captures {
-        let value =
-            match std::env::var(&var_name) {
-                Ok(v) => v,
-                Err(_) => fallback_vars.get(&var_name).cloned().ok_or_else(|| {
-                    CliError::EnvVarNotFound {
-                        var_name: var_name.clone(),
-                    }
-                })?,
-            };
+        let value = match std::env::var(&var_name) {
+            Ok(v) => v,
+            Err(_) => env.fallback_vars.get(&var_name).cloned().ok_or_else(|| {
+                CliError::EnvVarNotFound {
+                    var_name: var_name.clone(),
+                    path: (!path.is_empty()).then(|| format_yaml_path(path)),
+                    consulted: env.consulted.to_vec(),
+                }
+            })?,
+        };
         result = result.replace(&full_match, &value);
     }
 
@@ -5734,5 +5822,85 @@ deploy:
     #[test]
     fn test_proxy_type_default_is_none() {
         assert_eq!(ProxyType::default(), ProxyType::None);
+    }
+
+    // Research G10: values destined for containers keep their `${VAR}`
+    // references in the remote path — the server resolves them — while the
+    // fields the CLI consumes locally are resolved as usual.
+    #[test]
+    fn from_file_for_remote_keeps_container_env_references() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "G10TEST_REG_PASS=resolved\nG10TEST_SCRIPT_DIR=/opt/scripts\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("stacker.yml"),
+            "name: g10\ndeploy:\n  registry:\n    password: ${G10TEST_REG_PASS}\nhooks:\n  \
+             pre_build: ${G10TEST_SCRIPT_DIR}/pre.sh\napp:\n  type: static\n  environment:\n    \
+             TOKEN: \"${G10TEST_APP_TOKEN}\"\nenv:\n  INLINE: \"${G10TEST_ENV_INLINE}\"\nservices:\n  \
+             - name: db\n    image: postgres:16\n    environment:\n      DB_PASSWORD: \
+             \"${G10TEST_DB_PASSWORD}\"\n",
+        )
+        .unwrap();
+
+        let config = StackerConfig::from_file_for_remote(&dir.path().join("stacker.yml")).unwrap();
+
+        // CLI-consumed fields resolve as before.
+        assert_eq!(
+            config
+                .deploy
+                .registry
+                .as_ref()
+                .and_then(|r| r.password.as_deref()),
+            Some("resolved")
+        );
+        assert_eq!(
+            config.hooks.pre_build.as_deref(),
+            Some(std::path::Path::new("/opt/scripts/pre.sh"))
+        );
+
+        // Container-bound values keep their references.
+        assert_eq!(
+            config.app.environment.get("TOKEN").map(String::as_str),
+            Some("${G10TEST_APP_TOKEN}")
+        );
+        assert_eq!(
+            config.env.get("INLINE").map(String::as_str),
+            Some("${G10TEST_ENV_INLINE}")
+        );
+        assert_eq!(
+            config.services[0]
+                .environment
+                .get("DB_PASSWORD")
+                .map(String::as_str),
+            Some("${G10TEST_DB_PASSWORD}")
+        );
+    }
+
+    #[test]
+    fn full_load_reports_the_missing_var_with_its_yaml_path_and_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join(".env"), "OTHER=1\n").unwrap();
+        std::fs::write(
+            dir.path().join("stacker.yml"),
+            "name: g10\napp:\n  type: static\nservices:\n  - name: db\n    image: postgres:16\n    \
+             environment:\n      DB_PASSWORD: \"${G10TEST_DB_PASSWORD}\"\n",
+        )
+        .unwrap();
+
+        let err = StackerConfig::from_file(&dir.path().join("stacker.yml")).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("G10TEST_DB_PASSWORD"), "{msg}");
+        assert!(
+            msg.contains("services[0].environment.DATABASE_PASSWORD")
+                || msg.contains("services[0].environment.DB_PASSWORD"),
+            "expected the YAML path in: {msg}"
+        );
+        assert!(
+            msg.contains(".env"),
+            "expected the consulted file in: {msg}"
+        );
     }
 }
