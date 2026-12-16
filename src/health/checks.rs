@@ -9,6 +9,13 @@ use tokio::time::timeout;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const SLOW_RESPONSE_THRESHOLD_MS: u64 = 1000;
 
+/// Details for the public, unauthenticated `/health_check` response.
+/// Only host and port: `REDIS_URL` carries the password and must never be echoed.
+fn redis_details(client: &redis::Client) -> HashMap<String, serde_json::Value> {
+    let address = client.get_connection_info().addr.to_string();
+    HashMap::from([("address".to_string(), serde_json::json!(address))])
+}
+
 pub struct HealthChecker {
     pg_pool: Arc<PgPool>,
     settings: Arc<Settings>,
@@ -246,6 +253,7 @@ impl HealthChecker {
 
         match redis::Client::open(redis_url.as_str()) {
             Ok(client) => {
+                let details = redis_details(&client);
                 let conn_result =
                     tokio::task::spawn_blocking(move || client.get_connection()).await;
 
@@ -274,9 +282,6 @@ impl HealthChecker {
                                         Some(elapsed),
                                     );
                                 }
-
-                                let mut details = HashMap::new();
-                                details.insert("url".to_string(), serde_json::json!(redis_url));
 
                                 health.with_details(details)
                             }
@@ -504,6 +509,29 @@ impl HealthChecker {
                 tracing::warn!("Failed to create HTTP client for Install Service: {:?}", e);
                 ComponentHealth::degraded(format!("HTTP client error: {}", e), None)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redis_details_never_expose_credentials() {
+        let password = "s3cret";
+        for url in [
+            format!("redis://:{password}@redis-host/"),
+            format!("redis://user:{password}@redis-host:6379/0"), // # pragma: allowlist secret
+        ] {
+            let client = redis::Client::open(url).expect("valid redis url");
+            let body = serde_json::to_string(
+                &ComponentHealth::healthy(1).with_details(redis_details(&client)),
+            )
+            .expect("serializable");
+
+            assert!(!body.contains(password), "credentials leaked: {body}");
+            assert!(body.contains("redis-host:6379"), "address missing: {body}");
         }
     }
 }
