@@ -14,6 +14,7 @@ pub mod config_diff;
 pub mod config_inventory;
 pub mod config_parser;
 pub mod config_promote;
+pub mod config_schema;
 pub mod credentials;
 pub mod debug;
 pub mod deployment_context;

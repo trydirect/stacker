@@ -638,7 +638,6 @@ Never read or display raw secret values from MCP responses. Those surfaces are r
 | `E003` | Error | `type: custom` requires `app.image` or `app.dockerfile` |
 | `E004` | Error | `deploy.environment` references undefined key in `environments:` |
 | `W001` | Warning | Port conflict — multiple services bind the same host port |
-| `W002` | Warning | Named volume declared in `volumes:` but not mounted |
 
 ```bash
 stacker config validate

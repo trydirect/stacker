@@ -1,0 +1,2046 @@
+{
+  "$defs": {
+    "AiConfig": {
+      "additionalProperties": false,
+      "description": "AI/LLM assistant configuration.",
+      "properties": {
+        "api_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": false,
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "oneOf": [
+                {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+                  "type": "string"
+                }
+              ]
+            }
+          ]
+        },
+        "endpoint": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "$ref": "#/$defs/AiProviderType",
+          "default": "openai"
+        },
+        "tasks": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timeout": {
+          "default": 300,
+          "description": "Request timeout in seconds. Default: 300 (5 minutes).\nCan be overridden via `STACKER_AI_TIMEOUT` env var.",
+          "oneOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AiProviderType": {
+      "oneOf": [
+        {
+          "enum": [
+            "openai",
+            "anthropic",
+            "ollama",
+            "custom"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+          "type": "string"
+        }
+      ]
+    },
+    "AlertConfig": {
+      "additionalProperties": false,
+      "description": "Config for the `stacker monitor` container-health alarm (§10 of the PIPE\nIaC/resilience plan). Reuses `HandlerRef` as the notification target, so an\nalert can hit a webhook (ntfy/Slack) or, later, run a pipe.",
+      "properties": {
+        "interval": {
+          "default": 60,
+          "description": "Poll interval in seconds for the watch loop (default 60).",
+          "oneOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            }
+          ]
+        },
+        "on_recovery": {
+          "default": true,
+          "description": "Also notify when containers recover to healthy (default true).",
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "oneOf": [
+                {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+                  "type": "string"
+                }
+              ]
+            }
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/AlertTarget",
+          "description": "Where to deliver the alert (required)."
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "AlertTarget": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "description": "Terminal + desktop notification (OS notification, terminal bell, stderr).",
+          "properties": {
+            "terminal": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "terminal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "HTTP webhook (ntfy/Slack/…). `method` defaults to POST.",
+          "properties": {
+            "method": {
+              "default": "POST",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Run a declared pipe by name.",
+          "properties": {
+            "pipe": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pipe"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Alert delivery target — a YAML-friendly, untagged view (distinguished by the\n`url` vs `pipe` key) that maps onto the shared `HandlerRef` for dispatch:\n\n```yaml\ntarget: { terminal: true }                                  # terminal + desktop\ntarget: { url: \"https://ntfy.example.com/alerts\", method: POST }   # webhook\ntarget: { pipe: oncall-notify }                             # run a pipe\n```\n\n(A dedicated type, rather than reusing `HandlerRef` directly, because\n`serde_yaml` renders externally-tagged enums as `!tag` — awkward in a config\nfile — whereas this untagged form reads naturally.)"
+    },
+    "AppSource": {
+      "additionalProperties": false,
+      "description": "Application source configuration.\n\n`deny_unknown_fields`: a typo or an unsupported key under `app:` used to be\ndropped silently by serde, so the config validated green and the setting\nnever reached the compose (the `cap_add`/`privileged`/`platform`/`devices`\nfamily, and typos like `priveleged:` / `porst:`). Unknown keys are now a\nhard error naming the offending key and the valid alternatives.",
+      "properties": {
+        "build": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cap_add": {
+          "default": [],
+          "description": "Docker runtime permissions and host integration for the app container.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cap_drop": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "default": null,
+          "description": "Override the container CMD.  Maps to `command:` in docker-compose.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "depends_on": {
+          "default": [],
+          "description": "Compose service dependencies (e.g. the database service) — the app\ncontainer starts only after these are up. Previously present in\ntemplates but silently dropped.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "devices": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dockerfile": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "environment": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Per-app environment variables.  Merged with the top-level `env:`\nsection (app-level wins on conflict).",
+          "type": "object"
+        },
+        "healthcheck": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComposeHealthcheck"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Docker compose healthcheck for this service."
+        },
+        "image": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "default": ".",
+          "type": "string"
+        },
+        "platform": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ports": {
+          "default": [],
+          "description": "Explicit port mappings (e.g. `\"8080:80\"`).  When empty the CLI\nderives a default from `app_type`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "privileged": {
+          "default": false,
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "oneOf": [
+                {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+                  "type": "string"
+                }
+              ]
+            }
+          ]
+        },
+        "shm_size": {
+          "default": null,
+          "description": "Container `/dev/shm` size (e.g. `\"256m\"`). Maps to compose `shm_size`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "$ref": "#/$defs/AppType",
+          "default": "static"
+        },
+        "user": {
+          "default": null,
+          "description": "Container `user:` (e.g. `\"0:0\"` or `\"1000:1000\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "volumes": {
+          "default": [],
+          "description": "Volume mounts (e.g. `\"./data:/app/data\"`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "AppType": {
+      "oneOf": [
+        {
+          "enum": [
+            "static",
+            "node",
+            "python",
+            "rust",
+            "go",
+            "php",
+            "custom"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+          "type": "string"
+        }
+      ]
+    },
+    "BuildConfig": {
+      "additionalProperties": false,
+      "description": "Docker build configuration.",
+      "properties": {
+        "args": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "context": {
+          "default": ".",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "CloudConfig": {
+      "additionalProperties": false,
+      "description": "Cloud provider settings for cloud deployments.",
+      "properties": {
+        "install_image": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "default": null,
+          "description": "Name of saved cloud credential on the Stacker server.\nUsed with `stacker deploy --key devops` or `deploy.cloud.key: devops` in stacker.yml.\nWhen set, the CLI looks up saved credentials by provider instead of requiring env vars.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "orchestrator": {
+          "$ref": "#/$defs/CloudOrchestrator",
+          "default": "remote"
+        },
+        "provider": {
+          "$ref": "#/$defs/CloudProvider"
+        },
+        "public_ports": {
+          "default": [],
+          "description": "Public ports to open in the cloud provider firewall after deployment.\nEach entry is a port number or \"port/protocol\" string (e.g. \"8000\" or \"8000/tcp\").\nThese are sent to the Install Service to configure provider-level firewall rules.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "region": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote_payload_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server": {
+          "default": null,
+          "description": "Name of a saved server on the Stacker server.\nUsed with `stacker deploy --server bastion` or `deploy.cloud.server: bastion` in stacker.yml.\nWhen set, the CLI passes the server_id to the deploy form so it is reused.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ssh_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
+    "CloudOrchestrator": {
+      "oneOf": [
+        {
+          "description": "Cloud orchestration mode.",
+          "enum": [
+            "local",
+            "remote"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+          "type": "string"
+        }
+      ]
+    },
+    "CloudProvider": {
+      "oneOf": [
+        {
+          "enum": [
+            "hetzner",
+            "digitalocean",
+            "aws",
+            "linode",
+            "vultr",
+            "contabo"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+          "type": "string"
+        }
+      ]
+    },
+    "ComposeHealthcheck": {
+      "additionalProperties": false,
+      "description": "Docker compose healthcheck definition for a service.\n\nThis is distinct from `MonitoringConfig::healthcheck`, which is an\napp-level HTTP endpoint polling configuration.",
+      "properties": {
+        "interval": {
+          "default": "30s",
+          "type": "string"
+        },
+        "retries": {
+          "default": 3,
+          "oneOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            }
+          ]
+        },
+        "test": {
+          "type": "string"
+        },
+        "timeout": {
+          "default": "30s",
+          "type": "string"
+        }
+      },
+      "required": [
+        "test"
+      ],
+      "type": "object"
+    },
+    "ConfigContract": {
+      "additionalProperties": false,
+      "properties": {
+        "services": {
+          "additionalProperties": {
+            "$ref": "#/$defs/TargetConfigContract"
+          },
+          "default": {},
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "Count": {
+      "oneOf": [
+        {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "A numeric string or a ${VAR} reference",
+          "type": "string"
+        }
+      ]
+    },
+    "DeployConfig": {
+      "additionalProperties": false,
+      "description": "Deployment target configuration.",
+      "properties": {
+        "cloud": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CloudConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "compose_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default_target": {
+          "default": null,
+          "description": "Default named target when `deploy.targets` is used.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deployment_hash": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "environment": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "registry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegistryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Docker registry credentials for pulling private images."
+        },
+        "server": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "target": {
+          "$ref": "#/$defs/DeployTarget",
+          "default": "local"
+        },
+        "targets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/DeployProfileConfig"
+          },
+          "default": {},
+          "description": "Named deploy profiles. When present, commands resolve one target profile\nto the legacy single-target shape before executing.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "DeployProfileConfig": {
+      "additionalProperties": false,
+      "description": "Per-target deployment profile in multi-target configs.",
+      "properties": {
+        "cloud": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CloudConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "compose_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deployment_hash": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "environment": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "registry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegistryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "server": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "DeployTarget": {
+      "oneOf": [
+        {
+          "enum": [
+            "local",
+            "cloud",
+            "server"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+          "type": "string"
+        }
+      ]
+    },
+    "DeviceCount": {
+      "oneOf": [
+        {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "`all`, a numeric string, or a ${VAR} reference",
+          "type": "string"
+        }
+      ]
+    },
+    "DeviceRequest": {
+      "additionalProperties": false,
+      "description": "A device the container reserves, e.g. an NVIDIA GPU:\n`{driver: nvidia, count: 1, capabilities: [gpu]}`.",
+      "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "count": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceCount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "device_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "driver": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "DisplayType": {
+      "oneOf": [
+        {
+          "description": "UI rendering hint for a field, selected via `display:`.\n\nWhen present, tells the frontend which input widget to render.\nIndependent from `FieldType` — a field can have both a generation\ntype (`type: base64`) and a display hint (`display: password`).",
+          "enum": [
+            "boolean",
+            "string",
+            "number",
+            "password"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+          "type": "string"
+        }
+      ]
+    },
+    "DomainConfig": {
+      "additionalProperties": false,
+      "description": "Per-domain routing and SSL settings.",
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "ssl": {
+          "$ref": "#/$defs/SslMode",
+          "default": "off"
+        },
+        "upstream": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "domain",
+        "upstream"
+      ],
+      "type": "object"
+    },
+    "EnvironmentConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "compose_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FieldPolicy": {
+      "additionalProperties": false,
+      "description": "Declared policy for one `config_contract.services.<service>.fields.<NAME>` entry.",
+      "properties": {
+        "alg": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "claims": true,
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisplayType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "length": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_length": {
+          "description": "Longest value accepted, in characters.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_length": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mutability": {
+          "$ref": "#/$defs/Mutability"
+        },
+        "pattern": {
+          "description": "Regular expression the whole value must match, checked by the platform\n(blog form and User Service) - e.g. `^sk-[A-Za-z0-9_-]+$`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "default": false,
+          "description": "Defaults to `true` at parse time (see [`RawFieldPolicy`]); `#[serde(default)]`\nonly marks it optional in the generated JSON Schema.",
+          "type": "boolean"
+        },
+        "signing_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FieldType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "values": {
+          "description": "Defaults to empty at parse time (see [`RawFieldPolicy`]); `#[serde(default)]`\nonly marks it optional in the generated JSON Schema.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "mutability"
+      ],
+      "type": "object"
+    },
+    "FieldType": {
+      "oneOf": [
+        {
+          "description": "Generator/validation shape for a field's value, selected via `type:`.",
+          "enum": [
+            "hex",
+            "base64",
+            "alphanumeric",
+            "uuid",
+            "enum",
+            "derived_jwt"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+          "type": "string"
+        }
+      ]
+    },
+    "HealthcheckConfig": {
+      "additionalProperties": false,
+      "description": "Healthcheck settings.",
+      "properties": {
+        "endpoint": {
+          "default": "/health",
+          "type": "string"
+        },
+        "interval": {
+          "default": "30s",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "HookConfig": {
+      "additionalProperties": false,
+      "description": "Lifecycle hook commands.",
+      "properties": {
+        "notify": {
+          "description": "Send a terminal/desktop notification on deploy completion.",
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "oneOf": [
+                {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+                  "type": "string"
+                }
+              ]
+            }
+          ]
+        },
+        "on_failure": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "post_deploy": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pre_build": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InstallConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "inputs": {
+          "additionalProperties": true,
+          "default": {},
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "MarketplacePricing": {
+      "additionalProperties": false,
+      "description": "Pricing terms inside the `marketplace:` block.",
+      "properties": {
+        "currency": {
+          "default": null,
+          "description": "ISO 4217 currency code (default `USD`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plan_type": {
+          "default": null,
+          "description": "`free`, `one_time`, or `subscription`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "price": {
+          "default": null,
+          "description": "Price amount in `currency`; ignored for free plans.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MarketplacePublishConfig": {
+      "additionalProperties": false,
+      "description": "Marketplace listing metadata (`marketplace:` block in stacker.yml).\n\nOnly read at publish time (`stacker submit`) — ignored by deploy. See\n`docs/MARKETPLACE_PUBLISH.md` for the review requirements these fields feed.",
+      "properties": {
+        "category": {
+          "default": null,
+          "description": "Marketplace category code (e.g. `ai-agents`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display_name": {
+          "default": null,
+          "description": "Listing name override; defaults to the project `name`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "license": {
+          "default": null,
+          "description": "License shorthand (`free`, `paid`, `subscription`). `paid` maps to a\none-time plan when `pricing.plan_type` is absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "long_description": {
+          "default": null,
+          "description": "Markdown listing body (100-5000 characters).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "no_secrets_confirmation": {
+          "default": null,
+          "description": "The author's confirmation that the stack carries no secrets. Must stay\n`true` to submit.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "pricing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MarketplacePricing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Pricing terms for paid listings."
+        },
+        "publish": {
+          "default": null,
+          "description": "Explicit opt-in switch. `false` makes `stacker submit` refuse.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "short_description": {
+          "default": null,
+          "description": "One-sentence listing summary (20-200 characters).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "support_url": {
+          "default": null,
+          "description": "Public support/docs URL for buyers.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "default": [],
+          "description": "Search/discovery tags.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "MetricsConfig": {
+      "additionalProperties": false,
+      "description": "Metrics collection settings.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "oneOf": [
+                {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+                  "type": "string"
+                }
+              ]
+            }
+          ]
+        },
+        "telegraf": {
+          "default": false,
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "oneOf": [
+                {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+                  "type": "string"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MonitoringConfig": {
+      "additionalProperties": false,
+      "description": "Monitoring and health check configuration.",
+      "properties": {
+        "alerts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlertConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Container-down alerting for `stacker monitor`. Absent → no alarm."
+        },
+        "healthcheck": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HealthcheckConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "metrics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MetricsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "status_panel": {
+          "default": false,
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "oneOf": [
+                {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+                  "type": "string"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Mutability": {
+      "description": "Who controls a declared field's final value at install time.\n\nMirrors `shared-fixtures/api-contracts/marketplace-field-policy.json`\n(`stacker/tests/contracts/marketplace-field-policy.contract.json`).",
+      "oneOf": [
+        {
+          "const": "fixed",
+          "description": "Author's value is baked in; never exposed to an installer.",
+          "type": "string"
+        },
+        {
+          "const": "editable",
+          "description": "Author's value is only a default; an installer's override can replace it.",
+          "type": "string"
+        },
+        {
+          "const": "provided",
+          "description": "The installer must provide the value; the author's value is never shipped.",
+          "type": "string"
+        },
+        {
+          "const": "generated",
+          "description": "The system produces a fresh value per install; the installer never enters it.",
+          "type": "string"
+        }
+      ]
+    },
+    "PipeSpec": {
+      "additionalProperties": false,
+      "description": "A declaratively-defined pipe (`pipes:` block in stacker.yml). This is the\ncommittable source of truth reconciled by `stacker pipe apply` / `pipe diff`\nagainst the deployed templates+instances. Fields mirror the `pipe create`\nflags so the imperative and declarative surfaces stay 1:1.\n\nSee `config/docs/PIPE_IAC_AND_RESILIENCE_PLAN.md` §5.",
+      "properties": {
+        "name": {
+          "description": "Unique pipe name (identity for reconcile).",
+          "type": "string"
+        },
+        "on_failure": {
+          "description": "Run another pipe (by name) on failure / success.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "on_success": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "poll_interval": {
+          "description": "Poll interval (seconds) when trigger = poll.",
+          "oneOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retry": {
+          "description": "Max delivery retries (→ pipe config).",
+          "oneOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retry_backoff_max_ms": {
+          "oneOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retry_backoff_ms": {
+          "oneOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "description": "Source app code (container/service selector).",
+          "type": "string"
+        },
+        "source_endpoint": {
+          "description": "Source endpoint \"METHOD /path\".",
+          "type": "string"
+        },
+        "source_fields": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target": {
+          "description": "Target app code.",
+          "type": "string"
+        },
+        "target_endpoint": {
+          "description": "Target endpoint \"METHOD /path\".",
+          "type": "string"
+        },
+        "target_fields": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trigger": {
+          "default": "webhook",
+          "description": "Trigger mode: manual | webhook | poll (default webhook, matching the CLI).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "source",
+        "target",
+        "source_endpoint",
+        "target_endpoint"
+      ],
+      "type": "object"
+    },
+    "ProjectConfig": {
+      "additionalProperties": false,
+      "description": "Project identity metadata.",
+      "properties": {
+        "identity": {
+          "default": null,
+          "description": "Registered User Service identity used as remote deploy payload `stack_code`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ProxyConfig": {
+      "additionalProperties": false,
+      "description": "Proxy/ingress configuration.",
+      "properties": {
+        "auto_detect": {
+          "default": true,
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "oneOf": [
+                {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+                  "type": "string"
+                }
+              ]
+            }
+          ]
+        },
+        "config": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "domains": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/DomainConfig"
+          },
+          "type": "array"
+        },
+        "type": {
+          "$ref": "#/$defs/ProxyType",
+          "default": "none"
+        }
+      },
+      "type": "object"
+    },
+    "ProxyType": {
+      "oneOf": [
+        {
+          "enum": [
+            "nginx",
+            "nginx-proxy-manager",
+            "traefik",
+            "caddy",
+            "none"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+          "type": "string"
+        }
+      ]
+    },
+    "RegistryConfig": {
+      "additionalProperties": false,
+      "description": "Docker registry credentials for pulling private images during deployment.\n\nTODO: Currently these credentials are passed through on every deploy (env vars or stacker.yml).\nIn the future, store docker credentials server-side (similar to how `cloud_token` is persisted\nin the `clouds` table) or in HashiCorp Vault, so users only need to provide them once.",
+      "properties": {
+        "password": {
+          "default": null,
+          "description": "Docker registry password (or from env `STACKER_DOCKER_PASSWORD`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server": {
+          "default": null,
+          "description": "Docker registry server URL (default: docker.io).\nUse for private registries like `ghcr.io`, `registry.example.com`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "username": {
+          "default": null,
+          "description": "Docker registry username (or from env `STACKER_DOCKER_USERNAME`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RestartPolicy": {
+      "oneOf": [
+        {
+          "enum": [
+            "no",
+            "always",
+            "unless-stopped",
+            "on-failure"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+          "type": "string"
+        }
+      ]
+    },
+    "ServerConfig": {
+      "additionalProperties": false,
+      "description": "Remote server settings for server deployments.",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "port": {
+          "default": 22,
+          "oneOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            }
+          ]
+        },
+        "ssh_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user": {
+          "default": "root",
+          "type": "string"
+        }
+      },
+      "required": [
+        "host"
+      ],
+      "type": "object"
+    },
+    "ServiceDefinition": {
+      "additionalProperties": false,
+      "description": "Additional container service alongside the app.",
+      "properties": {
+        "aliases": {
+          "description": "Other names the service answers to on every network it joins.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cap_add": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cap_drop": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "default": null,
+          "description": "Override the container CMD.  Maps to `command:` in docker-compose.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "depends_on": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "deploy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceDeploy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "devices": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "entrypoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "environment": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "healthcheck": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComposeHealthcheck"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Docker compose healthcheck for this service."
+        },
+        "image": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "platform": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ports": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "privileged": {
+          "default": false,
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "oneOf": [
+                {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+                  "type": "string"
+                }
+              ]
+            }
+          ]
+        },
+        "profiles": {
+          "description": "The service starts only when one of these compose profiles is active.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "restart": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestartPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "volumes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "image"
+      ],
+      "type": "object"
+    },
+    "ServiceDeploy": {
+      "additionalProperties": false,
+      "description": "The subset of compose `deploy:` a single host honours.",
+      "properties": {
+        "replicas": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Count"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`0` keeps the service defined but not started. Also read from a\n`${VAR}` reference: filled, it arrives as a string; read without\nfilling variables, the reference is kept as written."
+        },
+        "resources": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceResources"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ServiceReservations": {
+      "additionalProperties": false,
+      "properties": {
+        "devices": {
+          "items": {
+            "$ref": "#/$defs/DeviceRequest"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ServiceResources": {
+      "additionalProperties": false,
+      "properties": {
+        "reservations": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceReservations"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SslMode": {
+      "oneOf": [
+        {
+          "enum": [
+            "auto",
+            "manual",
+            "off"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+          "type": "string"
+        }
+      ]
+    },
+    "TargetConfigContract": {
+      "additionalProperties": false,
+      "properties": {
+        "fields": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FieldPolicy"
+          },
+          "type": "object"
+        },
+        "optional": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "required": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "secret": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "volumes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/VolumePolicy"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "VolumePolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "mutability": {
+          "oneOf": [
+            {
+              "description": "`fixed` ships the author's content in the image; `generated` resets the volume so the buyer's machine creates it",
+              "enum": [
+                "fixed",
+                "generated"
+              ],
+              "type": "string"
+            },
+            {
+              "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*(\\:.*)?\\})$",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "mutability"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/trydirect/stacker/dev/schemas/stacker.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Stacker project configuration (stacker.yml). Generated from the config structs by `stacker config schema`; regenerate the committed schemas/stacker.schema.json after changing them.",
+  "properties": {
+    "ai": {
+      "$ref": "#/$defs/AiConfig",
+      "default": {
+        "api_key": null,
+        "enabled": false,
+        "endpoint": null,
+        "model": null,
+        "provider": "openai",
+        "tasks": [],
+        "timeout": 0
+      }
+    },
+    "app": {
+      "$ref": "#/$defs/AppSource",
+      "default": {
+        "build": null,
+        "cap_add": [],
+        "cap_drop": [],
+        "command": null,
+        "depends_on": [],
+        "devices": [],
+        "dockerfile": null,
+        "environment": {},
+        "healthcheck": null,
+        "image": null,
+        "path": "",
+        "platform": null,
+        "ports": [],
+        "privileged": false,
+        "shm_size": null,
+        "type": "static",
+        "user": null,
+        "volumes": []
+      }
+    },
+    "config_contract": {
+      "$ref": "#/$defs/ConfigContract",
+      "default": {
+        "services": {}
+      }
+    },
+    "deploy": {
+      "$ref": "#/$defs/DeployConfig",
+      "default": {
+        "cloud": null,
+        "compose_file": null,
+        "default_target": null,
+        "deployment_hash": null,
+        "environment": null,
+        "registry": null,
+        "server": null,
+        "target": "local",
+        "targets": {}
+      }
+    },
+    "env": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "type": "object"
+    },
+    "env_file": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "environments": {
+      "additionalProperties": {
+        "$ref": "#/$defs/EnvironmentConfig"
+      },
+      "default": {},
+      "type": "object"
+    },
+    "hooks": {
+      "$ref": "#/$defs/HookConfig",
+      "default": {
+        "on_failure": null,
+        "post_deploy": null,
+        "pre_build": null
+      }
+    },
+    "install": {
+      "$ref": "#/$defs/InstallConfig",
+      "default": {
+        "inputs": {}
+      }
+    },
+    "marketplace": {
+      "$ref": "#/$defs/MarketplacePublishConfig",
+      "description": "Marketplace listing metadata for `stacker submit`. Absent → empty, so\nprojects that never publish are unaffected."
+    },
+    "monitoring": {
+      "$ref": "#/$defs/MonitoringConfig",
+      "default": {
+        "healthcheck": null,
+        "metrics": null,
+        "status_panel": false
+      }
+    },
+    "name": {
+      "type": "string"
+    },
+    "organization": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pipes": {
+      "description": "Declaratively-defined pipes reconciled by `stacker pipe apply` / `diff`.\nAbsent → empty, so existing configs are unaffected.",
+      "items": {
+        "$ref": "#/$defs/PipeSpec"
+      },
+      "type": "array"
+    },
+    "project": {
+      "$ref": "#/$defs/ProjectConfig",
+      "default": {
+        "identity": null
+      }
+    },
+    "proxy": {
+      "$ref": "#/$defs/ProxyConfig",
+      "default": {
+        "auto_detect": false,
+        "config": null,
+        "domains": [],
+        "type": "none"
+      }
+    },
+    "services": {
+      "default": [],
+      "oneOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/ServiceDefinition"
+          },
+          "type": "array"
+        },
+        {
+          "additionalProperties": {
+            "$ref": "#/$defs/ServiceDefinition"
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "version": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "volumes": {
+      "additionalProperties": {
+        "type": "object"
+      },
+      "deprecated": true,
+      "description": "Ignored: named volumes are declared automatically from service mounts.",
+      "type": "object"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "stacker.yml",
+  "type": "object"
+}
