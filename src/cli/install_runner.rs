@@ -595,7 +595,7 @@ fn expand_host_ports(host_port: &str) -> Vec<u16> {
 /// Range mappings expand to one entry per concrete port, and `${VAR}` specs
 /// resolve against the compose file's `.env`; specs that cannot be resolved
 /// are dropped (best-effort preflight — never a false conflict).
-fn collect_compose_host_port_services(compose_path: &Path) -> Vec<(String, String)> {
+pub(crate) fn collect_compose_host_port_services(compose_path: &Path) -> Vec<(String, String)> {
     let raw = match std::fs::read_to_string(compose_path) {
         Ok(r) => r,
         Err(_) => return vec![],
@@ -984,7 +984,7 @@ fn check_local_host_port_conflicts(
 /// Returns `("docker", vec!["compose"])` when the Docker Compose plugin is
 /// installed (`docker compose version` exits 0), or `("docker-compose", vec![])`
 /// when only the standalone tool is available.
-fn resolve_compose_cmd(executor: &dyn CommandExecutor) -> (&'static str, Vec<&'static str>) {
+pub(crate) fn resolve_compose_cmd(executor: &dyn CommandExecutor) -> (&'static str, Vec<&'static str>) {
     if let Ok(out) = executor.execute("docker", &["compose", "version"]) {
         if out.success() {
             return ("docker", vec!["compose"]);
@@ -1000,7 +1000,7 @@ fn resolve_compose_cmd(executor: &dyn CommandExecutor) -> (&'static str, Vec<&'s
 /// compose version` (see `resolve_compose_cmd`) only checks the client, so it
 /// succeeds even with the daemon stopped — `docker info` is the daemon probe.
 /// See GH issue #212.
-fn ensure_docker_daemon_running(executor: &dyn CommandExecutor) -> Result<(), CliError> {
+pub(crate) fn ensure_docker_daemon_running(executor: &dyn CommandExecutor) -> Result<(), CliError> {
     match executor.execute("docker", &["info", "--format", "{{.ServerVersion}}"]) {
         // `docker info` exits 0 only when the daemon is reachable; it exits
         // non-zero when the daemon is stopped/unreachable.
