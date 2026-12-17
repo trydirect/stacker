@@ -49,6 +49,99 @@ pub async fn fetch_by_user(pool: &PgPool, user_id: &str) -> Result<Vec<models::P
     })
 }
 
+/// `(id, project_git_url)` of every project of the user, for the internal
+/// lookup by repository. The git URL lives in the project form metadata.
+/// Owned projects only: `project_member` rows are not considered.
+pub async fn fetch_git_urls_by_user<'e, E>(
+    executor: E,
+    user_id: &'e str,
+) -> Result<Vec<ProjectGitRow>, String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let query_span = tracing::info_span!("Fetch project git urls by user id.");
+    sqlx::query_as::<_, ProjectGitRow>(
+        r#"
+        SELECT
+            id,
+            name,
+            metadata->'custom'->>'project_git_url' AS git_url
+        FROM project
+        WHERE user_id=$1
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(executor)
+    .instrument(query_span)
+    .await
+    .map_err(|err| {
+        tracing::error!("Failed to fetch project git urls, error: {:?}", err);
+        "".to_string()
+    })
+}
+
+/// Does the user own a project with this id? Anything else (missing,
+/// somebody else's) answers `false`, so the answer leaks nothing.
+pub async fn exists_for_user<'e, E>(
+    executor: E,
+    project_id: i32,
+    user_id: &'e str,
+) -> Result<bool, String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let query_span = tracing::info_span!("Check project ownership by id.");
+    sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM project WHERE id=$1 AND user_id=$2
+        )
+        "#,
+    )
+    .bind(project_id)
+    .bind(user_id)
+    .fetch_one(executor)
+    .instrument(query_span)
+    .await
+    .map_err(|err| {
+        tracing::error!("Failed to check project ownership, error: {:?}", err);
+        "".to_string()
+    })
+}
+
+/// Serialise match-then-create for one user and repository: the advisory
+/// lock is held until the surrounding transaction commits or rolls back.
+pub async fn lock_project_ensure<'e, E>(
+    executor: E,
+    user_id: &'e str,
+    repo: &'e str,
+) -> Result<(), String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let query_span = tracing::info_span!("Lock project ensure for user and repo.");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1 || '/' || $2))")
+        .bind(user_id)
+        .bind(repo)
+        .execute(executor)
+        .instrument(query_span)
+        .await
+        .map_err(|err| {
+            tracing::error!("Failed to take the project ensure lock, error: {:?}", err);
+            "".to_string()
+        })?;
+    Ok(())
+}
+
+/// A row of the internal lookup by repository: id, name and the stored git
+/// url. Only id and name ever leave the service.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ProjectGitRow {
+    pub id: i32,
+    pub name: String,
+    pub git_url: Option<String>,
+}
+
 pub async fn fetch_shared_by_user(
     pool: &PgPool,
     user_id: &str,
@@ -108,13 +201,9 @@ pub async fn fetch_one_by_name(
     })
 }
 
-pub async fn insert(
-    pool: &PgPool,
-    mut project: models::Project,
-) -> Result<models::Project, String> {
-    let query_span = tracing::info_span!("Saving new project into the database");
-    sqlx::query(
-        r#"
+/// The project INSERT, shared by the pool and transaction entry points
+/// below. Keep it the single statement.
+const INSERT_PROJECT_SQL: &str = r#"
         INSERT INTO project (
             stack_id,
             user_id,
@@ -131,31 +220,56 @@ pub async fn insert(
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         RETURNING id;
-        "#,
-    )
-    .bind(project.stack_id)
-    .bind(project.user_id.clone())
-    .bind(project.name.clone())
-    .bind(project.metadata.clone())
-    .bind(project.created_at)
-    .bind(project.updated_at)
-    .bind(project.request_json.clone())
-    .bind(project.source_template_id)
-    .bind(project.template_version.clone())
-    .bind(project.is_protected)
-    .bind(project.deletion_scheduled_at)
-    .bind(project.deletion_warning_sent_at)
-    .fetch_one(pool)
-    .instrument(query_span)
-    .await
-    .map(move |result| {
-        project.id = result.get("id");
-        project
-    })
-    .map_err(|e| {
-        tracing::error!("Failed to execute query: {:?}", e);
-        "Failed to insert".to_string()
-    })
+        "#;
+
+async fn insert_with<'e, E>(
+    executor: E,
+    mut project: models::Project,
+) -> Result<models::Project, String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let query_span = tracing::info_span!("Saving new project into the database");
+    sqlx::query(INSERT_PROJECT_SQL)
+        .bind(project.stack_id)
+        .bind(project.user_id.clone())
+        .bind(project.name.clone())
+        .bind(project.metadata.clone())
+        .bind(project.created_at)
+        .bind(project.updated_at)
+        .bind(project.request_json.clone())
+        .bind(project.source_template_id)
+        .bind(project.template_version.clone())
+        .bind(project.is_protected)
+        .bind(project.deletion_scheduled_at)
+        .bind(project.deletion_warning_sent_at)
+        .fetch_one(executor)
+        .instrument(query_span)
+        .await
+        .map(move |result| {
+            project.id = result.get("id");
+            project
+        })
+        .map_err(|e| {
+            tracing::error!("Failed to execute query: {:?}", e);
+            "Failed to insert".to_string()
+        })
+}
+
+pub async fn insert(pool: &PgPool, project: models::Project) -> Result<models::Project, String> {
+    insert_with(pool, project).await
+}
+
+/// The same insert on an open transaction (or any executor); the caller
+/// controls the transaction boundary.
+pub async fn insert_on<'e, E>(
+    executor: E,
+    project: models::Project,
+) -> Result<models::Project, String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    insert_with(executor, project).await
 }
 
 pub async fn update(
