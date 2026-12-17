@@ -4,8 +4,18 @@ use sqlx::PgPool;
 use tracing::Instrument;
 
 /// Insert a new command into the database
-#[tracing::instrument(name = "Insert command into database", skip(pool))]
+///
+/// The span records ids only: `Command.parameters` carries the rendered env
+/// and file bodies of a `deploy_app`, which must not reach the logs at any
+/// level.
+#[tracing::instrument(name = "Insert command into database", skip(pool, command))]
 pub async fn insert(pool: &PgPool, command: &Command) -> Result<Command, String> {
+    tracing::debug!(
+        command_id = %command.command_id,
+        deployment_hash = %command.deployment_hash,
+        command_type = %command.r#type,
+        "Insert command into database"
+    );
     let query_span = tracing::info_span!("Saving command to database");
     sqlx::query_as!(
         Command,

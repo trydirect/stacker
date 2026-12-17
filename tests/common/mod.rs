@@ -1055,6 +1055,60 @@ mod vault_kv_mock;
 #[allow(unused_imports)]
 pub use vault_kv_mock::{mount_vault_kv_mock, VaultKvMock};
 
+/// Capture what the server logs, for tests asserting that secret values never
+/// reach a log line at any level.
+pub mod log_capture {
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    pub struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl MakeWriter<'_> for LogBuffer {
+        type Writer = LogBuffer;
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl LogBuffer {
+        /// Everything logged since the subscriber was installed.
+        pub fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+        }
+    }
+
+    static BUFFER: OnceLock<LogBuffer> = OnceLock::new();
+    static INSTALL: OnceLock<()> = OnceLock::new();
+
+    /// Install a process-wide tracing subscriber that writes every log line
+    /// into a shared buffer, and return the buffer. Idempotent: under
+    /// `cargo test` several tests share a process and read the same buffer,
+    /// so assertions must key on per-test unique values and markers.
+    pub fn capture_logs() -> LogBuffer {
+        let buffer = BUFFER.get_or_init(LogBuffer::default).clone();
+        INSTALL.get_or_init(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(buffer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
+        buffer
+    }
+}
+
 /// Spawn the full app with a mock Vault server.
 /// The returned `vault_server` is a wiremock MockServer — mount expectations on it
 /// before calling API endpoints that touch Vault.

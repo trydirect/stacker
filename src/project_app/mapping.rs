@@ -172,9 +172,10 @@ impl From<&serde_json::Value> for ProjectAppPostArgs {
                 args.compose_content.is_some()
             );
             if let Some(compose) = &args.compose_content {
+                // Never log compose content: its env block carries secret values.
                 tracing::debug!(
-                    "[MAPPING] Compose content (first 500 chars): {}",
-                    &compose[..compose.len().min(500)]
+                    "[MAPPING] Compose content present ({} chars)",
+                    compose.len()
                 );
                 if let Some(image) = parse_image_from_compose(compose) {
                     tracing::info!("[MAPPING] Extracted image '{}' from compose content", image);

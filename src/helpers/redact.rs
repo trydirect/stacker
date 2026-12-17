@@ -158,6 +158,280 @@ pub fn redact_yaml_string(yaml: &str) -> String {
     }
 }
 
+// ─── env-style text redaction ─────────────────────────────────────────────────
+
+/// Replace the value of every secret-classified key in env-style text — a
+/// rendered `.env` body or a compose file — with `[REDACTED]`.
+///
+/// A key is secret when [`is_sensitive_env_key`] matches its name or when the
+/// caller's `registered_secrets` set contains it (the service-secret registry,
+/// the same classification `redact_app_environment` layers over the name
+/// heuristic).
+///
+/// Line-based, so the text survives byte-for-byte apart from masked values —
+/// no YAML parse/re-serialize round trip. Recognised shapes: `KEY=value`,
+/// `export KEY=value`, `KEY: value` and the list form `- KEY=value` /
+/// `- KEY: value`. The `=` form keeps `[REDACTED]` bare; the `:` form quotes
+/// the marker (`"[REDACTED]"`) so the YAML value stays a string. Indentation
+/// and list markers are preserved; trailing comments on a masked line are
+/// dropped with the value.
+///
+/// When a masked `KEY:` line has its value on the following lines (a YAML
+/// block scalar or a nested mapping), those lines become `# [REDACTED]`
+/// comments until the key's indent is left again — otherwise the body of
+/// `KEY: >` would still carry the secret, and `KEY: "[REDACTED]"` followed by
+/// raw continuation lines would not parse as YAML at all. Blank lines inside
+/// such a block are commented out too, so [`restore_env_values_in_text`] can
+/// invert the masking exactly.
+///
+/// Limitation: masking is key-based, so a secret under a non-secret key name
+/// survives — the same blind spot `Command::redacted_for_view` documents.
+pub fn redact_env_values_in_text(text: &str, registered_secrets: &BTreeSet<String>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut block_indent: Option<usize> = None;
+    for line in text.split('\n') {
+        let indent = line.len() - line.trim_start().len();
+        if let Some(key_indent) = block_indent {
+            if line.trim().is_empty() {
+                out.push(format!("{}# [REDACTED]", " ".repeat(key_indent + 2)));
+            } else if indent > key_indent {
+                out.push(format!("{}# [REDACTED]", " ".repeat(indent)));
+            } else {
+                block_indent = None;
+            }
+            if block_indent.is_some() {
+                continue;
+            }
+        }
+        match redact_env_line(line, registered_secrets) {
+            LineRedaction::Unchanged => out.push(line.to_string()),
+            LineRedaction::Masked(masked) => out.push(masked),
+            LineRedaction::MaskedBlock { masked, key_indent } => {
+                out.push(masked);
+                block_indent = Some(key_indent);
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// Whether a value token is the marker [`redact_env_values_in_text`] leaves
+/// behind, bare (`[REDACTED]`) or YAML-quoted (`"[REDACTED]"`).
+pub fn is_env_value_redaction_marker(value: &str) -> bool {
+    let value = value.trim();
+    value == "[REDACTED]" || value == "\"[REDACTED]\""
+}
+
+/// Mask secret values in the `content` of every file of a `config_files`-shaped
+/// JSON array (`[{name, content, …}]`), in place. The app editor's save path
+/// mirrors `config_files` into `labels.config_files` (`src/routes/project/app.rs`),
+/// so the mirror must be masked wherever the array itself is.
+pub fn redact_config_file_contents(
+    files: &mut serde_json::Value,
+    registered_secrets: &BTreeSet<String>,
+) {
+    let Some(items) = files.as_array_mut() else {
+        return;
+    };
+    for item in items {
+        if let Some(content) = item.get_mut("content") {
+            if let Some(text) = content.as_str() {
+                let redacted = redact_env_values_in_text(text, registered_secrets);
+                *content = serde_json::Value::String(redacted);
+            }
+        }
+    }
+}
+
+/// Put stored values back where `incoming` carries a redaction marker — the
+/// inverse of [`redact_env_values_in_text`], for write paths that round-trip
+/// masked read material (the app editor reads `GET .../apps` masked and saves
+/// the file content back; without this, saving would overwrite real secrets
+/// with markers).
+///
+/// For every incoming line whose value is the marker and whose key exists in
+/// `stored`, the stored line(s) for that key are written back verbatim; for a
+/// masked block, the stored header and its body lines are restored and the
+/// `# [REDACTED]` placeholder comments are dropped. Any other line — including
+/// values the caller changed for real — passes through untouched. A marker
+/// whose key is absent from `stored` is kept (nothing to restore from).
+pub fn restore_env_values_in_text(stored: &str, incoming: &str) -> String {
+    let snippets = stored_env_snippets(stored);
+    let mut out: Vec<String> = Vec::new();
+    let mut drop_placeholder_comments = false;
+    for line in incoming.split('\n') {
+        if drop_placeholder_comments && line.trim() == "# [REDACTED]" {
+            continue;
+        }
+        drop_placeholder_comments = false;
+
+        let restored = parse_env_line(line).and_then(|parsed| {
+            if !is_env_value_redaction_marker(&parsed.value) {
+                return None;
+            }
+            let snippet = snippets.get(&parsed.key)?;
+            Some(snippet.clone())
+        });
+        match restored {
+            Some(snippet) => {
+                drop_placeholder_comments = snippet.len() > 1;
+                out.extend(snippet);
+            }
+            None => out.push(line.to_string()),
+        }
+    }
+    out.join("\n")
+}
+
+/// Key → stored lines for that key. For a key whose value sits on the
+/// following lines (a YAML block scalar or a nested mapping: `KEY:` with a
+/// `>`/`|` marker or an empty value), the snippet is the header plus every
+/// following line until the key's indent is left again, blank lines included
+/// — exactly the region [`redact_env_values_in_text`] turns into placeholder
+/// comments. For a same-line value the snippet is just its line. Snippets may
+/// overlap (a nested key also belongs to its parent's block), so every key is
+/// restorable on its own.
+fn stored_env_snippets(stored: &str) -> BTreeMap<String, Vec<String>> {
+    let mut snippets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let lines: Vec<&str> = stored.split('\n').collect();
+    for start in 0..lines.len() {
+        let line = lines[start];
+        let Some(parsed) = parse_env_line(line) else {
+            continue;
+        };
+        let mut end = start + 1;
+        if parsed.value_on_following_lines {
+            let indent = line.len() - line.trim_start().len();
+            while end < lines.len() {
+                let next = lines[end];
+                if next.trim().is_empty() || next.len() - next.trim_start().len() > indent {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        snippets
+            .entry(parsed.key)
+            .or_insert_with(|| lines[start..end].iter().map(|l| l.to_string()).collect());
+    }
+    snippets
+}
+
+struct EnvLine {
+    key: String,
+    value: String,
+    /// The value sits on the following lines (YAML block scalar or nested
+    /// mapping) rather than on this one.
+    value_on_following_lines: bool,
+}
+
+/// Parse an env-style line (`KEY=value`, `export KEY=value`, `KEY: value`,
+/// `- KEY=value`), if any.
+fn parse_env_line(line: &str) -> Option<EnvLine> {
+    let trimmed = line.trim_start();
+    let body = trimmed.strip_prefix('-').unwrap_or(trimmed).trim_start();
+    let body = body.strip_prefix("export ").unwrap_or(body).trim_start();
+
+    let mut key_len = 0;
+    for (idx, ch) in body.char_indices() {
+        let ok = if idx == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-'
+        };
+        if !ok {
+            break;
+        }
+        key_len = idx + ch.len_utf8();
+    }
+    if key_len == 0 {
+        return None;
+    }
+
+    let rest = &body[key_len..];
+    let spaced = rest.trim_start();
+    let separator = spaced.chars().next()?;
+    if separator != '=' && separator != ':' {
+        return None;
+    }
+    let value = spaced[separator.len_utf8()..].trim().to_string();
+    let value_on_following_lines =
+        separator == ':' && (value.is_empty() || value.starts_with('>') || value.starts_with('|'));
+
+    Some(EnvLine {
+        key: body[..key_len].to_string(),
+        value,
+        value_on_following_lines,
+    })
+}
+
+enum LineRedaction {
+    Unchanged,
+    Masked(String),
+    MaskedBlock { masked: String, key_indent: usize },
+}
+
+fn redact_env_line(line: &str, registered_secrets: &BTreeSet<String>) -> LineRedaction {
+    let indent = line.len() - line.trim_start().len();
+    let trimmed = line.trim_start();
+    let body = trimmed.strip_prefix('-').unwrap_or(trimmed).trim_start();
+    let body = body.strip_prefix("export ").unwrap_or(body).trim_start();
+
+    let mut key_len = 0;
+    for (idx, ch) in body.char_indices() {
+        let ok = if idx == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-'
+        };
+        if !ok {
+            break;
+        }
+        key_len = idx + ch.len_utf8();
+    }
+    if key_len == 0 {
+        return LineRedaction::Unchanged;
+    }
+
+    let key = &body[..key_len];
+    if !is_sensitive_env_key(key) && !registered_secrets.contains(key) {
+        return LineRedaction::Unchanged;
+    }
+
+    let rest = &body[key_len..];
+    let spaced = rest.trim_start();
+    let Some(separator) = spaced.chars().next() else {
+        return LineRedaction::Unchanged;
+    };
+    if separator != '=' && separator != ':' {
+        return LineRedaction::Unchanged;
+    }
+
+    // Everything up to the value: indent, list marker, `export`, key and the
+    // spacing before the separator.
+    let head = &line[..line.len() - rest.len()];
+    let spacing = &rest[..rest.len() - spaced.len()];
+    let value = spaced[separator.len_utf8()..].trim();
+
+    if separator == '=' {
+        if value.is_empty() {
+            return LineRedaction::Unchanged;
+        }
+        return LineRedaction::Masked(format!("{head}{spacing}=[REDACTED]"));
+    }
+
+    // `KEY:` with the value on the following lines: a block scalar (`>`, `|`)
+    // or a nested mapping.
+    if value.is_empty() || value.starts_with('>') || value.starts_with('|') {
+        return LineRedaction::MaskedBlock {
+            masked: format!("{head}{spacing}: \"[REDACTED]\""),
+            key_indent: indent,
+        };
+    }
+    LineRedaction::Masked(format!("{head}{spacing}: \"[REDACTED]\""))
+}
+
 // ─── generated-field stripping (publish-time, key-set driven) ───────────────────
 //
 // Unlike the name-heuristic redaction above, these replace the values of an
@@ -166,7 +440,7 @@ pub fn redact_yaml_string(yaml: &str) -> String {
 // `stack_definition` never carries the author's secret values for fields the
 // installer will regenerate — fail-closed if regeneration ever doesn't run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The author-declared field policy block. Its leaf values describe *how* a
 /// field is produced (`mutability`/`type`/`length`), never a secret value, so
@@ -318,8 +592,9 @@ pub fn strip_yaml_string_for_keys(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_sensitive_env_key, redact_sensitive_json_values, redact_yaml_string,
-        strip_json_values_for_keys, strip_yaml_string_for_keys,
+        is_sensitive_env_key, redact_env_values_in_text, redact_sensitive_json_values,
+        redact_yaml_string, restore_env_values_in_text, strip_json_values_for_keys,
+        strip_yaml_string_for_keys,
     };
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -557,6 +832,87 @@ mod tests {
         let list = &out["services"]["app"]["environment"];
         assert_eq!(list[0].as_str(), Some("SECRET_KEY=${MINIO_ROOT_PASSWORD}"));
         assert_eq!(list[1].as_str(), Some("DB_PASSWORD=***REDACTED***"));
+    }
+
+    // env-style text redaction + restore
+
+    fn registered_secrets() -> BTreeSet<String> {
+        ["MY_CUSTOM_NAME".to_string()].into_iter().collect()
+    }
+
+    #[test]
+    fn env_text_masks_secret_values_and_keeps_the_rest() {
+        let text = "API_TOKEN=real-secret\nHOST=example.com\nexport DB_PASSWORD=pw123\nPUBLIC_VALUE=visible\n";
+        let out = redact_env_values_in_text(text, &BTreeSet::new());
+        assert!(!out.contains("real-secret"), "{out}");
+        assert!(!out.contains("pw123"), "{out}");
+        assert!(out.contains("API_TOKEN=[REDACTED]"), "{out}");
+        assert!(out.contains("export DB_PASSWORD=[REDACTED]"), "{out}");
+        assert!(out.contains("HOST=example.com"), "{out}");
+        assert!(out.contains("PUBLIC_VALUE=visible"), "{out}");
+    }
+
+    #[test]
+    fn env_text_masks_registered_secret_names() {
+        let text = "MY_CUSTOM_NAME=value-1\nOTHER=value-2";
+        let out = redact_env_values_in_text(text, &registered_secrets());
+        assert!(!out.contains("value-1"), "{out}");
+        assert!(out.contains("MY_CUSTOM_NAME=[REDACTED]"), "{out}");
+        assert!(out.contains("OTHER=value-2"), "{out}");
+    }
+
+    #[test]
+    fn env_text_masks_compose_shapes_and_block_bodies() {
+        let text = "services:\n  web:\n    environment:\n      API_TOKEN: compose-secret\n      - DB_PASSWORD=list-secret\n      SAFE: kept\n      BIG_SECRET: >\n        block-secret-line\n        second-line\n    image: nginx:stable\n";
+        let out = redact_env_values_in_text(text, &BTreeSet::new());
+        assert!(!out.contains("compose-secret"), "{out}");
+        assert!(!out.contains("list-secret"), "{out}");
+        assert!(!out.contains("block-secret-line"), "{out}");
+        assert!(!out.contains("second-line"), "{out}");
+        assert!(out.contains("API_TOKEN: \"[REDACTED]\""), "{out}");
+        assert!(out.contains("- DB_PASSWORD=[REDACTED]"), "{out}");
+        assert!(out.contains("SAFE: kept"), "{out}");
+        assert!(out.contains("image: nginx:stable"), "{out}");
+    }
+
+    #[test]
+    fn restore_round_trips_masked_env_text() {
+        let stored = "API_TOKEN=real-secret\nHOST=example.com\nexport DB_PASSWORD=pw123\n";
+        let masked = redact_env_values_in_text(stored, &BTreeSet::new());
+        let restored = restore_env_values_in_text(stored, &masked);
+        assert_eq!(restored, stored);
+    }
+
+    #[test]
+    fn restore_round_trips_masked_compose_text() {
+        let stored = "services:\n  web:\n    environment:\n      API_TOKEN: compose-secret\n      BIG_SECRET: >\n        block-line-1\n\n        block-line-2\n      SAFE: kept\n    image: nginx:stable\n";
+        let masked = redact_env_values_in_text(stored, &BTreeSet::new());
+        assert!(!masked.contains("compose-secret"), "{masked}");
+        let restored = restore_env_values_in_text(stored, &masked);
+        assert_eq!(restored, stored);
+    }
+
+    #[test]
+    fn restore_keeps_values_the_caller_changed() {
+        let stored = "API_TOKEN=real-secret\nHOST=example.com\n";
+        let edited = "API_TOKEN=user-changed-value\nHOST=example.com\n";
+        let restored = restore_env_values_in_text(stored, edited);
+        assert_eq!(restored, edited);
+    }
+
+    #[test]
+    fn restore_keeps_markers_with_no_stored_key() {
+        let masked = "NEW_KEY=[REDACTED]\n";
+        let restored = restore_env_values_in_text("OTHER=1\n", masked);
+        assert_eq!(restored, masked);
+    }
+
+    #[test]
+    fn restore_brings_back_an_empty_value_key() {
+        let stored = "MY_SECRET:\nSIBLING: x\n";
+        let masked = redact_env_values_in_text(stored, &BTreeSet::new());
+        let restored = restore_env_values_in_text(stored, &masked);
+        assert_eq!(restored, stored);
     }
 
     // config_contract must survive value-stripping

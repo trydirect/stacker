@@ -27,8 +27,10 @@ use sqlx::PgPool;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::helpers::redact::restore_env_values_in_text;
 use crate::project_app::hydration::{
-    hydrate_project_app, hydrate_single_app, redact_app_environment, HydratedProjectApp,
+    hydrate_project_app, hydrate_single_app, raw_config_material, redact_app_environment,
+    HydratedProjectApp,
 };
 
 async fn hydrate_apps_with_metadata(
@@ -41,6 +43,73 @@ async fn hydrate_apps_with_metadata(
         hydrated.push(hydrate_project_app(pool, project, app).await?);
     }
     Ok(hydrated)
+}
+
+/// Put stored values back where incoming `config_files[].content` carries the
+/// `[REDACTED]` marker the `GET .../apps` reads leave behind.
+///
+/// The app editor round-trips the masked content it displayed on save; left
+/// alone, the save would overwrite real secrets with the marker. Only marker
+/// values are restored — content the caller changed for real passes through
+/// untouched — and the restore source is the same raw material the read
+/// masked ([`raw_config_material`]), so masked and restored text line up
+/// exactly. Nothing is fetched or rewritten when no marker is present.
+async fn restore_masked_config_files(
+    pool: &PgPool,
+    project: &Project,
+    code: &str,
+    config_files: &Value,
+) -> Result<Value, actix_web::Error> {
+    let Some(files) = config_files.as_array() else {
+        return Ok(config_files.clone());
+    };
+    let has_markers = files.iter().any(|file| {
+        file.get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| content.contains("[REDACTED]"))
+    });
+    if !has_markers {
+        return Ok(config_files.clone());
+    }
+
+    let Some(existing) = db::project_app::fetch_by_project_and_code(pool, project.id, code)
+        .await
+        .map_err(JsonResponse::internal_server_error)?
+    else {
+        return Ok(config_files.clone());
+    };
+    let material = raw_config_material(project, &existing).await?;
+
+    let mut restored = Vec::with_capacity(files.len());
+    for file in files {
+        let mut file = file.clone();
+        let name = file.get("name").and_then(Value::as_str).map(str::to_string);
+        let content = file
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let (Some(name), Some(content)) = (name, content) {
+            if content.contains("[REDACTED]") {
+                let stored = material.file_content(&name).or_else(|| {
+                    // Compose arrives as a config file entry; fall back to the
+                    // compose body the material holds under its own key.
+                    (name == "docker-compose.yml" || name == "docker-compose.yaml")
+                        .then(|| material.compose.as_deref())
+                        .flatten()
+                });
+                if let Some(stored) = stored {
+                    if let Some(object) = file.as_object_mut() {
+                        object.insert(
+                            "content".to_string(),
+                            Value::String(restore_env_values_in_text(stored, &content)),
+                        );
+                    }
+                }
+            }
+        }
+        restored.push(file);
+    }
+    Ok(Value::Array(restored))
 }
 
 async fn ensure_no_service_secret_key_conflicts(
@@ -306,9 +375,19 @@ pub async fn create_app(
     app.labels = payload.labels.clone();
     app.enabled = payload.enabled.or(Some(true));
     app.deploy_order = payload.deploy_order;
-    app.config_files = payload.config_files.clone();
 
-    if let Some(config_files) = payload.config_files.clone() {
+    // `GET .../apps` masks secret values in `config_files[].content`, and the
+    // app editor round-trips that content on save. Put the stored values back
+    // behind the markers so a save cannot overwrite real secrets with them.
+    let config_files = match payload.config_files.as_ref() {
+        Some(files) => {
+            Some(restore_masked_config_files(pg_pool.get_ref(), &project, code, files).await?)
+        }
+        None => None,
+    };
+    app.config_files = config_files.clone();
+
+    if let Some(config_files) = config_files.clone() {
         let mut labels = app.labels.clone().unwrap_or(json!({}));
         if let Some(obj) = labels.as_object_mut() {
             obj.insert("config_files".to_string(), config_files);

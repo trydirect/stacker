@@ -7,6 +7,20 @@ use super::{
     store_configs_to_vault_from_params,
 };
 
+/// Env key names for logging — never values (secrets must not reach logs).
+fn env_keys(environment: &Option<serde_json::Value>) -> Vec<String> {
+    match environment.as_ref() {
+        Some(serde_json::Value::Object(map)) => map.keys().cloned().collect(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str())
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(key, _)| key.to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Upsert app config and sync to Vault for deploy_app
 ///
 /// IMPORTANT: This function merges incoming parameters with existing app data.
@@ -121,15 +135,15 @@ pub(crate) async fn upsert_app_config_for_deploy(
             let (incoming_app, compose_content) =
                 project_app_from_post(app_code, project.id, parameters);
             tracing::info!(
-                "[UPSERT_APP_CONFIG] Incoming app parsed - image: {}, env: {:?}",
+                "[UPSERT_APP_CONFIG] Incoming app parsed - image: {}, env_keys: {:?}",
                 incoming_app.image,
-                incoming_app.environment
+                env_keys(&incoming_app.environment)
             );
             let merged = merge_project_app(existing_app, incoming_app);
             tracing::info!(
-                "[UPSERT_APP_CONFIG] Merged app - image: {}, env: {:?}",
+                "[UPSERT_APP_CONFIG] Merged app - image: {}, env_keys: {:?}",
                 merged.image,
-                merged.environment
+                env_keys(&merged.environment)
             );
             (merged, compose_content)
         }
@@ -142,9 +156,9 @@ pub(crate) async fn upsert_app_config_for_deploy(
             let (new_app, compose_content) =
                 project_app_from_post(app_code, project.id, parameters);
             tracing::info!(
-                "[UPSERT_APP_CONFIG] New app parsed - image: {}, env: {:?}, compose_content: {}",
+                "[UPSERT_APP_CONFIG] New app parsed - image: {}, env_keys: {:?}, compose_content: {}",
                 new_app.image,
-                new_app.environment,
+                env_keys(&new_app.environment),
                 compose_content.is_some()
             );
             (new_app, compose_content)
@@ -153,11 +167,11 @@ pub(crate) async fn upsert_app_config_for_deploy(
 
     // Log final project_app before upsert
     tracing::info!(
-        "[UPSERT_APP_CONFIG] Final project_app - code: {}, name: {}, image: {}, env: {:?}, deployment_id: {:?}",
+        "[UPSERT_APP_CONFIG] Final project_app - code: {}, name: {}, image: {}, env_keys: {:?}, deployment_id: {:?}",
         project_app.code,
         project_app.name,
         project_app.image,
-        project_app.environment,
+        env_keys(&project_app.environment),
         project_app.deployment_id
     );
 

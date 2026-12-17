@@ -1,7 +1,11 @@
 use crate::db;
 use crate::forms::status_panel::{AllHealthCommandReport, HealthCommandReport};
-use crate::helpers::{AgentPgPool, JsonResponse};
+use crate::helpers::{
+    redact::{redact_config_file_contents, redact_env_values_in_text},
+    AgentPgPool, JsonResponse,
+};
 use crate::models::{Command, ProjectApp};
+use crate::project_app::hydration::{redact_environment_with_names, service_secret_names};
 use crate::project_app::is_platform_managed_app_code;
 use actix_web::{get, web, Responder, Result};
 use serde::{Deserialize, Serialize};
@@ -395,6 +399,60 @@ fn visible_project_apps(apps: Vec<ProjectApp>) -> Vec<ProjectApp> {
         .collect()
 }
 
+/// Mask secret values in the app rows of a snapshot before serialization.
+///
+/// The snapshot is a status surface: the agent never reads it (its deploy
+/// input is the unredacted `commands/wait` payload) and nothing derives
+/// behaviour from these values, so nothing here needs them in clear.
+/// `environment` is masked exactly like `GET .../env` — the name heuristic
+/// plus the registered service-secret names — and the raw file material in
+/// `config_files` gets the same key-based masking as the `GET .../apps`
+/// hydration.
+async fn redact_snapshot_apps(
+    pool: &sqlx::PgPool,
+    apps: Vec<ProjectApp>,
+) -> std::result::Result<Vec<ProjectApp>, actix_web::Error> {
+    let Some(first) = apps.first() else {
+        return Ok(apps);
+    };
+    // `project_app.project_id` references `project(id)` with no cascade-less
+    // path, so the owner row exists whenever there is an app row.
+    let owner_user_id = db::project::fetch(pool, first.project_id)
+        .await
+        .map_err(JsonResponse::<String>::internal_server_error)?
+        .map(|project| project.user_id)
+        .ok_or_else(|| {
+            JsonResponse::<String>::internal_server_error("Project not found for app rows")
+        })?;
+
+    let mut redacted_apps = Vec::with_capacity(apps.len());
+    for mut app in apps {
+        let secret_names = service_secret_names(pool, &owner_user_id, app.project_id, &app.code)
+            .await
+            .map_err(JsonResponse::<String>::internal_server_error)?;
+        let environment = app
+            .environment
+            .take()
+            .unwrap_or_else(|| serde_json::json!({}));
+        app.environment = Some(
+            redact_environment_with_names(environment, &secret_names)
+                .map_err(JsonResponse::<String>::internal_server_error)?,
+        );
+        if let Some(config_files) = app.config_files.as_mut() {
+            redact_config_file_contents(config_files, &secret_names);
+        }
+        // The app editor's save mirrors `config_files` into `labels.config_files`
+        // — the mirror carries the same raw bodies and must be masked too.
+        if let Some(labels) = app.labels.as_mut() {
+            if let Some(config_files) = labels.get_mut("config_files") {
+                redact_config_file_contents(config_files, &secret_names);
+            }
+        }
+        redacted_apps.push(app);
+    }
+    Ok(redacted_apps)
+}
+
 #[tracing::instrument(name = "Get deployment snapshot", skip_all)]
 #[get("/deployments/{deployment_hash}")]
 pub async fn snapshot_handler(
@@ -446,7 +504,23 @@ pub async fn snapshot_handler(
     .await
     .map_err(JsonResponse::<String>::internal_server_error)?;
 
-    tracing::debug!("[SNAPSHOT HANDLER] Commands : {:?}", commands);
+    // `parameters` carries the rendered env and file bodies of every
+    // `deploy_app` — mask it like the seven other command read surfaces do.
+    // The agent never reads this response: its deploy payload is the unmasked
+    // `commands/wait` item, which is the by-design secret channel.
+    let commands: Vec<Command> = commands
+        .into_iter()
+        .map(Command::redacted_for_view)
+        .collect();
+
+    tracing::debug!(
+        "[SNAPSHOT HANDLER] Commands : {} recent (ids: {:?})",
+        commands.len(),
+        commands
+            .iter()
+            .map(|c| c.command_id.as_str())
+            .collect::<Vec<_>>()
+    );
     // Fetch deployment to get project_id
     let deployment =
         db::deployment::fetch_by_deployment_hash(agent_pool.get_ref(), &deployment_hash)
@@ -476,7 +550,11 @@ pub async fn snapshot_handler(
     let apps_for_seeding = apps.clone();
     let apps = visible_project_apps(apps);
 
-    tracing::debug!("[SNAPSHOT HANDLER] Apps : {:?}", apps);
+    tracing::debug!(
+        "[SNAPSHOT HANDLER] Apps : {} rows (codes: {:?})",
+        apps.len(),
+        apps.iter().map(|a| a.code.as_str()).collect::<Vec<_>>()
+    );
 
     // The newest health report, asked for directly.
     //
@@ -551,6 +629,8 @@ pub async fn snapshot_handler(
     });
     tracing::debug!("[SNAPSHOT HANDLER] Agent Snapshot : {:?}", agent_snapshot);
 
+    let apps = redact_snapshot_apps(agent_pool.get_ref(), apps).await?;
+
     let resp = SnapshotResponse {
         project_id: deployment.as_ref().map(|d| d.project_id),
         agent: agent_snapshot,
@@ -559,7 +639,15 @@ pub async fn snapshot_handler(
         apps,
     };
 
-    tracing::info!("[SNAPSHOT HANDLER] Snapshot response prepared: {:?}", resp);
+    // Counts and ids only: the response body carries rendered env and command
+    // parameters, which must not reach the logs at any level.
+    tracing::info!(
+        "[SNAPSHOT HANDLER] Snapshot response prepared: project_id={:?}, commands={}, containers={}, apps={:?}",
+        resp.project_id,
+        resp.commands.len(),
+        resp.containers.len(),
+        resp.apps.iter().map(|a| a.code.as_str()).collect::<Vec<_>>()
+    );
     Ok(JsonResponse::build()
         .set_item(resp)
         .ok("Snapshot fetched successfully"))
@@ -633,6 +721,12 @@ pub async fn project_snapshot_handler(
         db::command::fetch_recent_by_deployment(agent_pool.get_ref(), &deployment_hash, 50, true)
             .await
             .map_err(JsonResponse::<String>::internal_server_error)?;
+    // Same masking as the deployment snapshot: `parameters` is the rendered
+    // env of past `deploy_app` runs and must not leave on a status surface.
+    let commands: Vec<Command> = commands
+        .into_iter()
+        .map(Command::redacted_for_view)
+        .collect();
 
     let deployment =
         db::deployment::fetch_by_deployment_hash(agent_pool.get_ref(), &deployment_hash)
@@ -685,6 +779,8 @@ pub async fn project_snapshot_handler(
         latest_all_health.as_ref(),
         latest_health.as_ref(),
     );
+
+    let apps = redact_snapshot_apps(agent_pool.get_ref(), apps).await?;
 
     let resp = SnapshotResponse {
         project_id: Some(project_id),

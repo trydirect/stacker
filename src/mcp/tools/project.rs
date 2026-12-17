@@ -5,10 +5,29 @@ use crate::connectors::user_service::UserServiceClient;
 use crate::db;
 use crate::mcp::protocol::{Tool, ToolContent};
 use crate::mcp::registry::{ToolContext, ToolHandler};
+use crate::models::ProjectApp;
 use crate::services::ProjectAppService;
 use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Mask the env of one app row for a tool result — the same redaction
+/// `GET .../env` applies (name heuristic plus registered service-secret
+/// names). MCP results are read surfaces; the deploy channel carries values.
+async fn redacted_app_environment(
+    context: &ToolContext,
+    project_user_id: &str,
+    app: &ProjectApp,
+) -> Result<Value, String> {
+    crate::project_app::hydration::redact_app_environment(
+        &context.pg_pool,
+        project_user_id,
+        app.project_id,
+        &app.code,
+        app.environment.clone().unwrap_or_else(|| json!({})),
+    )
+    .await
+}
 
 fn build_project_payload(
     name: &str,
@@ -637,6 +656,8 @@ impl ToolHandler for ListProjectAppsTool {
                 .map_err(|e| format!("Failed to fetch apps: {}", e))?;
 
             for app in apps {
+                let environment =
+                    redacted_app_environment(&context, &project.user_id, &app).await?;
                 all_apps.push(json!({
                     "project_id": app.project_id,
                     "project_name": project.name,
@@ -648,7 +669,7 @@ impl ToolHandler for ListProjectAppsTool {
                     "networks": app.networks,
                     "domain": app.domain,
                     "ssl_enabled": app.ssl_enabled,
-                    "environment": app.environment,
+                    "environment": environment,
                     "enabled": app.enabled,
                     "parent_app_code": app.parent_app_code,
                     "config_version": app.config_version,
@@ -674,6 +695,8 @@ impl ToolHandler for ListProjectAppsTool {
                         .map_err(|e| format!("Failed to fetch apps: {}", e))?;
 
                 for app in apps {
+                    let environment =
+                        redacted_app_environment(&context, &project.user_id, &app).await?;
                     all_apps.push(json!({
                         "project_id": app.project_id,
                         "project_name": project.name,
@@ -686,7 +709,7 @@ impl ToolHandler for ListProjectAppsTool {
                         "networks": app.networks,
                         "domain": app.domain,
                         "ssl_enabled": app.ssl_enabled,
-                        "environment": app.environment,
+                        "environment": environment,
                         "enabled": app.enabled,
                         "parent_app_code": app.parent_app_code,
                         "config_version": app.config_version,
@@ -713,6 +736,8 @@ impl ToolHandler for ListProjectAppsTool {
                         .map(|d| d.deployment_hash);
 
                 for app in apps {
+                    let environment =
+                        redacted_app_environment(&context, &project.user_id, &app).await?;
                     all_apps.push(json!({
                         "project_id": app.project_id,
                         "project_name": project.name.clone(),
@@ -725,7 +750,7 @@ impl ToolHandler for ListProjectAppsTool {
                         "networks": app.networks,
                         "domain": app.domain,
                         "ssl_enabled": app.ssl_enabled,
-                        "environment": app.environment,
+                        "environment": environment,
                         "enabled": app.enabled,
                         "parent_app_code": app.parent_app_code,
                         "config_version": app.config_version,
