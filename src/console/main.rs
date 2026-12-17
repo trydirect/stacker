@@ -64,6 +64,9 @@ enum DebugCommands {
         #[arg(long)]
         json: String,
     },
+    /// Check every dependency (database, Redis, RabbitMQ, Vault, ...) and
+    /// print a table
+    Health {},
     /// Apply category_mapping.csv: merge duplicate categories, re-file
     /// templates, rewrite tags
     Recategorize {
@@ -408,6 +411,9 @@ fn get_command(
             )),
             DebugCommands::Dockerhub { json } => Ok(Box::new(
                 stacker::console::commands::debug::DockerhubCommand::new(json),
+            )),
+            DebugCommands::Health {} => Ok(Box::new(
+                stacker::console::commands::debug::HealthCommand::new(),
             )),
             DebugCommands::Recategorize { map, dry_run } => Ok(Box::new(
                 stacker::console::commands::debug::RecategorizeCommand::new(map, dry_run),

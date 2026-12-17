@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added - dependency table in the server log and `console debug health`
+
+- At startup the server checks every dependency (database, Redis, RabbitMQ,
+  Vault, User Service, Install Service, Docker Hub) and prints one table to
+  the log: status, response time, reason and address, credentials stripped.
+  The public `/health_check` shows only the overall status, so this is where
+  to look when it says `degraded`.
+- `console debug health` prints the same table on demand, from inside the
+  container: `docker exec <container> ./console debug health`.
+
 ## [0.3.12] — 2026-12-15
 
 ### Fixed — an unreachable Stacker API no longer reports a failed deployment (BUGS #71, #459)
