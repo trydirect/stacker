@@ -13,6 +13,19 @@ use stacker::models::{Command, CommandPriority};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
+// Value-class fixtures: shaped like real connection strings and tokens but
+// obviously fake (`demo`, zero runs). This repository is public — nothing
+// here may look like a working credential.
+const URL_WITH_PASSWORD: &str =
+    "postgresql://demo_user:demo_pass_12345@db.internal.example:5432/demo"; // pragma: allowlist secret
+const URL_WITH_PASSWORD_MASKED: &str =
+    "postgresql://demo_user:[REDACTED]@db.internal.example:5432/demo"; // pragma: allowlist secret
+const ENDPOINT_WITH_PASSWORD: &str =
+    "https://demo_user:demo_pass_12345@api.internal.example:8443/hook"; // pragma: allowlist secret
+const ENDPOINT_WITH_PASSWORD_MASKED: &str =
+    "https://demo_user:[REDACTED]@api.internal.example:8443/hook"; // pragma: allowlist secret
+const URL_PASSWORD_CLEARTEXT: &str = "demo_pass_12345"; // pragma: allowlist secret
+
 static APP: OnceCell<common::TestAppWithVaultShared> = OnceCell::const_new();
 static VAULT_MOCK_READY: OnceCell<()> = OnceCell::const_new();
 
@@ -73,7 +86,9 @@ async fn seed_deployment(app: &common::TestAppWithVaultFresh, name: &str) -> (i3
 }
 
 /// Seed an app row (raw values — writes are not masked) through the public
-/// create endpoint.
+/// create endpoint. The env always carries one key-based secret (`API_TOKEN`
+/// per call) and one value-class secret (`DATABASE_URL`, whose password hides
+/// under a name no heuristic matches).
 async fn seed_app(
     app: &common::TestAppWithVaultFresh,
     project_id: i32,
@@ -81,6 +96,8 @@ async fn seed_app(
     env: Value,
     config_files: Value,
 ) {
+    let mut env = env;
+    env["DATABASE_URL"] = json!(URL_WITH_PASSWORD);
     let response = reqwest::Client::new()
         .post(format!("{}/project/{}/apps", app.address, project_id))
         .bearer_auth("test-bearer-token")
@@ -122,6 +139,7 @@ async fn seed_command(
             "env_vars": { "API_TOKEN": secret },
             "config_files": [{ "name": ".env", "content": format!("API_TOKEN={}", secret) }],
             "compose_content": format!("services:\n  web:\n    environment:\n      API_TOKEN: {}", secret),
+            "endpoint": ENDPOINT_WITH_PASSWORD,
         }
     }));
     let saved = stacker::db::command::insert(&app.db_pool, &command)
@@ -168,6 +186,10 @@ fn assert_snapshot_is_redacted(body: &str, snapshot: &Value, secret: &str) {
         !body.contains(secret),
         "the secret value must not appear anywhere in the snapshot response: {body}"
     );
+    assert!(
+        !body.contains(URL_PASSWORD_CLEARTEXT),
+        "value-level secrets (URL passwords) must not appear in the snapshot: {body}"
+    );
 
     let app = &snapshot["apps"][0];
     assert_eq!(
@@ -175,6 +197,10 @@ fn assert_snapshot_is_redacted(body: &str, snapshot: &Value, secret: &str) {
         "app env must be masked like GET .../env"
     );
     assert_eq!(app["environment"]["VISIBLE_SETTING"], "visible-value");
+    assert_eq!(
+        app["environment"]["DATABASE_URL"], URL_WITH_PASSWORD_MASKED,
+        "a URL password under an unrecognised key name must still be masked"
+    );
 
     let env_file = app["config_files"]
         .as_array()
@@ -189,11 +215,19 @@ fn assert_snapshot_is_redacted(body: &str, snapshot: &Value, secret: &str) {
         content.contains("VISIBLE_SETTING=visible-value"),
         "{content}"
     );
+    assert!(
+        content.contains(URL_WITH_PASSWORD_MASKED),
+        "config file URL passwords must be masked: {content}"
+    );
 
     let parameters = &snapshot["commands"][0]["parameters"];
     assert_eq!(
         parameters["parameters"]["env_vars"]["API_TOKEN"], "<redacted>",
         "command parameters must be masked like the other command read APIs"
+    );
+    assert_eq!(
+        parameters["parameters"]["endpoint"], ENDPOINT_WITH_PASSWORD_MASKED,
+        "value-level secrets in command parameters must be masked"
     );
     assert_eq!(
         parameters["parameters"]["config_files"][0]["content"],
@@ -215,7 +249,7 @@ async fn snapshot_response_carries_no_secret_values() {
         project_id,
         &code,
         json!({ "API_TOKEN": secret, "VISIBLE_SETTING": "visible-value" }),
-        json!([{ "name": ".env", "content": format!("API_TOKEN={}\nVISIBLE_SETTING=visible-value", secret) }]),
+        json!([{ "name": ".env", "content": format!("API_TOKEN={}\nDATABASE_URL={}\nVISIBLE_SETTING=visible-value", secret, URL_WITH_PASSWORD) }]),
     )
     .await;
     seed_command(&app, &deployment_hash, &secret, false).await;
@@ -244,7 +278,7 @@ async fn project_snapshot_carries_no_secret_values() {
         project_id,
         &code,
         json!({ "API_TOKEN": secret, "VISIBLE_SETTING": "visible-value" }),
-        json!([{ "name": ".env", "content": format!("API_TOKEN={}\nVISIBLE_SETTING=visible-value", secret) }]),
+        json!([{ "name": ".env", "content": format!("API_TOKEN={}\nDATABASE_URL={}\nVISIBLE_SETTING=visible-value", secret, URL_WITH_PASSWORD) }]),
     )
     .await;
     seed_command(&app, &deployment_hash, &secret, false).await;
@@ -307,6 +341,10 @@ async fn agent_command_wait_still_delivers_full_parameters() {
         .as_str()
         .expect("compose_content is a string")
         .contains(&secret));
+    assert_eq!(
+        parameters["parameters"]["endpoint"], ENDPOINT_WITH_PASSWORD,
+        "the deploy channel must keep delivering URL passwords unmasked"
+    );
 }
 
 #[tokio::test]
@@ -323,7 +361,7 @@ async fn snapshot_logs_carry_no_secret_values() {
         project_id,
         &code,
         json!({ "API_TOKEN": secret }),
-        json!([{ "name": ".env", "content": format!("API_TOKEN={}", secret) }]),
+        json!([{ "name": ".env", "content": format!("API_TOKEN={}\nDATABASE_URL={}", secret, URL_WITH_PASSWORD) }]),
     )
     .await;
     seed_command(&app, &deployment_hash, &secret, false).await;
@@ -345,6 +383,10 @@ async fn snapshot_logs_carry_no_secret_values() {
     assert!(
         !contents.contains(&secret),
         "no log line may carry a secret value: {contents}"
+    );
+    assert!(
+        !contents.contains(URL_PASSWORD_CLEARTEXT),
+        "no log line may carry a value-level secret: {contents}"
     );
 }
 
@@ -395,5 +437,9 @@ async fn deploy_upsert_logs_carry_no_secret_values() {
     assert!(
         !contents.contains(&secret),
         "no log line may carry a secret value: {contents}"
+    );
+    assert!(
+        !contents.contains(URL_PASSWORD_CLEARTEXT),
+        "no log line may carry a value-level secret: {contents}"
     );
 }
