@@ -185,6 +185,26 @@ mod tests {
                 name: "mock".into(),
             })
         }
+        async fn delete_server(
+            &self,
+            _t: &str,
+            _s: i64,
+        ) -> Result<
+            crate::connectors::hetzner::HetznerDeleteOutcome,
+            crate::connectors::ConnectorError,
+        > {
+            unreachable!("the bake path never deletes servers")
+        }
+        async fn delete_firewall(
+            &self,
+            _t: &str,
+            _f: i64,
+        ) -> Result<
+            crate::connectors::hetzner::HetznerDeleteOutcome,
+            crate::connectors::ConnectorError,
+        > {
+            unreachable!("the bake path never deletes firewalls")
+        }
     }
 
     /// A connector that cannot match the target — the shape of a wrong
@@ -246,6 +266,26 @@ mod tests {
             crate::connectors::ConnectorError,
         > {
             unreachable!()
+        }
+        async fn delete_server(
+            &self,
+            _t: &str,
+            _s: i64,
+        ) -> Result<
+            crate::connectors::hetzner::HetznerDeleteOutcome,
+            crate::connectors::ConnectorError,
+        > {
+            unreachable!("the bake path never deletes servers")
+        }
+        async fn delete_firewall(
+            &self,
+            _t: &str,
+            _f: i64,
+        ) -> Result<
+            crate::connectors::hetzner::HetznerDeleteOutcome,
+            crate::connectors::ConnectorError,
+        > {
+            unreachable!("the bake path never deletes firewalls")
         }
     }
 

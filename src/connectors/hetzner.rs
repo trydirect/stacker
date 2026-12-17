@@ -83,6 +83,33 @@ pub struct HetznerFirewallResult {
     pub name: String,
 }
 
+/// What a delete call found at the provider: the resource was deleted by this
+/// call, or it was already gone (404). Both are the same end state for the
+/// caller — a retried delete must not fail because the first one worked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HetznerDeleteOutcome {
+    Deleted,
+    AlreadyGone,
+}
+
+/// Response envelope of a resource delete (`DELETE /servers/{id}`,
+/// `DELETE /firewalls/{id}`) and of an action lookup. Hetzner answers with the
+/// delete action; it is `null`/absent when the API has nothing to report.
+#[derive(Debug, Deserialize)]
+struct HetznerActionEnvelope {
+    action: Option<HetznerActionBody>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HetznerActionBody {
+    id: i64,
+    status: String,
+}
+
+/// Bounded wait for a delete action: polls while the action is `running`.
+const DELETE_ACTION_POLLS: usize = 30;
+const DELETE_ACTION_POLL_INTERVAL_MS: u64 = 1000;
+
 #[async_trait]
 pub trait HetznerCloudConnector: Send + Sync {
     async fn create_server_snapshot(
@@ -121,6 +148,24 @@ pub trait HetznerCloudConnector: Send + Sync {
         rules: Vec<HetznerFirewallRule>,
         server_id: i64,
     ) -> Result<HetznerFirewallResult, ConnectorError>;
+
+    /// Delete a server the account owns (`DELETE /servers/{id}`), waiting for
+    /// the provider's delete action to settle so the caller can safely remove
+    /// the records that point at it afterwards. A 404 means the server is
+    /// already gone — same end state.
+    async fn delete_server(
+        &self,
+        token: &str,
+        server_id: i64,
+    ) -> Result<HetznerDeleteOutcome, ConnectorError>;
+
+    /// Delete a cloud firewall (`DELETE /firewalls/{id}`). Same semantics as
+    /// [`HetznerCloudConnector::delete_server`].
+    async fn delete_firewall(
+        &self,
+        token: &str,
+        firewall_id: i64,
+    ) -> Result<HetznerDeleteOutcome, ConnectorError>;
 
     /// Resolve a snapshot target to the provider's server id without acting on
     /// it. Exposed so a caller that is about to modify the machine can confirm
@@ -192,6 +237,107 @@ impl HetznerCloudClient {
                         .to_string(),
                 )
             })
+    }
+
+    /// Wait for a delete action to settle. The resource must actually be gone
+    /// before the caller removes the platform records pointing at it — a record
+    /// deleted while the provider is still deleting leaves the user's next push
+    /// waiting on a dead address. An action that is no longer queryable (404)
+    /// has settled too: the resource is gone from the account.
+    async fn wait_for_delete_action(
+        &self,
+        token: &str,
+        action: Option<&HetznerActionBody>,
+    ) -> Result<(), ConnectorError> {
+        let Some(action) = action else {
+            return Ok(());
+        };
+        if action.status != "running" {
+            if action.status == "error" {
+                return Err(ConnectorError::HttpError(format!(
+                    "Hetzner delete action {} failed",
+                    action.id
+                )));
+            }
+            return Ok(());
+        }
+        for attempt in 0..DELETE_ACTION_POLLS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(DELETE_ACTION_POLL_INTERVAL_MS)).await;
+            }
+            let response = self
+                .http_client
+                .get(format!("{}/actions/{}", self.base_url, action.id))
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(ConnectorError::from)?;
+            let status = response.status();
+            if status.as_u16() == 404 {
+                return Ok(());
+            }
+            if !status.is_success() {
+                return Err(error_with_body(response, "Hetzner action lookup failed").await);
+            }
+            let body: HetznerActionEnvelope = response
+                .json()
+                .await
+                .map_err(|err| ConnectorError::InvalidResponse(err.to_string()))?;
+            let status = body
+                .action
+                .as_ref()
+                .map(|action| action.status.as_str())
+                .unwrap_or("success");
+            match status {
+                "running" | "started" => continue,
+                "error" => {
+                    return Err(ConnectorError::HttpError(format!(
+                        "Hetzner delete action {} failed",
+                        action.id
+                    )))
+                }
+                _ => return Ok(()),
+            }
+        }
+        Err(ConnectorError::HttpError(format!(
+            "timed out waiting for Hetzner delete action {}",
+            action.id
+        )))
+    }
+
+    /// `DELETE {base}/{resource}/{id}` with the shared delete semantics:
+    /// 404 = already gone, other failures carry the provider's body, success
+    /// waits for the delete action.
+    async fn delete_resource(
+        &self,
+        token: &str,
+        resource: &str,
+        id: i64,
+    ) -> Result<HetznerDeleteOutcome, ConnectorError> {
+        let response = self
+            .http_client
+            .delete(format!("{}/{}/{}", self.base_url, resource, id))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(ConnectorError::from)?;
+
+        let status = response.status();
+        if status.as_u16() == 404 {
+            return Ok(HetznerDeleteOutcome::AlreadyGone);
+        }
+        if !status.is_success() {
+            return Err(
+                error_with_body(response, &format!("Hetzner delete-{resource} failed")).await,
+            );
+        }
+        let body: HetznerActionEnvelope = response
+            .json()
+            .await
+            .map_err(|err| ConnectorError::InvalidResponse(err.to_string()))?;
+        self.wait_for_delete_action(token, body.action.as_ref())
+            .await?;
+        Ok(HetznerDeleteOutcome::Deleted)
     }
 }
 
@@ -415,6 +561,22 @@ impl HetznerCloudConnector for HetznerCloudClient {
             id: body.firewall.id,
             name: body.firewall.name,
         })
+    }
+
+    async fn delete_server(
+        &self,
+        token: &str,
+        server_id: i64,
+    ) -> Result<HetznerDeleteOutcome, ConnectorError> {
+        self.delete_resource(token, "servers", server_id).await
+    }
+
+    async fn delete_firewall(
+        &self,
+        token: &str,
+        firewall_id: i64,
+    ) -> Result<HetznerDeleteOutcome, ConnectorError> {
+        self.delete_resource(token, "firewalls", firewall_id).await
     }
 }
 
@@ -1198,5 +1360,108 @@ mod tests {
         let result = client.list_server_types("bad-token").await;
 
         assert!(matches!(result, Err(ConnectorError::Unauthorized(_))));
+    }
+
+    #[tokio::test]
+    async fn delete_server_waits_for_the_action() {
+        let api = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/servers/1"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "action": { "id": 77, "status": "running", "command": "delete_server", "resources": [] },
+                "resources": [{ "id": 1, "type": "server" }]
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/actions/77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "action": { "id": 77, "status": "success", "command": "delete_server", "resources": [] }
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+
+        let client = HetznerCloudClient::new(api.uri()).unwrap();
+        let outcome = client.delete_server("test-token", 1).await.unwrap();
+
+        assert_eq!(outcome, HetznerDeleteOutcome::Deleted);
+    }
+
+    #[tokio::test]
+    async fn delete_server_reports_already_gone_and_polls_nothing() {
+        let api = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/servers/1"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "error": { "code": "not_found" }
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+
+        let client = HetznerCloudClient::new(api.uri()).unwrap();
+        let outcome = client.delete_server("test-token", 1).await.unwrap();
+
+        assert_eq!(outcome, HetznerDeleteOutcome::AlreadyGone);
+        let requests = api.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.method != wiremock::http::Method::Get),
+            "a 404 needs no action lookup: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_carries_the_provider_body() {
+        let api = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/servers/1"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                "error": { "code": "service_error", "message": "oops" }
+            })))
+            .mount(&api)
+            .await;
+
+        let client = HetznerCloudClient::new(api.uri()).unwrap();
+        let error = client.delete_server("test-token", 1).await.unwrap_err();
+
+        match error {
+            ConnectorError::HttpError(message) => assert!(message.contains("oops"), "{message}"),
+            other => panic!("expected an HttpError carrying the body, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_firewall_deletes_or_reports_already_gone() {
+        let api = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/firewalls/9"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "action": { "id": 88, "status": "success", "command": "delete_firewall", "resources": [] },
+                "resources": [{ "id": 9, "type": "firewall" }]
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/firewalls/10"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&api)
+            .await;
+
+        let client = HetznerCloudClient::new(api.uri()).unwrap();
+        assert_eq!(
+            client.delete_firewall("test-token", 9).await.unwrap(),
+            HetznerDeleteOutcome::Deleted
+        );
+        assert_eq!(
+            client.delete_firewall("test-token", 10).await.unwrap(),
+            HetznerDeleteOutcome::AlreadyGone
+        );
     }
 }
