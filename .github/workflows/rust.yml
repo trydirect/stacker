@@ -82,7 +82,9 @@ jobs:
   test:
     name: Run CLI tests (shard ${{ matrix.shard }}/${{ matrix.shards }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 20 was not enough: a shard spends ~12 min compiling before its tests and
+    # BDD, and the job was cancelled at the old limit (BDD never ran).
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
