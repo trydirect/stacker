@@ -241,6 +241,7 @@ struct HetznerServersResponse {
 
 #[derive(Debug, Deserialize)]
 struct HetznerServer {
+    id: i64,
     name: String,
     #[serde(default)]
     status: Option<String>,
@@ -279,6 +280,12 @@ fn find_matching_hetzner_server<'a>(
     servers: &'a [HetznerServer],
     stacker_server: &models::Server,
 ) -> Option<&'a HetznerServer> {
+    // Identity is the provider's: a stored provider id is exact, name/IP
+    // matching remains only for rows created before the column existed.
+    if let Some(expected_id) = stacker_server.provider_server_id {
+        return servers.iter().find(|server| server.id == expected_id);
+    }
+
     let expected_name = stacker_server
         .name
         .as_deref()
@@ -290,10 +297,18 @@ fn find_matching_hetzner_server<'a>(
         .map(str::trim)
         .filter(|ip| !ip.is_empty());
 
-    servers.iter().find(|server| {
+    let matched = servers.iter().find(|server| {
         expected_name.is_some_and(|name| server.name == name)
             || expected_ip.is_some_and(|ip| hetzner_server_ip(server) == Some(ip))
-    })
+    });
+    if matched.is_some() {
+        tracing::warn!(
+            "matched Hetzner server '{}' by name/IP fallback (server row has no \
+             provider_server_id); storing the id now",
+            stacker_server.id
+        );
+    }
+    matched
 }
 
 async fn verify_tcp_reachable(host: &str, port: i32, timeout_secs: u64) -> Result<(), String> {
@@ -315,7 +330,7 @@ async fn verify_tcp_reachable(host: &str, port: i32, timeout_secs: u64) -> Resul
 async fn validate_hetzner_reused_server(
     cloud: &models::Cloud,
     server: &models::Server,
-) -> Result<(), String> {
+) -> Result<Option<i64>, String> {
     let display_name = server_display_name(server);
     let cloud = reveal_cloud_credentials(cloud);
     let token = cloud
@@ -394,13 +409,15 @@ async fn validate_hetzner_reused_server(
             })?;
     }
 
-    Ok(())
+    // Hand the provider identity back to the caller: it is what later provider
+    // actions (delete, bake) must key on.
+    Ok(Some(provider_server.id))
 }
 
 async fn validate_reused_cloud_server(
     cloud: &models::Cloud,
     server: &models::Server,
-) -> Result<(), String> {
+) -> Result<Option<i64>, String> {
     let provider = normalized_provider(&cloud.provider);
     let has_existing_ip = server
         .srv_ip
@@ -409,7 +426,7 @@ async fn validate_reused_cloud_server(
         .is_some_and(|ip| !ip.is_empty());
 
     if provider == "own" || !has_existing_ip {
-        return Ok(());
+        return Ok(None);
     }
 
     if is_hetzner_provider(&provider) {
@@ -420,7 +437,32 @@ async fn validate_reused_cloud_server(
         "Reused cloud server validation is not implemented for provider '{}'; proceeding with existing behavior",
         cloud.provider
     );
-    Ok(())
+    Ok(None)
+}
+
+/// A deploy that fails validation right after creating its server row must not
+/// leave the row behind: rows orphaned that way are how a project accumulates
+/// servers whose recorded IPs belong to other machines.
+async fn cleanup_server_row_after_failed_validation(
+    pg_pool: &PgPool,
+    user_id: &str,
+    server: &models::Server,
+    created_here: bool,
+) {
+    if !created_here {
+        return;
+    }
+    match db::server::delete(pg_pool, server.id, user_id).await {
+        Ok(_) => tracing::info!(
+            "removed server row {} created by a deploy that failed validation",
+            server.id
+        ),
+        Err(err) => tracing::error!(
+            "failed to remove server row {} after failed validation: {}",
+            server.id,
+            err
+        ),
+    }
 }
 
 async fn validate_hetzner_server_type(
@@ -1823,7 +1865,7 @@ pub(crate) async fn deploy_project(
     };
 
     // Handle server: if server_id provided, update existing; otherwise create new
-    let server = if let Some(server_id) = form.server.server_id {
+    let (server, created_here) = if let Some(server_id) = form.server.server_id {
         // Update existing server
         let existing = db::server::fetch(pg_pool, server_id)
             .await
@@ -1854,9 +1896,10 @@ pub(crate) async fn deploy_project(
             server.connection_mode = form.server.connection_mode.clone().unwrap();
         }
 
-        db::server::update(pg_pool, server).await.map_err(|_| {
+        let row = db::server::update(pg_pool, server).await.map_err(|_| {
             JsonResponse::<models::Server>::build().internal_server_error("Failed to update server")
-        })?
+        })?;
+        (row, false)
     } else {
         // Create new server
         let mut server: models::Server = (&form.server).into();
@@ -1867,22 +1910,48 @@ pub(crate) async fn deploy_project(
             server.cloud_id = Some(cloud_creds.id);
         }
 
-        db::server::insert(pg_pool, server).await.map_err(|_| {
+        let row = db::server::insert(pg_pool, server).await.map_err(|_| {
             JsonResponse::<models::Server>::build().internal_server_error("Internal Server Error")
-        })?
+        })?;
+        (row, true)
     };
 
-    validate_reused_cloud_server(&cloud_creds, &server)
-        .await
-        .map_err(|msg| JsonResponse::<models::Project>::build().bad_request(msg))?;
+    let reused_provider_id = match validate_reused_cloud_server(&cloud_creds, &server).await {
+        Ok(provider_id) => provider_id,
+        Err(msg) => {
+            cleanup_server_row_after_failed_validation(pg_pool, &user.id, &server, created_here)
+                .await;
+            return Err(JsonResponse::<models::Project>::build().bad_request(msg));
+        }
+    };
 
-    validate_hetzner_server_type(
+    if let Err(msg) = validate_hetzner_server_type(
         &cloud_creds,
         server.server.as_deref().unwrap_or(""),
         server.region.as_deref(),
     )
     .await
-    .map_err(|msg| JsonResponse::<models::Project>::build().bad_request(msg))?;
+    {
+        cleanup_server_row_after_failed_validation(pg_pool, &user.id, &server, created_here).await;
+        return Err(JsonResponse::<models::Project>::build().bad_request(msg));
+    }
+
+    // Store the provider identity while the provider confirms it: later
+    // provider actions (delete, bake) key on the stored id instead of IP/name.
+    if let Some(provider_server_id) = reused_provider_id {
+        if server.provider_server_id != Some(provider_server_id) {
+            if let Err(err) =
+                db::server::update_provider_server_id(pg_pool, server.id, provider_server_id).await
+            {
+                tracing::warn!(
+                    "could not store provider server id {} for server {}: {}",
+                    provider_server_id,
+                    server.id,
+                    err
+                );
+            }
+        }
+    }
 
     ensure_default_status_panel_npm_credentials(
         user,
@@ -2124,7 +2193,7 @@ pub async fn saved_item(
     }
 
     // Handle server: if server_id provided, update existing; otherwise create new
-    let server = if let Some(server_id) = form.server.server_id {
+    let (server, created_here) = if let Some(server_id) = form.server.server_id {
         // Update existing server
         let existing = db::server::fetch(pg_pool.get_ref(), server_id)
             .await
@@ -2156,12 +2225,13 @@ pub async fn saved_item(
         }
         server.cloud_id = Some(cloud_id);
 
-        db::server::update(pg_pool.get_ref(), server)
+        let row = db::server::update(pg_pool.get_ref(), server)
             .await
             .map_err(|_| {
                 JsonResponse::<models::Server>::build()
                     .internal_server_error("Failed to update server")
-            })?
+            })?;
+        (row, false)
     } else {
         // Create new server
         let mut server: models::Server = (&form.server).into();
@@ -2169,25 +2239,66 @@ pub async fn saved_item(
         server.project_id = id;
         server.cloud_id = Some(cloud_id);
 
-        db::server::insert(pg_pool.get_ref(), server)
+        let row = db::server::insert(pg_pool.get_ref(), server)
             .await
             .map_err(|_| {
                 JsonResponse::<models::Server>::build()
                     .internal_server_error("Failed to create server")
-            })?
+            })?;
+        (row, true)
     };
 
-    validate_reused_cloud_server(&cloud, &server)
-        .await
-        .map_err(|msg| JsonResponse::<models::Project>::build().bad_request(msg))?;
+    let reused_provider_id = match validate_reused_cloud_server(&cloud, &server).await {
+        Ok(provider_id) => provider_id,
+        Err(msg) => {
+            cleanup_server_row_after_failed_validation(
+                pg_pool.get_ref(),
+                &user.id,
+                &server,
+                created_here,
+            )
+            .await;
+            return Err(JsonResponse::<models::Project>::build().bad_request(msg));
+        }
+    };
 
-    validate_hetzner_server_type(
+    if let Err(msg) = validate_hetzner_server_type(
         &cloud,
         server.server.as_deref().unwrap_or(""),
         server.region.as_deref(),
     )
     .await
-    .map_err(|msg| JsonResponse::<models::Project>::build().bad_request(msg))?;
+    {
+        cleanup_server_row_after_failed_validation(
+            pg_pool.get_ref(),
+            &user.id,
+            &server,
+            created_here,
+        )
+        .await;
+        return Err(JsonResponse::<models::Project>::build().bad_request(msg));
+    }
+
+    // Store the provider identity while the provider confirms it: later
+    // provider actions (delete, bake) key on the stored id instead of IP/name.
+    if let Some(provider_server_id) = reused_provider_id {
+        if server.provider_server_id != Some(provider_server_id) {
+            if let Err(err) = db::server::update_provider_server_id(
+                pg_pool.get_ref(),
+                server.id,
+                provider_server_id,
+            )
+            .await
+            {
+                tracing::warn!(
+                    "could not store provider server id {} for server {}: {}",
+                    provider_server_id,
+                    server.id,
+                    err
+                );
+            }
+        }
+    }
 
     ensure_default_status_panel_npm_credentials(
         user.as_ref(),
@@ -2444,7 +2555,12 @@ mod tests {
     }
 
     fn htz_server(name: &str, ip: &str) -> HetznerServer {
+        htz_server_with_id(0, name, ip)
+    }
+
+    fn htz_server_with_id(id: i64, name: &str, ip: &str) -> HetznerServer {
         HetznerServer {
+            id,
             name: name.to_string(),
             status: Some("running".to_string()),
             public_net: Some(HetznerPublicNet {
@@ -2511,6 +2627,64 @@ mod tests {
 
         assert_eq!(matched.name, "coolify-current");
         assert_eq!(hetzner_server_ip(matched), Some("203.0.113.42"));
+    }
+
+    #[test]
+    fn hetzner_server_matching_prefers_stored_provider_id() {
+        // The row knows its machine by id; a name pointing at another machine
+        // must not win.
+        let provider_servers = vec![
+            htz_server_with_id(111, "old-server", "203.0.113.10"),
+            htz_server_with_id(222, "renamed-server", "203.0.113.42"),
+        ];
+        let stacker_server = models::Server {
+            provider_server_id: Some(222),
+            name: Some("old-server".to_string()),
+            ..Default::default()
+        };
+
+        let matched = find_matching_hetzner_server(&provider_servers, &stacker_server)
+            .expect("server should match by provider id");
+
+        assert_eq!(matched.id, 222);
+    }
+
+    #[test]
+    fn hetzner_server_matching_stored_id_beats_a_stale_ip() {
+        // The G12 incident shape: a stale row's recorded IP now belongs to a
+        // different machine. Identity follows the id, not the IP.
+        let provider_servers = vec![
+            htz_server_with_id(111, "live-box", "203.0.113.10"),
+            htz_server_with_id(222, "the-box", "198.51.100.5"),
+        ];
+        let stacker_server = models::Server {
+            provider_server_id: Some(222),
+            name: Some("live-box".to_string()),
+            srv_ip: Some("203.0.113.10".to_string()),
+            ..Default::default()
+        };
+
+        let matched = find_matching_hetzner_server(&provider_servers, &stacker_server)
+            .expect("server should match by provider id");
+
+        assert_eq!(matched.id, 222);
+        assert_eq!(hetzner_server_ip(matched), Some("198.51.100.5"));
+    }
+
+    #[test]
+    fn hetzner_server_matching_falls_back_to_name_for_old_rows() {
+        // Rows created before provider ids existed resolve by name; the
+        // matcher logs the fallback.
+        let provider_servers = vec![htz_server_with_id(111, "legacy-box", "203.0.113.10")];
+        let stacker_server = models::Server {
+            name: Some("legacy-box".to_string()),
+            ..Default::default()
+        };
+
+        let matched = find_matching_hetzner_server(&provider_servers, &stacker_server)
+            .expect("old rows match by name");
+
+        assert_eq!(matched.id, 111);
     }
 
     #[test]

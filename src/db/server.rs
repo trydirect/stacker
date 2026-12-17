@@ -26,7 +26,8 @@ pub async fn fetch(pool: &PgPool, id: i32) -> Result<Option<models::Server>, Str
             connection_mode,
             key_status,
             name,
-            host_key_fingerprint
+            host_key_fingerprint,
+            provider_server_id
         FROM server
         WHERE id=$1
         LIMIT 1
@@ -69,7 +70,8 @@ pub async fn fetch_by_user(pool: &PgPool, user_id: &str) -> Result<Vec<models::S
             connection_mode,
             key_status,
             name,
-            host_key_fingerprint
+            host_key_fingerprint,
+            provider_server_id
         FROM server
         WHERE user_id=$1
         "#,
@@ -156,7 +158,8 @@ pub async fn fetch_by_project(
             connection_mode,
             key_status,
             name,
-            host_key_fingerprint
+            host_key_fingerprint,
+            provider_server_id
         FROM server
         WHERE project_id=$1
         "#,
@@ -192,9 +195,10 @@ pub async fn insert(pool: &PgPool, mut server: models::Server) -> Result<models:
         vault_key_path,
         connection_mode,
         key_status,
-        name
+        name,
+        provider_server_id
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW() at time zone 'utc',NOW() at time zone 'utc', $9, $10, $11, $12, $13, $14, $15)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW() at time zone 'utc',NOW() at time zone 'utc', $9, $10, $11, $12, $13, $14, $15, $16)
         RETURNING id;
         "#,
         server.user_id,
@@ -211,7 +215,8 @@ pub async fn insert(pool: &PgPool, mut server: models::Server) -> Result<models:
         server.vault_key_path,
         server.connection_mode,
         server.key_status,
-        server.name
+        server.name,
+        server.provider_server_id
     )
         .fetch_one(pool)
         .instrument(query_span)
@@ -257,7 +262,8 @@ pub async fn update(pool: &PgPool, mut server: models::Server) -> Result<models:
             vault_key_path=$13,
             connection_mode=$14,
             key_status=$15,
-            name=$16
+            name=$16,
+            provider_server_id=$17
         WHERE id = $1
         RETURNING
             id,
@@ -278,7 +284,8 @@ pub async fn update(pool: &PgPool, mut server: models::Server) -> Result<models:
             connection_mode,
             key_status,
             name,
-            host_key_fingerprint
+            host_key_fingerprint,
+            provider_server_id
         "#,
         server.id,
         server.user_id,
@@ -295,7 +302,8 @@ pub async fn update(pool: &PgPool, mut server: models::Server) -> Result<models:
         server.vault_key_path,
         server.connection_mode,
         server.key_status,
-        server.name
+        server.name,
+        server.provider_server_id
     )
     .fetch_one(pool)
     .instrument(query_span)
@@ -347,7 +355,8 @@ pub async fn update_ssh_key_status(
             connection_mode,
             key_status,
             name,
-            host_key_fingerprint
+            host_key_fingerprint,
+            provider_server_id
         "#,
         server_id,
         vault_key_path,
@@ -396,7 +405,8 @@ pub async fn update_connection_mode(
             connection_mode,
             key_status,
             name,
-            host_key_fingerprint
+            host_key_fingerprint,
+            provider_server_id
         "#,
         server_id,
         connection_mode
@@ -412,9 +422,14 @@ pub async fn update_connection_mode(
 /// Update server IP and SSH port after a successful cloud deployment.
 /// Called by the MQ listener when a "completed" status message includes srv_ip.
 #[tracing::instrument(name = "Update server IP from deployment completion.")]
+/// Persist the IP the provisioner reported for one server row.
+///
+/// Keyed by the server row (`WHERE id`), never by project: a project-level
+/// update rewrote `srv_ip` of every row of the project on one deploy, which
+/// is how unrelated rows ended up showing another machine's IP.
 pub async fn update_srv_ip(
     pool: &PgPool,
-    project_id: i32,
+    server_id: i32,
     srv_ip: &str,
     ssh_port: Option<i32>,
 ) -> Result<models::Server, String> {
@@ -433,7 +448,7 @@ pub async fn update_srv_ip(
                 ELSE server.host_key_fingerprint
             END,
             updated_at = NOW() at time zone 'utc'
-        WHERE project_id = $1
+        WHERE id = $1
         RETURNING
             id,
             user_id,
@@ -453,9 +468,10 @@ pub async fn update_srv_ip(
             connection_mode,
             key_status,
             name,
-            host_key_fingerprint
+            host_key_fingerprint,
+            provider_server_id
         "#,
-        project_id,
+        server_id,
         Some(srv_ip.to_string()),
         ssh_port,
     )
@@ -464,6 +480,30 @@ pub async fn update_srv_ip(
     .map_err(|err| {
         tracing::error!("Failed to update server IP: {:?}", err);
         "Failed to update server IP".to_string()
+    })
+}
+
+/// Record the provider-side identity of a server row (e.g. the Hetzner server
+/// id). Written where the id is learned — creation, provider verification, or
+/// the deploy progress listener — so later provider actions can match by id
+/// instead of IP/name.
+pub async fn update_provider_server_id(
+    pool: &PgPool,
+    server_id: i32,
+    provider_server_id: i64,
+) -> Result<(), String> {
+    sqlx::query::<sqlx::Postgres>(
+        "UPDATE server SET provider_server_id = $2, updated_at = NOW() at time zone 'utc' \
+         WHERE id = $1 AND provider_server_id IS DISTINCT FROM $2",
+    )
+    .bind(server_id)
+    .bind(provider_server_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(|err| {
+        tracing::error!("Failed to update provider server id: {:?}", err);
+        "Failed to update provider server id".to_string()
     })
 }
 
@@ -507,7 +547,8 @@ pub async fn update_host_key_fingerprint(
             connection_mode,
             key_status,
             name,
-            host_key_fingerprint
+            host_key_fingerprint,
+            provider_server_id
         "#,
         server_id,
         host_key_fingerprint,
