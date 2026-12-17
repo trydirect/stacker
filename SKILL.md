@@ -646,6 +646,50 @@ stacker config validate --file prod.yml
 
 ---
 
+## Previews
+
+A managed preview builds a pull request on a clean machine that has only the
+repository's own files and its env files — no shell exports, no pre-created
+Docker networks, no host data directories. What it runs, in order: the
+repository's `stacker.yml`; otherwise a `Dockerfile` at the root (referenced
+as `app.dockerfile`, the port taken from its `EXPOSE`); otherwise detection
+(stacker-plan for node/static, then the app-type template) generates a
+`stacker.yml`.
+
+Checklist — a config that deploys fine on a developer machine can still fail
+as a preview. The preview-only checks (W005–W009) flag exactly these; run
+them before pushing:
+
+- **One HTTP server on the published port.** php-fpm alone is FastCGI; the
+  preview probes the port over HTTP and never gets an answer (W007).
+- **No `external` networks.** The preview machine has only the project's own
+  networks; `docker compose up` refuses with "declared as external but could
+  not be found" (W005).
+- **No `${VAR}` / `${VAR:?}` reference without a value in the repo's env
+  files.** References are filled from `.env.example` and the `env_file`
+  (default `.env`) only — a value only a shell export satisfies is missing in
+  a preview (W006).
+- **Bind mounts only from inside the repository.** Paths outside it do not
+  exist on the preview machine (W008).
+- **`app.image` with a fixed tag and no build:** the preview runs that
+  image, not the code in your pull request — build from the repository
+  (`app.dockerfile` / `app.build`) or let the tag follow the commit (W009).
+- **Data the app needs must come from the repository** — e.g. a schema dump
+  without personal data; there is no host data to lean on.
+- **Fixed host ports are fine** — the preview remaps them (only the
+  container port is published; Docker picks the host port).
+
+```bash
+stacker config validate --preview   # the W005–W009 checks, offline
+stacker preview check               # runs the stack and probes the app over
+                                    # HTTP the way a hosted preview does
+```
+
+`stacker preview check` succeeds when the app answers HTTP on the published
+port (any status counts) and prints the last `app` log lines on failure.
+
+---
+
 ## Decision Trees
 
 ### Which `app.type` to use?
