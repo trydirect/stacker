@@ -341,7 +341,31 @@ pub async fn delete_clone_server(
     // wrong or reused provider id can never delete somebody else's server.
     let mut server_already_gone = false;
     match client.fetch_server_labels(token, provider_server_id).await {
-        Ok(None) => server_already_gone = true,
+        Ok(None) => {
+            // F7b: a 404 means "already gone" only when the token actually
+            // works — a revoked or rotated token answers 404 for every id and
+            // would make a live VM look deletable. Prove access first; if the
+            // token is broken, stop with the records untouched.
+            if let Err(err) = client.verify_access(token).await {
+                tracing::error!(
+                    %err,
+                    correlation_id,
+                    provider_server_id,
+                    "provider answered 404 for the server but the token check failed — \
+                     refusing to treat the VM as gone"
+                );
+                release_claim(&pg_pool, provider_server_id).await;
+                audit(
+                    &user.id,
+                    provider_server_id,
+                    false,
+                    "provider_error",
+                    &correlation_id,
+                );
+                return provider_error(&correlation_id);
+            }
+            server_already_gone = true;
+        }
         Ok(Some(labels)) => {
             let hash_matches =
                 labels.get("deployment_hash").map(String::as_str) == Some(deployment_hash.as_str());

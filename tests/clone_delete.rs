@@ -505,7 +505,36 @@ async fn a_usage_stop_failure_keeps_the_mapping_and_a_retry_finishes() {
     point_hetzner_env(&hetzner);
     let (pid, fid) = (4249_i64, 9007_i64);
     let vm = seed_clone_vm(&app, common::USER_A_ID, pid, Some(fid)).await;
-    mount_labels_ok(&hetzner, pid, &vm.deployment_hash, vm.server_id).await;
+    // The first call verifies the identity; the retry finds the server gone
+    // (GET /servers/{id} -> 404) and trusts that only because the token probe
+    // (GET /servers?per_page=1) answers 200.
+    Mock::given(method("GET"))
+        .and(path(format!("/servers/{pid}")))
+        .respond_with({
+            let calls = Arc::new(AtomicUsize::new(0));
+            let hash = vm.deployment_hash.clone();
+            let row = vm.server_id;
+            move |_req: &Request| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "server": {"id": pid, "labels": {
+                            "deployment_hash": hash,
+                            "stacker_server_id": row.to_string(),
+                        }}
+                    }))
+                } else {
+                    ResponseTemplate::new(404)
+                }
+            }
+        })
+        .mount(&hetzner)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/servers"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "servers": [] })))
+        .expect(1)
+        .mount(&hetzner)
+        .await;
 
     // The provider answers, then billing fails: the first call deletes the
     // server at Hetzner and dies before touching a record; the retry finds the
@@ -972,5 +1001,244 @@ async fn the_clone_route_writes_the_mapping_including_the_firewall_id() {
     assert_eq!(
         labels["labels"]["stacker_server_id"].as_str(),
         Some(expected_row.as_str()),
+    );
+}
+
+/// F7b, positive half: when the provider no longer knows the id, "already
+/// gone" is trusted because the token check proves the 404 is real — and the
+/// cleanup still finishes (this is the retry shape of the F3 flow).
+#[tokio::test]
+async fn an_already_gone_server_is_trusted_when_the_token_works() {
+    let _guard = ENV_LOCK.lock().await;
+    let app = app_or_skip!();
+    let hetzner = MockServer::start().await;
+    point_hetzner_env(&hetzner);
+    let (pid, fid) = (4256_i64, 9014_i64);
+    let vm = seed_clone_vm(&app, common::USER_A_ID, pid, Some(fid)).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/servers/{pid}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&hetzner)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/servers"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "servers": [] })))
+        .expect(1)
+        .mount(&hetzner)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/firewalls/{fid}")))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&hetzner)
+        .await;
+
+    let (status, body) = delete_clone(&app.address, common::USER_A_TOKEN, pid, false).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["hetzner_server_already_gone"], true, "{body}");
+    assert_eq!(body["billing"]["managed_usage_status"], "stopped", "{body}");
+    assert!(
+        stacker::db::server::fetch(&app.db_pool, vm.server_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the cleanup must finish for an already-gone server"
+    );
+}
+
+/// F7b, negative half: a 404 is NOT "already gone" while the token itself is
+/// rejected (a revoked or rotated token makes every id look gone). The call
+/// answers a provider error and touches no record.
+#[tokio::test]
+async fn a_404_with_a_broken_token_touches_no_records() {
+    let _guard = ENV_LOCK.lock().await;
+    let app = app_or_skip!();
+    let hetzner = MockServer::start().await;
+    point_hetzner_env(&hetzner);
+    let (pid, fid) = (4257_i64, 9015_i64);
+    let vm = seed_clone_vm(&app, common::USER_A_ID, pid, Some(fid)).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/servers/{pid}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&hetzner)
+        .await;
+    // The token is no longer valid: its project cannot be trusted to say
+    // "gone" about anything.
+    Mock::given(method("GET"))
+        .and(path("/servers"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": { "code": "unauthorized" }
+        })))
+        .expect(1)
+        .mount(&hetzner)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(delete_action_ok(101))
+        .mount(&hetzner)
+        .await;
+
+    let (status, body) = delete_clone(&app.address, common::USER_A_TOKEN, pid, false).await;
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["error"], "provider error", "{body}");
+
+    let requests = hetzner.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.method != wiremock::http::Method::Delete),
+        "nothing may be deleted on an untrusted 404: {requests:?}"
+    );
+    assert!(
+        stacker::db::server::fetch(&app.db_pool, vm.server_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the records must stay"
+    );
+    let mapping = clone_server_map::fetch_by_provider_server_id(&app.db_pool, pid)
+        .await
+        .unwrap()
+        .expect("the mapping must stay for a retry");
+    assert!(
+        mapping.deleting_at.is_none(),
+        "the claim must be released so a retry can run at once"
+    );
+}
+
+/// A clone whose label completion failed still succeeds (the VM is up and
+/// mapped), but the delete route then refuses it: without the matching labels
+/// the provider-side identity cannot be proven, so the VM stays manual.
+#[tokio::test]
+async fn a_clone_whose_label_change_failed_stays_manual() {
+    let _guard = ENV_LOCK.lock().await;
+    let app = app_or_skip!();
+    let hetzner = MockServer::start().await;
+    point_hetzner_env(&hetzner);
+    let pool = &app.db_pool;
+
+    let stack = format!("clone-lbl-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    stacker::db::baked_snapshot::record(
+        pool, &stack, "1.0.0", "hetzner", 778, true, None, None, None, None,
+    )
+    .await
+    .expect("snapshot");
+    sqlx::query(
+        "INSERT INTO stack_template (creator_user_id, name, slug, status, price, daily_rate, monthly_cap)
+         VALUES ('test_user_id', 'Clone Labels', $1, 'approved', 0, 0.05, 15.0)",
+    )
+    .bind(&stack)
+    .execute(pool)
+    .await
+    .expect("template");
+    sqlx::query(
+        "INSERT INTO server_type_daily_rate (server_type, daily_rate, monthly_cap)
+         VALUES ('cpx11', 0.048, 14.4)
+         ON CONFLICT (server_type) DO NOTHING",
+    )
+    .execute(pool)
+    .await
+    .expect("server type rate");
+
+    Mock::given(method("POST"))
+        .and(path("/ssh_keys"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "ssh_key": { "id": 1, "name": "deploy" }
+        })))
+        .mount(&hetzner)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/servers"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "server": {
+                "id": 4258,
+                "name": "clone-lbl-1",
+                "public_net": { "ipv4": { "ip": "203.0.113.8" } }
+            }
+        })))
+        .mount(&hetzner)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/firewalls"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "firewall": { "id": 9016, "name": "frw-clone-lbl" }
+        })))
+        .mount(&hetzner)
+        .await;
+    // The label completion fails loudly — and the clone must still succeed.
+    Mock::given(method("POST"))
+        .and(path("/servers/4258/actions/change_labels"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&hetzner)
+        .await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/api/v1/deploy/clone", app.address))
+        .bearer_auth(common::USER_A_TOKEN)
+        .json(&json!({
+            "stack": stack,
+            "domain": format!("{stack}.example.com"),
+        }))
+        .send()
+        .await
+        .expect("request");
+    let status = resp.status().as_u16();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        status, 200,
+        "a label failure must not fail the clone: {body}"
+    );
+
+    let mapping = clone_server_map::fetch_by_provider_server_id(pool, 4258)
+        .await
+        .unwrap()
+        .expect("the mapping is still written");
+    let server_row_id = mapping.server_id;
+
+    // What the provider shows now: only the create-time hash label survived,
+    // the stacker_server_id never arrived.
+    Mock::given(method("GET"))
+        .and(path("/servers/4258"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "server": {"id": 4258, "labels": {
+                "deployment_hash": body["deployment_hash"],
+            }}
+        })))
+        .expect(1)
+        .mount(&hetzner)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(delete_action_ok(102))
+        .mount(&hetzner)
+        .await;
+
+    let (status, delete_body) = delete_clone(&app.address, common::USER_A_TOKEN, 4258, false).await;
+    assert_eq!(
+        status, 404,
+        "without the proven identity the delete must refuse: {delete_body}"
+    );
+    assert_eq!(delete_body, json!({"error": "Not found"}), "no details");
+    let requests = hetzner.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.method != wiremock::http::Method::Delete),
+        "nothing may be deleted without the proven identity: {requests:?}"
+    );
+    assert!(
+        stacker::db::server::fetch(pool, server_row_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the server row must stay"
+    );
+    assert!(
+        clone_server_map::fetch_by_provider_server_id(pool, 4258)
+            .await
+            .unwrap()
+            .is_some(),
+        "the mapping must stay — the VM is deleted by hand, not by this API"
     );
 }

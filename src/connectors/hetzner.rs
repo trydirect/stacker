@@ -190,6 +190,11 @@ pub trait HetznerCloudConnector: Send + Sync {
         server_id: i64,
     ) -> Result<Option<std::collections::BTreeMap<String, String>>, ConnectorError>;
 
+    /// Prove the token works before a 404 is trusted as "the resource is
+    /// gone": a revoked or rotated token makes every id look gone
+    /// (`GET /servers?per_page=1` must answer 200).
+    async fn verify_access(&self, token: &str) -> Result<(), ConnectorError>;
+
     /// Replace a server's labels (`POST /servers/{id}/actions/change_labels`),
     /// waiting for the action. Hetzner replaces the whole label set.
     async fn change_server_labels(
@@ -647,6 +652,21 @@ impl HetznerCloudConnector for HetznerCloudClient {
             .await
             .map_err(|err| ConnectorError::InvalidResponse(err.to_string()))?;
         Ok(Some(body.server.labels.unwrap_or_default()))
+    }
+
+    async fn verify_access(&self, token: &str) -> Result<(), ConnectorError> {
+        let response = self
+            .http_client
+            .get(format!("{}/servers?per_page=1", self.base_url))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(ConnectorError::from)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(error_with_body(response, "Hetzner token check failed").await);
+        }
+        Ok(())
     }
 
     async fn change_server_labels(

@@ -334,7 +334,10 @@ pub async fn spawn_app_two_users_with_configuration(
     );
 
     let _ = tokio::spawn(mock_auth_server_two_users(auth_listener));
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Wait until the mock actually answers: a request that raced the server's
+    // first poll (a fixed sleep allowed it under load) failed to authenticate,
+    // fell through to the anonymous subject and got 403 from Casbin.
+    wait_for_mock_auth(&configuration.auth_url).await;
 
     configuration.database.database_name = uuid::Uuid::new_v4().to_string();
 
@@ -365,6 +368,22 @@ pub async fn spawn_app_two_users_with_configuration(
         address,
         db_pool: connection_pool,
     })
+}
+
+/// Poll the mock auth endpoint until it answers, so the first request of a
+/// test cannot race the server's first poll. A lost race authenticates as
+/// anonymous and every authenticated route answers 403 from Casbin.
+async fn wait_for_mock_auth(auth_url: &str) {
+    let client = reqwest::Client::new();
+    for _ in 0..150 {
+        if let Ok(resp) = client.get(auth_url).send().await {
+            if resp.status().is_success() {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("SKIPPED: the mock auth server did not come up");
 }
 
 /// Token-aware mock auth: inspects the Authorization header to return different users.

@@ -223,6 +223,9 @@ mod tests {
         ) -> Result<(), crate::connectors::ConnectorError> {
             unreachable!("the bake path never writes labels")
         }
+        async fn verify_access(&self, _t: &str) -> Result<(), crate::connectors::ConnectorError> {
+            unreachable!("the bake path never verifies tokens")
+        }
     }
 
     /// A connector that cannot match the target — the shape of a wrong
@@ -322,6 +325,9 @@ mod tests {
             _l: std::collections::BTreeMap<String, String>,
         ) -> Result<(), crate::connectors::ConnectorError> {
             unreachable!("the bake path never writes labels")
+        }
+        async fn verify_access(&self, _t: &str) -> Result<(), crate::connectors::ConnectorError> {
+            unreachable!("the bake path never verifies tokens")
         }
     }
 
