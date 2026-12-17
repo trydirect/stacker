@@ -158,11 +158,17 @@ EOF
 # ── Verify install ───────────────────────────────────
 
 verify() {
-    if command -v "$BINARY_NAME" >/dev/null 2>&1; then
-        ok "Verification: $($BINARY_NAME --version)"
-    else
+    local installed="${INSTALL_DIR}/${BINARY_NAME}" on_path
+    # Verify the binary just installed, not whichever `stacker` PATH finds first
+    # (an older Homebrew or cargo copy would report its own version).
+    ok "Verification: $("$installed" --version)"
+    on_path="$(command -v "$BINARY_NAME" 2>/dev/null || true)"
+    if [ -z "$on_path" ]; then
         info "Note: ${INSTALL_DIR} may not be in your PATH"
         info "  Add it:  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    elif [ "$on_path" != "$installed" ]; then
+        info "Warning: \`${BINARY_NAME}\` on your PATH is ${on_path} ($("$on_path" --version 2>/dev/null || echo "unknown version")), not ${installed}"
+        info "  Remove the other copy, or put ${INSTALL_DIR} first:  export PATH=\"${INSTALL_DIR}:\$PATH\""
     fi
 }
 
