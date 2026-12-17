@@ -3662,3 +3662,20 @@ server-side secret reference ships as a reference instead of failing locally;
 a missing var in a CLI-consumed field still fails, naming its YAML path),
 plus unit tests on `from_file_for_remote` and the enriched error
 (`src/cli/config_parser.rs`, `src/cli/error.rs`).
+
+## 74. Health check reports `degraded` permanently: the Docker Hub probe calls a URL that answers 404 (found 2026-12-17)
+
+**Status: not confirmed in the code path, not fixed.**
+
+`check_dockerhub` (`src/health/checks.rs`) probes `https://hub.docker.com/v2/`.
+That URL answers `404 Not Found` (checked with `curl` on 2026-12-17), so the
+component is always `degraded` and so is the overall status. On 2026-12-16 the
+production response showed `dockerhub: degraded, "Docker Hub returned status:
+404 Not Found (optional service)"`, and every other component was `healthy`.
+
+Effect: `{"status":"degraded"}` carries no signal; a real outage of an optional
+service looks the same as a normal day.
+
+Fix direction: probe an endpoint that exists, for example
+`https://hub.docker.com/v2/repositories/library/nginx/` (answered `200` on
+2026-12-17), or the endpoint the Docker Hub connector itself calls.
