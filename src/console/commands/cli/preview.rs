@@ -252,17 +252,15 @@ fn probe_app(
         .timeout(remaining)
         .build()
         .map_err(|e| format!("cannot build HTTP client: {e}"))?;
-    let mut last_err = String::new();
     loop {
         match client.get(format!("http://127.0.0.1:{host_port}/")).send() {
             Ok(response) => {
                 return Ok((host_port, response.status().as_u16().to_string()));
             }
             Err(err) => {
-                last_err = err.to_string();
                 if Instant::now() >= deadline {
                     return Err(format!(
-                        "no HTTP response from port {host_port} within {}s: {last_err}",
+                        "no HTTP response from port {host_port} within {}s: {err}",
                         APP_WAIT.as_secs()
                     ));
                 }
