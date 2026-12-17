@@ -40,6 +40,37 @@ A value that exists in none of these layers cannot be delivered by any code
 path. Check first: `stacker secrets list --scope service --service <app>` for
 every target (prints names only).
 
+## Client-side `${VAR}` in `stacker.yml`
+
+The CLI resolves `${VAR}` in `stacker.yml` **locally**, before anything is sent
+(`src/cli/config_parser.rs`, `from_file_for_target`): process env first, then
+`.env.example`, then the **top-level** `env_file:` (default `.env`).
+`environments.<env>.env_file` is **not** consulted for this interpolation — a
+variable can live in the very file the CLI ships to the server and still fail
+locally.
+
+What stays unresolved depends on the command:
+
+- **Agent bundle path** (`agent deploy-app/add/update`, `secrets push` —
+  `StackerConfig::from_file_for_remote`): the env maps whose values are
+  destined for containers — `app.environment`, `services[].environment`, the
+  top-level `env:` — keep their `${VAR}` references. The bundle ships the
+  compose and env files as written and the server resolves them (the layers
+  above), so a value that exists only on the server no longer fails the local
+  command.
+- **Everything else** (`stacker deploy`, `status`, `config validate`, …) still
+  resolves the whole document.
+
+A missing variable is an error naming the reference and what was consulted:
+`Environment variable not found: $X (referenced at stacker.yml:
+services[0].environment.DB_PASSWORD)` followed by
+`Consulted: process environment, .env.example, .env`.
+
+A kept reference with **no** local value prints one line instead of passing
+silently — Compose would substitute an empty string for it on the server if
+it is missing there too:
+`ℹ ${X} (services[0].environment.DB_PASSWORD) will be resolved on the server — make sure it is set there (stacker secrets set X --scope service --service <svc>)`.
+
 ## Path 1 — agent `deploy_app` (`stacker secrets push`, `stacker agent deploy-app`)
 
 1. **CLI** (`src/console/commands/cli/agent.rs`,

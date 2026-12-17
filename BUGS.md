@@ -3616,3 +3616,49 @@ remote cloud credentials and plan through the API).
 
 Tests: `tests/cli_deploy.rs` - server dry run without login succeeds; cloud
 dry run without login still asks for it.
+
+## 73. ✅ FIXED - `agent deploy-app`/`update` and `secrets push` fail on a `${VAR}` that exists only on the server (found 2026-12-14)
+
+
+The CLI interpolates the whole `stacker.yml` locally before building the
+config bundle (`StackerConfig::from_file`, `src/cli/config_parser.rs`). A
+service value like `services[].environment.DB_PASSWORD: ${X}` whose `X` lives
+only on the server (Vault service secret, server-side env file) made the local
+command die with a bare `Environment variable not found: $X` — even though
+that value is never used locally: the bundle ships the compose and env files
+as written and the server resolves container values at deploy time.
+
+Two more sharp edges of the same loader, recorded in the same research (G10):
+
+- the fallback for `${VAR}` is `.env.example` + the **top-level** `env_file:`
+  (default `.env`) — `environments.<env>.env_file`, the very file shipped to
+  the server, is not consulted, so a variable could live in that file and
+  still fail locally;
+- the error named neither the reference's place in the YAML nor the files
+  consulted.
+
+### ✅ Fixed (2026-12-15) - stacker `fix/agent-bundle-keeps-env-placeholders`
+
+- `StackerConfig::from_file_for_remote` resolves everything the CLI consumes
+  but keeps `${VAR}` references in the container-bound env maps —
+  `app.environment`, `services[].environment`, top-level `env:`. The agent
+  bundle path (`collect_local_config_files_for_agent_deploy`, i.e.
+  `agent deploy-app`/`add`/`update` and `secrets push`) now uses it; the
+  references travel to the server as written and are resolved there. Values
+  are never read from the local machine for those fields — nothing to leak
+  into the registration payload either.
+- `EnvVarNotFound` now carries the reference's YAML path and the files
+  consulted, and the message says so
+  (`referenced at stacker.yml: services[0].environment.DB_PASSWORD`,
+  `Consulted: process environment, .env.example, .env`).
+
+Still full-document resolution elsewhere (`stacker deploy`, `status`,
+`config validate`, …): per-field scoping for those, the coverage preflight
+against `list_service_secrets`, and treating `${VAR:-default}` syntax are the
+next stage (planned as variant C of the G10 research).
+
+Tests: `tests/cli_agent_bundle_env_placeholders.rs` (the G10 regression: a
+server-side secret reference ships as a reference instead of failing locally;
+a missing var in a CLI-consumed field still fails, naming its YAML path),
+plus unit tests on `from_file_for_remote` and the enriched error
+(`src/cli/config_parser.rs`, `src/cli/error.rs`).
