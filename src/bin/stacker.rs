@@ -311,6 +311,11 @@ enum StackerCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Build and run the stack locally, then probe the app like a hosted preview
+    Preview {
+        #[command(subcommand)]
+        command: PreviewCommands,
+    },
     /// Create a project from a marketplace application template
     Install {
         /// Template slug from `stacker find`
@@ -881,6 +886,23 @@ Use this when Stacker already has a key for the server in Vault, but the server 
         /// SSH port override (default: server's stored port or 22)
         #[arg(long)]
         port: Option<u16>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PreviewCommands {
+    /// Generate, build, run and probe the app locally; tear down afterwards
+    ///
+    /// Generates the same artifacts as `stacker deploy --target local
+    /// --dry-run`, builds and starts the stack with docker compose, waits for
+    /// the app's published port and GETs `/`. Exit code 0 when the app answers
+    /// HTTP (any status code counts, like a hosted preview's check), non-zero
+    /// otherwise. On failure the last 30 log lines of the `app` service are
+    /// printed. The stack is torn down afterwards unless `--keep`.
+    Check {
+        /// Keep the stack running after the check
+        #[arg(long)]
+        keep: bool,
     },
 }
 
@@ -3309,6 +3331,11 @@ fn get_command(
         StackerCommands::Services { json, deployment } => {
             Box::new(stacker::console::commands::cli::agent::ServicesCommand::new(json, deployment))
         }
+        StackerCommands::Preview { command } => match command {
+            PreviewCommands::Check { keep } => {
+                Box::new(stacker::console::commands::cli::preview::PreviewCheckCommand::new(keep))
+            }
+        },
         StackerCommands::Templates {
             category,
             tag,

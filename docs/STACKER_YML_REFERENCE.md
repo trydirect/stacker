@@ -1628,6 +1628,7 @@ Configuration issues:
 |---------|-------------|
 | `stacker init` | Initialize a new project — generates `stacker.yml` and `.stacker/` directory (Dockerfile + docker-compose.yml). Use `--from-github <url>` to generate config from a remote repo without cloning it first. |
 | `stacker deploy` | Build and deploy the stack; cloud deploys also install a local SSH backup key when possible |
+| `stacker preview check` | Build and run the stack locally, then probe `GET /` like a hosted preview — exit 0 when the app answers HTTP (any status), non-zero with the app's last 30 log lines otherwise; `--keep` leaves the stack running |
 | `stacker sync` | Synchronize project metadata and app configuration with Stacker without creating a deployment, contacting a target server, or starting containers |
 | `stacker status` | Show container status |
 | `stacker apps` | List the apps of the deployment (the stack's own apps, same list the `agent add`/`agent update` guards check; `--json` supported) |
@@ -1743,6 +1744,35 @@ stacker deploy --force-rebuild         # Force regenerate .stacker/ artifacts
 > **IP persistence:** If a cloud/server install pauses or fails after the
 > installer has reported an IP address, Stacker saves that discovered IP in the
 > local deployment context and persists it server-side when possible.
+
+### `stacker preview check` — local preview
+
+```bash
+stacker preview check           # generate, build, run, probe, tear down
+stacker preview check --keep    # leave the stack running for inspection
+```
+
+One command that does locally what a hosted preview does, so a `stacker.yml`
+can be iterated on before pushing:
+
+1. **generate** — the same path as `stacker deploy --target local --dry-run`
+   (config validation, `.stacker/Dockerfile`, `.stacker/docker-compose.yml`);
+2. `docker compose build`, then `docker compose up -d`;
+3. discover the app's real host port from Docker, then `GET /` — the host
+   port is **not** taken from `stacker.yml`: the preview publishes only the
+   container port and lets Docker choose the host port, so the check reads
+   the actual one (`docker compose port`) exactly like the preview;
+4. print the HTTP status and the port — **any** status code counts as success,
+   like a preview's check;
+5. on failure print the last 30 log lines of the `app` service;
+6. `docker compose down -v` afterwards (unless `--keep`).
+
+Exit code `0` when the app answers HTTP, non-zero otherwise — safe to use in
+scripts. The `app` service must declare a `ports:` entry; it may pin the host
+port (`"3000:8000"`) or leave it to Docker (`"8000"`), like the preview does.
+The check waits up to **90 seconds** for the app to answer — the same budget
+as the preview's check — so slow starts (first database dump load, first
+render) pass.
 
 ### `stacker sync` flags
 
