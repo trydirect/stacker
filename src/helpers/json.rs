@@ -116,6 +116,14 @@ where
         actix_web::error::ErrorConflict(self.set_msg(msg).to_string())
     }
 
+    /// HTTP 422 — the request parses but cannot be honoured as sent. Used by
+    /// the app-editor save path when a masked secret (a `[REDACTED]` the read
+    /// left behind) cannot be safely restored: the caller must enter the real
+    /// value again instead of persisting the marker.
+    pub(crate) fn unprocessable_entity<I: Into<String>>(self, msg: I) -> Error {
+        actix_web::error::ErrorUnprocessableEntity(self.set_msg(msg).to_string())
+    }
+
     pub(crate) fn created<I: Into<String>>(self, msg: I) -> HttpResponse {
         HttpResponse::Created().json(self.set_msg(msg).to_json_response())
     }

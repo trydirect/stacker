@@ -81,6 +81,7 @@ async fn restore_masked_config_files(
     let material = raw_config_material(project, &existing).await?;
 
     let mut restored = Vec::with_capacity(files.len());
+    let mut reentry_required: Vec<String> = Vec::new();
     for file in files {
         let mut file = file.clone();
         let name = file.get("name").and_then(Value::as_str).map(str::to_string);
@@ -98,16 +99,27 @@ async fn restore_masked_config_files(
                         .flatten()
                 });
                 if let Some(stored) = stored {
+                    let outcome = restore_env_values_in_text(stored, &content);
+                    for key in &outcome.reentry_required {
+                        reentry_required.push(format!("{name}:{key}"));
+                    }
                     if let Some(object) = file.as_object_mut() {
-                        object.insert(
-                            "content".to_string(),
-                            Value::String(restore_env_values_in_text(stored, &content)),
-                        );
+                        object.insert("content".to_string(), Value::String(outcome.text));
                     }
                 }
             }
         }
         restored.push(file);
+    }
+
+    // A `[REDACTED]` that cannot be restored safely (a URL whose scheme, user
+    // or host changed) must not be persisted over the real value — the caller
+    // gets 422 and enters the secret again.
+    if !reentry_required.is_empty() {
+        return Err(JsonResponse::<()>::build().unprocessable_entity(format!(
+            "re-enter the password for: {}",
+            reentry_required.join(", ")
+        )));
     }
     Ok(Value::Array(restored))
 }
