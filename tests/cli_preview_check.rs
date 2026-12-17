@@ -7,10 +7,13 @@
 //! cargo test --test cli_preview_check -- --include-ignored
 //! ```
 //!
-//! Every fixture publishes on a free port chosen at test time — never a fixed
-//! one, a shared stand may already hold it.
+//! The container-only fixtures publish just the container port ("80") and
+//! let Docker pick the host port — the preview works that way (since
+//! trydirect/stacker#126), so the check must discover the real port from
+//! Docker rather than require a fixed host port.
 
 use assert_cmd::Command;
+use predicates::prelude::*;
 use std::fs;
 use std::net::TcpListener;
 use std::process::Command as SysCommand;
@@ -20,7 +23,7 @@ fn stacker_cmd() -> Command {
     Command::cargo_bin("stacker-cli").expect("stacker-cli binary not found")
 }
 
-/// A free localhost port.
+/// A free localhost port (for the pinned-host-port fixture only).
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -29,8 +32,26 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// A tiny static app on a free port. Returns the port.
-fn write_static_fixture(dir: &TempDir, project: &str) -> u16 {
+/// A tiny static app publishing only its container port — the host port is
+/// Docker's to choose, like in the preview. (The static template serves on
+/// container port 80.)
+fn write_static_fixture(dir: &TempDir, project: &str) {
+    fs::write(dir.path().join("index.html"), "<h1>preview check</h1>").unwrap();
+    fs::write(
+        dir.path().join("stacker.yml"),
+        format!(
+            "name: {project}\n\
+             app:\n\
+             \x20 type: static\n\
+             \x20 ports:\n\
+             \x20   - \"80\"\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// The same app with a pinned host port on a free port. Returns the port.
+fn write_pinned_fixture(dir: &TempDir, project: &str) -> u16 {
     let port = free_port();
     fs::write(dir.path().join("index.html"), "<h1>preview check</h1>").unwrap();
     fs::write(
@@ -47,9 +68,8 @@ fn write_static_fixture(dir: &TempDir, project: &str) -> u16 {
     port
 }
 
-/// An app that prints a line and crashes, on a free port. Returns the port.
-fn write_failing_fixture(dir: &TempDir, project: &str) -> u16 {
-    let port = free_port();
+/// An app that prints a line and crashes. Publishes only its container port.
+fn write_failing_fixture(dir: &TempDir, project: &str) {
     fs::write(
         dir.path().join("Dockerfile"),
         "FROM alpine:3.20\nCMD [\"sh\", \"-c\", \"echo boom-from-app; exit 1\"]\n",
@@ -63,11 +83,10 @@ fn write_failing_fixture(dir: &TempDir, project: &str) -> u16 {
              \x20 type: custom\n\
              \x20 dockerfile: Dockerfile\n\
              \x20 ports:\n\
-             \x20   - \"{port}:1234\"\n"
+             \x20   - \"1234\"\n"
         ),
     )
     .unwrap();
-    port
 }
 
 /// Best-effort teardown (a `--keep` test must not leak a stack).
@@ -87,9 +106,9 @@ fn running_containers() -> String {
 
 #[test]
 #[ignore = "requires a running Docker daemon; run manually with --include-ignored"]
-fn preview_check_succeeds_on_static_app() {
+fn preview_check_succeeds_with_container_only_port() {
     let dir = TempDir::new().unwrap();
-    let port = write_static_fixture(&dir, "previewcheckok");
+    write_static_fixture(&dir, "previewcheckok");
 
     let out = stacker_cmd()
         .current_dir(dir.path())
@@ -103,15 +122,43 @@ fn preview_check_succeeds_on_static_app() {
         out.status.success(),
         "expected success\nstdout: {stdout}\nstderr: {stderr}"
     );
-    // the check reports the HTTP status and the port it probed
-    assert!(stdout.contains("HTTP 200"), "stdout: {stdout}");
+    // the check discovers the Docker-chosen host port and reports it
     assert!(
-        stdout.contains(&format!("port {port}")),
+        predicates::str::is_match(r"HTTP 200 on port [0-9]+")
+            .unwrap()
+            .eval(stdout.as_ref()),
         "stdout: {stdout}"
     );
     // and tears the stack down afterwards
     assert!(
         !running_containers().contains("previewcheckok"),
+        "stack was not torn down"
+    );
+}
+
+#[test]
+#[ignore = "requires a running Docker daemon; run manually with --include-ignored"]
+fn preview_check_succeeds_on_pinned_host_port() {
+    let dir = TempDir::new().unwrap();
+    let port = write_pinned_fixture(&dir, "previewcheckpinned");
+
+    let out = stacker_cmd()
+        .current_dir(dir.path())
+        .args(["preview", "check"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected success\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("HTTP 200"), "stdout: {stdout}");
+    // a pinned host port is reported as-is
+    assert!(stdout.contains(&format!("port {port}")), "stdout: {stdout}");
+    assert!(
+        !running_containers().contains("previewcheckpinned"),
         "stack was not torn down"
     );
 }
@@ -154,7 +201,7 @@ fn preview_check_fails_and_prints_app_logs() {
 #[ignore = "requires a running Docker daemon; run manually with --include-ignored"]
 fn preview_check_keep_leaves_the_stack_running() {
     let dir = TempDir::new().unwrap();
-    let port = write_static_fixture(&dir, "previewcheckkeep");
+    write_static_fixture(&dir, "previewcheckkeep");
 
     let out = stacker_cmd()
         .current_dir(dir.path())
@@ -167,10 +214,6 @@ fn preview_check_keep_leaves_the_stack_running() {
     assert!(
         out.status.success(),
         "expected success\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.contains(&format!("port {port}")),
-        "stdout: {stdout}"
     );
     // --keep: the stack stays up
     assert!(

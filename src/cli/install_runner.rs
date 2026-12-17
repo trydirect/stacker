@@ -564,6 +564,45 @@ fn parse_compose_host_port(
     raw
 }
 
+/// Parse the container-side port of a compose port entry — the port `docker
+/// compose port <service> <port>` is later queried with.
+///
+/// Short syntax `[ip:][host:]container[/proto]` — the container port is the
+/// last `:` segment (`"8000"` → `8000`, `"3000:8000"` → `8000`). Long syntax
+/// uses `target`. Like the host-side parser, `${VAR}` specs resolve against
+/// the compose file's `.env` and unparseable entries are dropped.
+fn parse_compose_container_port(
+    entry: &serde_yaml::Value,
+    dotenv: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    match entry {
+        serde_yaml::Value::String(spec) => {
+            let resolved = resolve_port_spec_vars(spec.trim(), dotenv)?;
+            let trimmed = resolved.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let without_proto = trimmed.split('/').next().unwrap_or(trimmed);
+            let parts: Vec<&str> = without_proto.split(':').collect();
+            let port = parts[parts.len() - 1].trim();
+            if port.is_empty() {
+                None
+            } else {
+                Some(port.to_string())
+            }
+        }
+        serde_yaml::Value::Mapping(m) => {
+            let key = serde_yaml::Value::String("target".to_string());
+            match m.get(&key) {
+                Some(serde_yaml::Value::String(s)) => Some(s.clone()),
+                Some(serde_yaml::Value::Number(n)) => Some(n.to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Expand a host-side port string into the concrete ports it binds:
 /// `"3000"` → `[3000]`, `"8100-8105"` → six ports.
 ///
@@ -595,7 +634,7 @@ fn expand_host_ports(host_port: &str) -> Vec<u16> {
 /// Range mappings expand to one entry per concrete port, and `${VAR}` specs
 /// resolve against the compose file's `.env`; specs that cannot be resolved
 /// are dropped (best-effort preflight — never a false conflict).
-pub(crate) fn collect_compose_host_port_services(compose_path: &Path) -> Vec<(String, String)> {
+fn collect_compose_host_port_services(compose_path: &Path) -> Vec<(String, String)> {
     let raw = match std::fs::read_to_string(compose_path) {
         Ok(r) => r,
         Err(_) => return vec![],
@@ -631,6 +670,53 @@ pub(crate) fn collect_compose_host_port_services(compose_path: &Path) -> Vec<(St
                 for concrete in expand_host_ports(&host_port) {
                     result.push((concrete.to_string(), svc_name.clone()));
                 }
+            }
+        }
+    }
+    result
+}
+
+/// Return all `(container_port, service_name)` pairs declared in a compose
+/// file — the ports `docker compose port <service> <port>` is queried with.
+/// Unlike the host-side variant, entries without a host binding ("8000") are
+/// the interesting case: the preview publishes only the container port and
+/// lets Docker pick the host port.
+pub(crate) fn collect_compose_container_port_services(
+    compose_path: &Path,
+) -> Vec<(String, String)> {
+    let raw = match std::fs::read_to_string(compose_path) {
+        Ok(r) => r,
+        Err(_) => return vec![],
+    };
+    let doc: serde_yaml::Value = match serde_yaml::from_str(&raw) {
+        Ok(d) => d,
+        Err(_) => return vec![],
+    };
+    let services = match doc
+        .as_mapping()
+        .and_then(|m| m.get(serde_yaml::Value::String("services".to_string())))
+        .and_then(|v| v.as_mapping())
+    {
+        Some(s) => s,
+        None => return vec![],
+    };
+
+    let dotenv = load_compose_dotenv(compose_path);
+    let mut result = Vec::new();
+    for (svc_key, svc_val) in services {
+        let svc_name = svc_key.as_str().unwrap_or("<unknown>").to_string();
+        let svc_map = match svc_val.as_mapping() {
+            Some(m) => m,
+            None => continue,
+        };
+        let ports_key = serde_yaml::Value::String("ports".to_string());
+        let ports = match svc_map.get(&ports_key).and_then(|v| v.as_sequence()) {
+            Some(p) => p,
+            None => continue,
+        };
+        for port in ports {
+            if let Some(container_port) = parse_compose_container_port(port, &dotenv) {
+                result.push((container_port, svc_name.clone()));
             }
         }
     }
@@ -984,7 +1070,9 @@ fn check_local_host_port_conflicts(
 /// Returns `("docker", vec!["compose"])` when the Docker Compose plugin is
 /// installed (`docker compose version` exits 0), or `("docker-compose", vec![])`
 /// when only the standalone tool is available.
-pub(crate) fn resolve_compose_cmd(executor: &dyn CommandExecutor) -> (&'static str, Vec<&'static str>) {
+pub(crate) fn resolve_compose_cmd(
+    executor: &dyn CommandExecutor,
+) -> (&'static str, Vec<&'static str>) {
     if let Ok(out) = executor.execute("docker", &["compose", "version"]) {
         if out.success() {
             return ("docker", vec!["compose"]);

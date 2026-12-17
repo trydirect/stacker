@@ -2,19 +2,21 @@
 //! a hosted preview does, so a stacker.yml can be iterated on before pushing.
 //!
 //! The check mirrors the preview contract: it succeeds when the app answers
-//! HTTP — **any** status code counts — and fails otherwise (nothing listening,
-//! or no HTTP response). On failure the last 30 log lines of the `app`
-//! service are printed, because that is what the user needs to iterate.
+//! HTTP — **any** status code counts — and fails otherwise (nothing published,
+//! or no HTTP response). The host port is discovered from Docker after
+//! `up`, like the preview does: since the preview publishes only the container
+//! port, the host port is Docker's to choose. On failure the last 30 log
+//! lines of the `app` service are printed, because that is what the user
+//! needs to iterate.
 
-use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::cli::config_parser::{DeployTarget, StackerConfig};
 use crate::cli::error::CliError;
 use crate::cli::install_runner::{
-    collect_compose_host_port_services, ensure_docker_daemon_running, local_compose_project_name,
-    resolve_compose_cmd, CommandExecutor, HookPolicy, ShellExecutor,
+    collect_compose_container_port_services, ensure_docker_daemon_running,
+    local_compose_project_name, resolve_compose_cmd, CommandExecutor, HookPolicy, ShellExecutor,
 };
 use crate::cli::local_compose::generated_compose_path;
 use crate::console::commands::cli::deploy::{
@@ -26,10 +28,10 @@ const DEFAULT_CONFIG_FILE: &str = "stacker.yml";
 /// The generated compose always calls the main app service `app`
 /// (`src/cli/generator/compose.rs`); the check probes and logs that service.
 const APP_SERVICE: &str = "app";
-/// How long to wait for the app's published port to accept connections.
-const PORT_WAIT: Duration = Duration::from_secs(30);
-/// HTTP request timeout for `GET /`.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total budget for the app to answer HTTP — the same wait the preview's
+/// check uses. Covers slow starts (first database dump load, first render):
+/// publishing the port, then answering `GET /`, both count against it.
+const APP_WAIT: Duration = Duration::from_secs(90);
 /// Log lines shown when the check fails.
 const LOG_TAIL: &str = "30";
 
@@ -53,8 +55,8 @@ impl CallableTrait for PreviewCheckCommand {
         //    `stacker deploy --target local --dry-run --only generate`:
         //    config validation, Dockerfile, compose. `dry_run` also keeps the
         //    deployment lock's step-progress bookkeeping untouched.
-        let steps = StepSelection::from_cli(Some("generate"), None)
-            .map_err(CliError::ConfigValidation)?;
+        let steps =
+            StepSelection::from_cli(Some("generate"), None).map_err(CliError::ConfigValidation)?;
         run_deploy_for_environment_with_policy(
             &project_dir,
             None,
@@ -89,13 +91,22 @@ impl CallableTrait for PreviewCheckCommand {
             None => generated_compose_path(&project_dir),
         };
 
-        // 2. The app's published host port (from the compose that will run).
-        let app_port = app_published_port(&compose_path)?;
+        // 2. The container port the app publishes (from the compose that will
+        //    run). The host port is NOT taken from the compose: the preview
+        //    publishes only the container port and lets Docker choose the
+        //    host port, so the real one is discovered after `up`.
+        let container_port = app_container_port(&compose_path)?;
 
         // 3. Build, 4. up.
         ensure_docker_daemon_running(&executor)?;
         let (cmd, base_args) = resolve_compose_cmd(&executor);
-        let base = compose_base_args(&base_args, &config, &project_dir, &project_name, &compose_path);
+        let base = compose_base_args(
+            &base_args,
+            &config,
+            &project_dir,
+            &project_name,
+            &compose_path,
+        );
 
         println!("Building the `{APP_SERVICE}` image...");
         let build_args = with_command(&base, "build");
@@ -120,8 +131,10 @@ impl CallableTrait for PreviewCheckCommand {
             .into());
         }
 
-        // 5./6. Wait for the port, then `GET /` — any HTTP status is success.
-        let probe = probe_app(app_port);
+        // 5./6. Discover the published host port, then `GET /` — any HTTP
+        // status is success. Both share the APP_WAIT budget.
+        let deadline = Instant::now() + APP_WAIT;
+        let probe = probe_app(&executor, cmd, &base, &container_port, deadline);
 
         // On failure: the last log lines of the app service (before teardown).
         if let Err(reason) = &probe {
@@ -169,8 +182,8 @@ impl CallableTrait for PreviewCheckCommand {
         }
 
         match probe {
-            Ok(status) => {
-                println!("✓ app answered HTTP {status} on port {app_port}");
+            Ok((host_port, status)) => {
+                println!("✓ app answered HTTP {status} on port {host_port}");
                 Ok(())
             }
             Err(reason) => Err(CliError::DeployFailed {
@@ -182,67 +195,109 @@ impl CallableTrait for PreviewCheckCommand {
     }
 }
 
-/// The app service's published host port from the compose file. The generated
-/// compose always publishes `app`'s port on the host; container-only specs
-/// have no host binding to probe and are refused with a clear message.
-fn app_published_port(compose_path: &Path) -> Result<u16, CliError> {
-    collect_compose_host_port_services(compose_path)
+/// The app service's container port from the compose file — the port
+/// `docker compose port <service> <port>` is queried with. Host bindings are
+/// irrelevant here: the preview publishes only the container port and lets
+/// Docker pick the host port.
+fn app_container_port(compose_path: &Path) -> Result<String, CliError> {
+    collect_compose_container_port_services(compose_path)
         .into_iter()
         .find(|(_, service)| service == APP_SERVICE)
-        .and_then(|(port, _)| port.parse::<u16>().ok())
+        .map(|(port, _)| port)
         .ok_or_else(|| {
             CliError::ConfigValidation(format!(
-                "the `{APP_SERVICE}` service in {} publishes no host port — \
-                 give it one (e.g. app.ports: [\"3000:3000\"]) so the check has \
-                 an address to probe",
+                "the `{APP_SERVICE}` service in {} declares no ports — the check needs \
+                 one to probe (e.g. app.ports: [\"8000\"]; the host port can be left \
+                 to Docker)",
                 compose_path.display()
             ))
         })
 }
 
-/// Wait for the port to accept connections, then `GET /`. Any HTTP response —
-/// any status code — answers the question "does the app run"; only silence is
-/// a failure. Connection errors are retried within the timeout: the published
-/// port starts accepting TCP (docker-proxy) before the app finishes starting,
-/// so the first requests can be reset while the app is still coming up.
-fn probe_app(port: u16) -> Result<String, String> {
-    println!("Waiting for port {port}...");
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let started = Instant::now();
-    loop {
-        if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok() {
-            break;
+/// Discover the app's real host port, then `GET /` — all within `deadline`
+/// (APP_WAIT, the preview's budget). Any HTTP response — any status code —
+/// answers the question "does the app run"; only silence is a failure.
+///
+/// The host port comes from `docker compose port` because Docker chooses it:
+/// the preview publishes only the container port. Connection errors on
+/// `GET /` are retried within the budget — docker-proxy accepts TCP before
+/// the app finishes starting and resets the first requests, and slow first
+/// renders are exactly what the budget is for.
+fn probe_app(
+    executor: &dyn CommandExecutor,
+    cmd: &str,
+    base: &[String],
+    container_port: &str,
+    deadline: Instant,
+) -> Result<(u16, String), String> {
+    println!("Waiting for the published port (container port {container_port})...");
+    let host_port = loop {
+        if let Some(port) = published_host_port(executor, cmd, base, container_port) {
+            break port;
         }
-        if started.elapsed() >= PORT_WAIT {
+        if Instant::now() >= deadline {
             return Err(format!(
-                "the app did not open port {port} within {}s",
-                PORT_WAIT.as_secs()
+                "the app service never published port {container_port} within {}s",
+                APP_WAIT.as_secs()
             ));
         }
         std::thread::sleep(Duration::from_millis(300));
-    }
+    };
+    println!("Waiting for port {host_port}...");
 
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or(Duration::from_secs(1));
     let client = reqwest::blocking::Client::builder()
-        .timeout(HTTP_TIMEOUT)
+        .timeout(remaining)
         .build()
         .map_err(|e| format!("cannot build HTTP client: {e}"))?;
-    let deadline = Instant::now() + HTTP_TIMEOUT;
     let mut last_err = String::new();
     loop {
-        match client.get(format!("http://127.0.0.1:{port}/")).send() {
-            Ok(response) => return Ok(response.status().as_u16().to_string()),
+        match client.get(format!("http://127.0.0.1:{host_port}/")).send() {
+            Ok(response) => {
+                return Ok((host_port, response.status().as_u16().to_string()));
+            }
             Err(err) => {
                 last_err = err.to_string();
                 if Instant::now() >= deadline {
                     return Err(format!(
-                        "no HTTP response from port {port} within {}s: {last_err}",
-                        HTTP_TIMEOUT.as_secs()
+                        "no HTTP response from port {host_port} within {}s: {last_err}",
+                        APP_WAIT.as_secs()
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
     }
+}
+
+/// `docker compose port <service> <container-port>` → the host port Docker
+/// published it on (`0.0.0.0:49153`, possibly plus an `[::]:49153` line).
+/// `None` while the service has not published it yet (or the container is
+/// already gone).
+fn published_host_port(
+    executor: &dyn CommandExecutor,
+    cmd: &str,
+    base: &[String],
+    container_port: &str,
+) -> Option<u16> {
+    let mut args = base.to_vec();
+    args.push("port".to_string());
+    args.push(APP_SERVICE.to_string());
+    args.push(container_port.to_string());
+    let output = executor.execute(cmd, &build_args_refs(&args)).ok()?;
+    if !output.success() {
+        return None;
+    }
+    parse_published_port(&output.stdout)
+}
+
+/// First line's host port of `docker compose port` output.
+fn parse_published_port(stdout: &str) -> Option<u16> {
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    let (_, port) = line.trim().rsplit_once(':')?;
+    port.trim().parse().ok()
 }
 
 /// `docker compose` argument prefix shared by build/up/logs/down — the same

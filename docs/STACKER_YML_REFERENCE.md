@@ -1767,16 +1767,21 @@ can be iterated on before pushing:
 1. **generate** — the same path as `stacker deploy --target local --dry-run`
    (config validation, `.stacker/Dockerfile`, `.stacker/docker-compose.yml`);
 2. `docker compose build`, then `docker compose up -d`;
-3. wait for the `app` service's published host port, then `GET /`;
+3. discover the app's real host port from Docker, then `GET /` — the host
+   port is **not** taken from `stacker.yml`: the preview publishes only the
+   container port and lets Docker choose the host port, so the check reads
+   the actual one (`docker compose port`) exactly like the preview;
 4. print the HTTP status and the port — **any** status code counts as success,
    like a preview's check;
 5. on failure print the last 30 log lines of the `app` service;
 6. `docker compose down -v` afterwards (unless `--keep`).
 
 Exit code `0` when the app answers HTTP, non-zero otherwise — safe to use in
-scripts. The `app` service must publish a host port (e.g.
-`app.ports: ["3000:3000"]`); container-only port specs have no address to
-probe. Timeouts: 30 s for the port to open, 10 s for the HTTP response.
+scripts. The `app` service must declare a `ports:` entry; it may pin the host
+port (`"3000:8000"`) or leave it to Docker (`"8000"`), like the preview does.
+The check waits up to **90 seconds** for the app to answer — the same budget
+as the preview's check — so slow starts (first database dump load, first
+render) pass.
 
 ### `stacker sync` flags
 

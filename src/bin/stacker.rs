@@ -3314,9 +3314,9 @@ fn get_command(
             Box::new(stacker::console::commands::cli::agent::ServicesCommand::new(json, deployment))
         }
         StackerCommands::Preview { command } => match command {
-            PreviewCommands::Check { keep } => Box::new(
-                stacker::console::commands::cli::preview::PreviewCheckCommand::new(keep),
-            ),
+            PreviewCommands::Check { keep } => {
+                Box::new(stacker::console::commands::cli::preview::PreviewCheckCommand::new(keep))
+            }
         },
         StackerCommands::Templates {
             category,
