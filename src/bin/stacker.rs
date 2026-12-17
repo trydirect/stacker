@@ -1064,6 +1064,13 @@ enum ConfigCommands {
         /// the file when omitted.
         #[arg(long)]
         target: Option<String>,
+        /// Also run the preview-only checks (W005–W009): things that work on
+        /// this machine but fail when a preview builds and runs the config on
+        /// a clean one — unfilled ${VAR} references, external networks, host
+        /// paths and host ports, a fixed app.image tag, an app that serves no
+        /// HTTP. Without this flag none of those checks run.
+        #[arg(long)]
+        preview: bool,
     },
     /// Show resolved configuration
     Show {
@@ -2530,8 +2537,14 @@ fn get_command(
             stacker::console::commands::cli::rollback::RollbackCommand::new(version, confirm),
         ),
         StackerCommands::Config { command: cfg_cmd } => match cfg_cmd {
-            ConfigCommands::Validate { file, target } => Box::new(
-                stacker::console::commands::cli::config::ConfigValidateCommand::new(file, target),
+            ConfigCommands::Validate {
+                file,
+                target,
+                preview,
+            } => Box::new(
+                stacker::console::commands::cli::config::ConfigValidateCommand::new(
+                    file, target, preview,
+                ),
             ),
             ConfigCommands::Show { file, resolved } => Box::new(
                 stacker::console::commands::cli::config::ConfigShowCommand::new(file, resolved),

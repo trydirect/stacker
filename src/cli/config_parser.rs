@@ -2740,7 +2740,9 @@ fn detect_origin_from_raw(raw: &str) -> ConfigOrigin {
     ConfigOrigin::UserAuthored
 }
 
-fn deserialize_config_value(parsed: serde_yaml::Value) -> Result<StackerConfig, CliError> {
+pub(crate) fn deserialize_config_value(
+    parsed: serde_yaml::Value,
+) -> Result<StackerConfig, CliError> {
     let rendered = serde_yaml::to_string(&parsed)?;
     let deserializer = serde_yaml::Deserializer::from_str(&rendered);
 
@@ -2890,8 +2892,9 @@ fn validate_deploy_semantics(
 
 /// Fallback values for `${VAR}` substitution: `.env.example`, then the
 /// top-level `env_file:` (or `.env`) — plus the files actually read, so error
-/// messages can say what was consulted.
-fn load_env_file_vars_from_yaml(
+/// messages can say what was consulted. `pub(crate)`: the preview checks
+/// (`cli::preview_checks`, W006) resolve against the same set.
+pub(crate) fn load_env_file_vars_from_yaml(
     path: &Path,
     raw_content: &str,
 ) -> (HashMap<String, String>, Vec<PathBuf>) {
@@ -3150,7 +3153,7 @@ fn resolve_env_vars(content: &str) -> Result<String, CliError> {
 /// `deploy.target` in the file. Multi-target `deploy.targets.<name>`
 /// configs are left untouched: each named profile already carries only
 /// its own `server` or `cloud`, so there's no ambiguity to resolve.
-fn inactive_deploy_sections(
+pub(crate) fn inactive_deploy_sections(
     parsed: &serde_yaml::Value,
     target_override: Option<&str>,
 ) -> (bool, bool) {
@@ -4838,11 +4841,12 @@ deploy:
 
         let path_str = config_path.to_string_lossy().to_string();
         assert!(
-            crate::console::commands::cli::config::run_validate(&path_str, Some("cloud")).is_ok(),
+            crate::console::commands::cli::config::run_validate(&path_str, Some("cloud"), false)
+                .is_ok(),
             "config validate --target cloud must not fail on unset server vars"
         );
         assert!(
-            crate::console::commands::cli::config::run_validate(&path_str, None).is_err(),
+            crate::console::commands::cli::config::run_validate(&path_str, None, false).is_err(),
             "without an override, the file's own deploy.target: server is still active"
         );
     }

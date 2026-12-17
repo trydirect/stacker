@@ -512,7 +512,7 @@ fn get_command(
             StackerCommands::Config { command: cfg_cmd } => match cfg_cmd {
                 StackerConfigCommands::Validate { file, target } => Ok(Box::new(
                     stacker::console::commands::cli::config::ConfigValidateCommand::new(
-                        file, target,
+                        file, target, false,
                     ),
                 )),
                 StackerConfigCommands::Show { file, resolved } => Ok(Box::new(
