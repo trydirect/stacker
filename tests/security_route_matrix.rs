@@ -318,6 +318,14 @@ const ROUTES: &[(&str, &str, Kind, &str)] = &[
         Token,
         "internal service key",
     ),
+    // Internal project lookup by Git repository (creates an empty project on
+    // request), called by other services.
+    (
+        "POST",
+        "/api/internal/projects/by-git-repo",
+        Token,
+        "internal service key",
+    ),
     (
         "POST",
         "/api/v1/agent/login",

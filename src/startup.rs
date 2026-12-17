@@ -354,6 +354,10 @@ pub async fn run(
                             .service(crate::routes::managed_usage::stop),
                     )
                     .service(
+                        web::scope("/internal/projects")
+                            .service(crate::routes::internal_projects::by_git_repo),
+                    )
+                    .service(
                         web::scope("/agreement")
                             .service(crate::routes::agreement::user_add_handler)
                             .service(crate::routes::agreement::get_by_name_handler)
