@@ -4,6 +4,109 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.12] — 2026-12-15
+
+### Fixed — an unreachable Stacker API no longer reports a failed deployment (BUGS #71, #459)
+
+- Every command that talks to the Stacker API reported a transport error as
+  `Deployment to <target> failed: Stacker server unreachable: …`, even
+  `agent status`, which deploys nothing. It now reads
+  `Stacker server unreachable (<base url>): <cause>. Check your network, or the
+  Stacker API URL …`. Exit code unchanged (1).
+
+### Fixed — `deploy --dry-run` to a server target works without a login (BUGS #72, #459)
+
+- A server dry run never calls the Stacker API, yet it demanded
+  `Login required for server deploy`. It now runs without a login and still
+  uses a valid token when there is one. A cloud dry run still requires a
+  login: it selects cloud credentials from the API.
+
+### Fixed — the pinned `deploy.deployment_hash` wins regardless of the shell environment (BUGS #70, #455)
+
+- The pin is read from the raw `stacker.yml`, without `${VAR}` substitution.
+  Before, a shell missing any `${VAR}` the file references made the full
+  parse fail silently, the pin became invisible, and a stale
+  `.stacker/deployment-<target>.lock` decided which deployment a command
+  used. A pin that itself contains a `${...}` placeholder is rejected with a
+  clear message.
+- A `stacker.yml` that cannot be parsed is an error naming the file and the
+  cause, never a silent fallthrough to the lock files.
+- When the pin overrides a lock that points elsewhere, one warning names
+  both: `warning: stacker.yml pins <pin>, but .stacker/deployment-<target>.lock
+  points to <hash> - using the pin`.
+- Every implicit choice prints `resolved deployment <hash> (from ...)` on
+  stderr (agent commands, `status`, `deployment state|events`,
+  `secrets push`/`resolve`).
+- `deployment state|events|plan|rollback --pinned` without a pin keeps its
+  newest-deployment fallback, now with a warning.
+
+### Fixed — config edits keep the comments in `stacker.yml` (BUGS #69, #453)
+
+- `deployment use` / `deployment use --clear`, `config setup server`,
+  `config unlock` and `--lock` / `config apply-lock` no longer rewrite the
+  whole file through a YAML round-trip that dropped every comment. A scalar
+  under a top-level section (such as `deploy.deployment_hash`) is one added,
+  replaced or removed line; other changes re-render only their own top-level
+  section. The result is parsed back and compared with the intended
+  document, and on any mismatch the previous full rewrite is used, so the
+  written value is never wrong.
+
+### Added — opt-in Status Panel agent bootstrap for clones (#441)
+
+- `POST /api/v1/deploy/clone` accepts `agent_bootstrap: bool` (default
+  `false`; without it nothing changes). With it, a background task gives the
+  clone its own Status Panel agent identity, so `stacker agent status
+  --deployment <hash>` shows a heartbeat without manual SSH.
+- The host key is pinned on first use and verified on every later
+  connection; the panel's `.env` is written by the contract its image
+  publishes (`my.stacker.config_contract`); generated fields such as the
+  panel password are minted on the box and never pass through Stacker;
+  `VAULT_TOKEN` is never written. The box is inspected before an agent
+  identity is issued.
+- Progress is visible in the deployment status:
+  `metadata.agent_bootstrap.state` and the status message ("agent
+  connecting" → "agent connected" / "agent bootstrap failed: <reason>").
+- Agent registration is a service callable without HTTP; the
+  `POST /api/v1/agent/register` handler is a thin wrapper over it.
+
+### Added — clones report `stacker_server_id` and get the default Status Panel NPM credentials (#445)
+
+- The clone response carries `stacker_server_id`, the id of the clone's
+  server in Stacker's inventory (the id the Status Panel resolves its NPM
+  credentials by). `server_id` keeps the cloud provider's id. The key is
+  omitted when the inventory insert failed.
+- A clone with managed Nginx Proxy Manager and a Status Panel seeds the
+  default panel NPM credentials exactly as a regular deploy does (shared
+  code and condition).
+
+### Added — `GET /api/v1/agent/panel-password/{deployment_hash}` (#449, #451)
+
+- The owner of a deployment can read its Status Panel password. User roles
+  only (no agent, no anonymous access); a foreign or unknown hash answers
+  `404`. The value is read from Vault on every request, sent with
+  `Cache-Control: no-store`, and never logged or audited.
+- Every outcome is audited (`panel_password_disclosed`, `_denied`,
+  `_unavailable`) with the client's real IP.
+- The route is classified in the security route matrix and covered by the
+  IDOR sweep.
+
+### Added — stacker-plan: Python provider and wider detection (#431, #436, #438–#440, #442, #448)
+
+- Python plans: pip / poetry / uv by lock file, Flask / FastAPI / Django /
+  plain entry points (searched in the code, `Procfile` first),
+  gunicorn / uvicorn. Multi-stage images: the compiler, headers and git stay
+  in the builder stage; the default Python is 3.12.
+- Detection: SvelteKit is planned as an SSR server (not a Vite SPA), Vue CLI
+  and `astro.config.ts` are recognised.
+- Node: `node_modules/.bin` is on the `PATH` of the server command (fixes
+  `next start: not found`); the default image is the pinned Node 22 LTS
+  instead of the floating `lts` tag.
+- A nightly corpus job builds and runs 33 pinned open-source repositories
+  through detect → plan → `docker build` → `docker run`, with a regression
+  floor of 75% (#432, #434, #437, #447).
+- stacker-plan is a separate workspace crate; the `stacker-cli` binary does
+  not depend on it yet.
+
 ### Changed — stacker-plan 0.3.0 (breaking): `Detection` is `#[non_exhaustive]`
 
 - `Detection` gains a public field (`has_requirements_dir`) and is now
@@ -57,6 +160,20 @@ All notable changes to this project will be documented in this file.
 - Finalize ends with `sync`. The snapshot images the running disk seconds
   later, and without a flush the freshly written unit reached the image as an
   empty file, which systemd treats as masked.
+
+### Improved — CI: the Rustfmt and Clippy gates actually run (#456)
+
+- The Rustfmt and Clippy steps used `actions-rs/toolchain` with `command:` /
+  `args:`, inputs that action ignores, so both were always green without
+  checking anything. They now call `cargo fmt --all -- --check` and
+  `cargo clippy --all-targets -- -D warnings` directly; Rustfmt runs before
+  the build. The BDD suite no longer runs after an earlier gate failed.
+- The existing formatting and Clippy findings (rustc 1.100) are fixed.
+
+## [0.3.11] — 2026-12-09
+
+Only the entries written before this release are listed; the section is
+incomplete. 0.3.10 has no entries.
 
 ### Added — Deploy pipeline step selection: `--only` / `--from`
 
