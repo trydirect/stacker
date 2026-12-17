@@ -9,6 +9,7 @@ pub mod chat;
 pub mod chat_admin;
 pub mod chat_session;
 pub mod client;
+pub mod clone_server_map;
 pub(crate) mod cloud;
 pub mod command;
 pub mod dag;

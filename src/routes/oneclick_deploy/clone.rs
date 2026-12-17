@@ -715,6 +715,14 @@ pub async fn clone_server(
         image_id,
         ssh_key_ids,
         user_data: Some(user_data),
+        // The deployment hash is knowable up front; `stacker_server_id` is
+        // added below (change_server_labels) once the inventory row exists.
+        // These labels are the provider-side identity the clone delete route
+        // verifies before it deletes anything (L2).
+        labels: std::collections::BTreeMap::from([(
+            "deployment_hash".to_string(),
+            deployment_hash.clone(),
+        )]),
     };
 
     // Usage is recorded now and starts only when the deploy succeeds.
@@ -754,8 +762,9 @@ pub async fn clone_server(
         }
     };
 
-    // Keep the VM id for the admins: nothing deletes a Quick Deploy VM
-    // automatically; they delete it by hand from the alert.
+    // Keep the Hetzner id on the usage record: it feeds the admins' delete
+    // alert (the manual path for VMs created before the clone delete route
+    // below existed) and the daily billing rows of this server.
     if let Err(err) =
         crate::db::managed_usage::set_server_id(&pg_pool, &deployment_hash, provisioned.id).await
     {
@@ -862,13 +871,70 @@ pub async fn clone_server(
 
     let firewall_name = format!("frw-{}", &deployment_hash[11..19]);
 
-    if let Err(err) = client
+    let mut provider_firewall_id: Option<i64> = None;
+    match client
         .create_firewall(token, &firewall_name, firewall_rules, provisioned.id)
         .await
     {
-        tracing::warn!(
-            error = %err,
-            "failed to create cloud firewall — ports may be unreachable"
+        Ok(firewall) => provider_firewall_id = Some(firewall.id),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to create cloud firewall — ports may be unreachable"
+            );
+        }
+    }
+
+    // Provider-side identity (L2/F7): the delete route verifies these labels
+    // against the mapping before it deletes anything. `deployment_hash` went
+    // out with the create request; `stacker_server_id` only exists now, so the
+    // set is completed here (change_labels replaces it wholesale). A failure
+    // is loud: without matching labels the VM can only be deleted by hand.
+    if let Some(server_row_id) = inventory_server_id {
+        let labels = std::collections::BTreeMap::from([
+            ("deployment_hash".to_string(), deployment_hash.clone()),
+            ("stacker_server_id".to_string(), server_row_id.to_string()),
+        ]);
+        if let Err(err) = client
+            .change_server_labels(token, provisioned.id, labels)
+            .await
+        {
+            tracing::error!(
+                error = %err,
+                provider_server_id = %provisioned.id,
+                "clone labels not set — DELETE /api/v1/deploy/clone will refuse \
+                 this VM until they match"
+            );
+        }
+    }
+
+    // Map the provider id to the platform records (L2): this row is what makes
+    // the VM deletable through `DELETE /api/v1/deploy/clone/{provider_server_id}`
+    // and is deliberately never backfilled — an older VM stays manual. A
+    // failure here is loud (the VM cannot be deleted through the API) but must
+    // not fail a clone that already succeeded.
+    if let Some(server_row_id) = inventory_server_id {
+        if let Err(err) = crate::db::clone_server_map::insert(
+            &pg_pool,
+            provisioned.id,
+            server_row_id,
+            provider_firewall_id,
+            &deployment_hash,
+        )
+        .await
+        {
+            tracing::error!(
+                error = %err,
+                provider_server_id = %provisioned.id,
+                "clone server map not stored — this VM cannot be deleted via \
+                 DELETE /api/v1/deploy/clone"
+            );
+        }
+    } else {
+        tracing::error!(
+            provider_server_id = %provisioned.id,
+            "clone has no inventory row — this VM cannot be deleted via \
+             DELETE /api/v1/deploy/clone"
         );
     }
 

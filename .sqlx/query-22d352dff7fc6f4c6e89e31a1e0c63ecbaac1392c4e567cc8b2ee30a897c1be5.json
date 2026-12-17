@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO clone_server_map\n               (provider_server_id, server_id, provider_firewall_id, deployment_hash)\n           VALUES ($1, $2, $3, $4)\n           RETURNING provider_server_id, server_id, provider_firewall_id,\n                     deployment_hash, deleting_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provider_server_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "server_id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider_firewall_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "deployment_hash",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "deleting_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "22d352dff7fc6f4c6e89e31a1e0c63ecbaac1392c4e567cc8b2ee30a897c1be5"
+}

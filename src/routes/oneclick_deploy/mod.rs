@@ -8,6 +8,9 @@
 //!   uses). Never a 500 for a bad config: parse/semantic issues map to 422.
 //! - `POST /api/v1/deploy/clone` — (protected) clone a baked snapshot on
 //!   Hetzner with per-user env injected via cloud-init.
+//! - `DELETE /api/v1/deploy/clone/{provider_server_id}` — (protected, owner)
+//!   delete one's own clone VM for real: Hetzner server + firewall + platform
+//!   records. `?dry_run=true` reports without touching anything.
 
 use actix_web::web::ServiceConfig;
 use actix_web::{post, web, HttpResponse, Responder};
@@ -19,13 +22,17 @@ use crate::cli::config_parser::StackerConfig;
 use crate::cli::error::Severity;
 
 pub mod clone;
+pub mod clone_delete;
 
 fn register(cfg: &mut ServiceConfig) {
-    cfg.service(validate).service(clone::clone_server);
+    cfg.service(validate)
+        .service(clone::clone_server)
+        .service(clone_delete::delete_clone_server);
 }
 
 /// Mount `/api/v1/deploy/*` routes. Public `validate` (casbin
-/// `group_anonymous`), protected `clone` (casbin `group_user`).
+/// `group_anonymous`), protected `clone` (casbin `group_user`), protected
+/// clone delete (casbin `group_user`, owner-only in the handler).
 pub fn configure(cfg: &mut ServiceConfig) {
     cfg.service(web::scope("/api/v1/deploy").configure(register));
 }
