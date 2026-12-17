@@ -671,6 +671,9 @@ them before pushing:
   a preview (W006).
 - **Bind mounts only from inside the repository.** Paths outside it do not
   exist on the preview machine (W008).
+- **`app.image` with a fixed tag and no build:** the preview runs that
+  image, not the code in your pull request — build from the repository
+  (`app.dockerfile` / `app.build`) or let the tag follow the commit (W009).
 - **Data the app needs must come from the repository** — e.g. a schema dump
   without personal data; there is no host data to lean on.
 - **Fixed host ports are fine** — the preview remaps them (only the
