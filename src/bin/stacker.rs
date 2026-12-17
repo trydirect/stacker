@@ -1064,7 +1064,7 @@ enum ConfigCommands {
         /// the file when omitted.
         #[arg(long)]
         target: Option<String>,
-        /// Also run the preview-only checks (W005–W010): things that work on
+        /// Also run the preview-only checks (W005–W009): things that work on
         /// this machine but fail when a preview builds and runs the config on
         /// a clean one — unfilled ${VAR} references, external networks, host
         /// paths and host ports, a fixed app.image tag, an app that serves no
@@ -1082,6 +1082,8 @@ enum ConfigCommands {
     },
     /// Print a full commented `stacker.yml` reference example
     Example,
+    /// Print the JSON Schema for stacker.yml (editor validation / SchemaStore)
+    Schema,
     /// Interactively fix missing required config fields
     Fix {
         #[arg(long, value_name = "FILE")]
@@ -2549,6 +2551,9 @@ fn get_command(
             ),
             ConfigCommands::Example => {
                 Box::new(stacker::console::commands::cli::config::ConfigExampleCommand::new())
+            }
+            ConfigCommands::Schema => {
+                Box::new(stacker::console::commands::cli::config::ConfigSchemaCommand::new())
             }
             ConfigCommands::Fix { file, interactive } => Box::new(
                 stacker::console::commands::cli::config::ConfigFixCommand::new(file, interactive),

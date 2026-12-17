@@ -88,6 +88,9 @@ dotenvy = "0.15"
 # dctypes
 indexmap = { version = "2.0.0", features = ["serde"], optional = true }
 serde_yaml = "0.9"
+# JSON Schema generation for stacker.yml (`stacker config schema`) — derived
+# from the config structs in `cli::config_parser`.
+schemars = { version = "1", features = ["derive"] }
 lapin = { version = "2.3.1", features = ["serde_json"] }
 futures-lite = "2.2.0"
 clap = { version = "4.4.8", features = ["derive", "env"] }
@@ -138,6 +141,9 @@ tonic-build = "0.11"
 
 [dev-dependencies]
 glob = "0.3"
+# Validates example stacker.yml files against the generated schema in
+# `tests/config_schema.rs`.
+jsonschema = "0.66"
 wiremock = "0.5.22"
 assert_cmd = "2.0"
 predicates = "3.0"

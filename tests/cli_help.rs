@@ -23,6 +23,7 @@ fn stacker_cli_help_matrix() {
         &["config", "validate", "--help"],
         &["config", "show", "--help"],
         &["config", "example", "--help"],
+        &["config", "schema", "--help"],
         &["config", "fix", "--help"],
         &["config", "lock", "--help"],
         &["config", "unlock", "--help"],

@@ -25,4 +25,9 @@ async fn health_check_works() {
         "health_check should return 200, got {}",
         response.status()
     );
+
+    // Public endpoint: the overall status and nothing else (no hosts, no URLs).
+    let body: serde_json::Value = response.json().await.expect("JSON body");
+    let keys: Vec<&String> = body.as_object().expect("JSON object").keys().collect();
+    assert_eq!(keys, ["status"], "unexpected public fields: {body}");
 }

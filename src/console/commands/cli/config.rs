@@ -1082,7 +1082,7 @@ fn render_issue(issue: &crate::cli::error::ValidationIssue) -> String {
 }
 
 /// Core validate logic — loads config, runs semantic checks, returns issues.
-/// With `preview`, the preview-only checks (W005–W010) are added and a
+/// With `preview`, the preview-only checks (W005–W009) are added and a
 /// `${VAR}` this machine happens to fill is not an early error: the preview
 /// checks report the value the preview will be missing (W006) instead.
 pub fn run_validate(
@@ -1217,7 +1217,7 @@ fn resolve_display_path(config_dir: &Path, env_file: &Path) -> String {
 /// `stacker config validate [--file stacker.yml] [--preview]`
 ///
 /// Validates a stacker.yml configuration file. `--preview` adds the
-/// preview-only warnings (W005–W010, see `cli::preview_checks`): things that
+/// preview-only warnings (W005–W009, see `cli::preview_checks`): things that
 /// work on this machine but fail when a preview builds and runs the config on
 /// a clean one. Without `--preview` none of those checks run.
 pub struct ConfigValidateCommand {
@@ -2207,6 +2207,36 @@ impl CallableTrait for ConfigExampleCommand {
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// `stacker config schema`
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/// `stacker config schema`
+///
+/// Prints the JSON Schema for `stacker.yml` on stdout — the schema editors
+/// use (via the `# yaml-language-server: $schema=` comment `stacker init`
+/// writes) and the one committed as `schemas/stacker.schema.json`. Derived
+/// from the config structs in `cli::config_parser`, so it cannot drift from
+/// what the parser accepts unnoticed (`tests/config_schema.rs` pins the
+/// committed copy to the structs).
+pub struct ConfigSchemaCommand;
+
+impl ConfigSchemaCommand {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl CallableTrait for ConfigSchemaCommand {
+    fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
+        print!(
+            "{}",
+            crate::cli::config_schema::stacker_config_schema_json()
+        );
+        Ok(())
+    }
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // `stacker config lock` / `stacker config unlock`
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -2449,26 +2479,26 @@ app:
         let dir = tempfile::TempDir::new().unwrap();
         let path = write_config(
             dir.path(),
-            "name: preview-warn\napp:\n  type: static\n  path: \".\"\n  ports:\n    - \"8080:80\"\ndeploy:\n  target: local\n",
+            "name: preview-warn\napp:\n  type: custom\n  image: \"nginx:1.27\"\ndeploy:\n  target: local\n",
         );
 
         // Without --preview nothing changes: the preview checks do not run.
         let plain = run_validate(&path, None, false).unwrap();
         assert!(
-            plain.messages.iter().all(|m| !m.contains("[W010]")),
+            plain.messages.iter().all(|m| !m.contains("[W009]")),
             "plain validate must not run the preview checks: {:?}",
             plain.messages
         );
 
-        // With --preview the fixed host port is reported — as a warning,
+        // With --preview the fixed image tag is reported — as a warning,
         // which does not fail validation.
         let preview = run_validate(&path, None, true).unwrap();
         assert!(
             preview
                 .messages
                 .iter()
-                .any(|m| m.contains("[W010]") && m.contains("8080:80")),
-            "preview validate must report W010: {:?}",
+                .any(|m| m.contains("[W009]") && m.contains("nginx:1.27")),
+            "preview validate must report W009: {:?}",
             preview.messages
         );
         assert!(

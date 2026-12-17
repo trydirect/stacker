@@ -20,6 +20,13 @@ pub enum CliError {
     ConfigValidation(String),
     EnvVarNotFound {
         var_name: String,
+        /// Where the `${VAR}` reference sits in `stacker.yml`, e.g.
+        /// `services.postgres.environment.DATABASE_URL` — so the reader sees
+        /// which value wanted it (internal research G10).
+        path: Option<String>,
+        /// Files consulted as fallback sources besides the process
+        /// environment (`.env.example`, the `env_file:` / `.env`).
+        consulted: Vec<PathBuf>,
     },
 
     // Detection errors
@@ -156,8 +163,32 @@ impl fmt::Display for CliError {
             Self::ConfigValidation(msg) => {
                 write!(f, "Configuration validation error: {msg}")
             }
-            Self::EnvVarNotFound { var_name } => {
-                write!(f, "Environment variable not found: ${var_name}")
+            Self::EnvVarNotFound {
+                var_name,
+                path,
+                consulted,
+            } => {
+                write!(f, "Environment variable not found: ${var_name}")?;
+                if let Some(path) = path {
+                    write!(f, " (referenced at stacker.yml: {path})")?;
+                }
+                if !consulted.is_empty() {
+                    let files: Vec<String> = consulted
+                        .iter()
+                        .map(|file| file.display().to_string())
+                        .collect();
+                    write!(
+                        f,
+                        "\n  Consulted: process environment, {}. \
+                         `environments.<env>.env_file` files are not read for stacker.yml \
+                         interpolation.\n  Add it to {} (or export it) to run this command \
+                         locally; values destined for containers are delivered by the server \
+                         at deploy time.",
+                        files.join(", "),
+                        files.last().map(String::as_str).unwrap_or("the env file"),
+                    )?;
+                }
+                Ok(())
             }
             Self::DetectionFailed { path, reason } => {
                 write!(
@@ -423,9 +454,16 @@ mod tests {
     fn test_cli_error_display_env_var_not_found() {
         let err = CliError::EnvVarNotFound {
             var_name: "DB_PASSWORD".to_string(),
+            path: Some("services.postgres.environment.DATABASE_PASSWORD".to_string()),
+            consulted: vec![PathBuf::from("/project/.env")],
         };
         let msg = format!("{err}");
         assert!(msg.contains("DB_PASSWORD"), "Expected var name in: {msg}");
+        assert!(
+            msg.contains("services.postgres.environment.DATABASE_PASSWORD"),
+            "Expected YAML path in: {msg}"
+        );
+        assert!(msg.contains(".env"), "Expected consulted file in: {msg}");
     }
 
     #[test]

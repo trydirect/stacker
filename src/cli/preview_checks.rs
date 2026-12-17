@@ -4,7 +4,7 @@
 //! only the project's own files and its env files. No shell exports, no
 //! pre-created Docker networks, no host data directories — so a config that
 //! builds fine on a developer machine can fail as a preview. The checks here
-//! (W005–W010) flag exactly that class of problems; they run only with
+//! (W005–W009) flag exactly that class of problems; they run only with
 //! `--preview`, so plain `stacker config validate` is unchanged.
 //!
 //! The checks look at the config the way the preview will: `${VAR}`
@@ -44,7 +44,7 @@ pub fn validate_preview(
         return Vec::new();
     };
 
-    let vars = load_env_file_vars_from_yaml(config_path, raw_content);
+    let (vars, _consulted) = load_env_file_vars_from_yaml(config_path, raw_content);
     let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
 
     // One pass over the raw tree: report W006 for references the preview
@@ -59,7 +59,6 @@ pub fn validate_preview(
     issues.extend(php_fpm_issues(&config, config_dir));
     issues.extend(bind_mount_issues(&config));
     issues.extend(fixed_image_tag_issues(&raw, &config));
-    issues.extend(fixed_host_port_issues(&config));
     issues
 }
 
@@ -534,78 +533,6 @@ fn fixed_image_tag_issues(raw: &serde_yaml::Value, config: &StackerConfig) -> Ve
     }]
 }
 
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// W010 — fixed host ports
-// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-/// W010 — a `ports` entry that pins a host port. Previews publish container
-/// ports only: the routing reads whatever host port Docker assigns, and a
-/// pinned one collides with the other services on the machine (and with the
-/// next preview).
-fn fixed_host_port_issues(config: &StackerConfig) -> Vec<ValidationIssue> {
-    let mut issues = Vec::new();
-    for entry in &config.app.ports {
-        if let Some(issue) = fixed_host_port_issue("app.ports", entry) {
-            issues.push(issue);
-        }
-    }
-    for service in &config.services {
-        let field = format!("services.{}.ports", service.name);
-        for entry in &service.ports {
-            if let Some(issue) = fixed_host_port_issue(&field, entry) {
-                issues.push(issue);
-            }
-        }
-    }
-    issues
-}
-
-fn fixed_host_port_issue(field: &str, entry: &str) -> Option<ValidationIssue> {
-    if entry.contains("${") {
-        return None; // an unfilled reference — W006 reports it
-    }
-    let (host, container) = pinned_host_port(entry)?;
-    // The container-only form pins nothing — the preview is fine with it.
-    Some(ValidationIssue {
-        severity: Severity::Warning,
-        code: "W010".to_string(),
-        message: format!(
-            "ports entry '{entry}' pins host port {host} — previews publish container ports \
-             only: the routing reads whatever host port Docker assigns, and a pinned one \
-             collides with the other services on the machine. Fix: publish the container \
-             port alone (e.g. \"{container}\") and let the preview assign the host port."
-        ),
-        field: Some(field.to_string()),
-    })
-}
-
-/// The host and container ports of a compose short-syntax entry when it pins
-/// a host port (`8080:80`, `127.0.0.1:8080:80`, `8000-8010:80`, and the
-/// bracketed IPv6 form). `None` for the container-only form (`80`), which
-/// lets Docker pick the host port.
-fn pinned_host_port(entry: &str) -> Option<(String, String)> {
-    let mapping = entry.split('/').next().unwrap_or(entry);
-    let mapping = match mapping.strip_prefix('[') {
-        // `[::1]:8080:80` — drop the bracketed host IP before splitting.
-        Some(rest) => {
-            let (_, remainder) = rest.split_once(']')?;
-            remainder.trim_start_matches(':')
-        }
-        None => mapping,
-    };
-    let parts: Vec<&str> = mapping.split(':').collect();
-    let (host, container) = match parts.as_slice() {
-        [_container] => return None,
-        [host, container] => (*host, *container),
-        [_ip, host, container] => (*host, *container),
-        _ => return None,
-    };
-    if host.is_empty() {
-        return None; // no host port written — Docker picks one
-    }
-    Some((host.to_string(), container.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,21 +704,6 @@ mod tests {
     }
 
     #[test]
-    fn w010_flags_fixed_host_ports_but_not_container_only_ones() {
-        let issues = issues_for(&[(
-            "stacker.yml",
-            "name: demo\napp:\n  type: node\n  ports:\n    - \"8080:3000\"\n    - \"9229\"\nservices:\n  - name: db\n    image: postgres:16\n    ports:\n      - \"127.0.0.1:5432:5432\"\n",
-        )]);
-        assert_eq!(codes(&issues), ["W010", "W010"], "{issues:?}");
-        let fields: Vec<&str> = issues
-            .iter()
-            .map(|issue| issue.field.as_deref().unwrap_or_default())
-            .collect();
-        assert_eq!(fields, ["app.ports", "services.db.ports"], "{issues:?}");
-        assert!(issues[0].message.contains("\"3000\""), "{:?}", issues[0]);
-    }
-
-    #[test]
     fn a_clean_config_reports_nothing() {
         let issues = issues_for(&[
             (
@@ -801,24 +713,6 @@ mod tests {
             (".env", "E15_DB_PASSWORD=secret\n"),
         ]);
         assert!(issues.is_empty(), "{issues:?}");
-    }
-
-    #[test]
-    fn pinned_host_port_reads_both_binding_forms() {
-        assert_eq!(
-            pinned_host_port("8080:80"),
-            Some(("8080".to_string(), "80".to_string()))
-        );
-        assert_eq!(
-            pinned_host_port("127.0.0.1:5432:5432"),
-            Some(("5432".to_string(), "5432".to_string()))
-        );
-        assert_eq!(
-            pinned_host_port("[::1]:8080:80/tcp"),
-            Some(("8080".to_string(), "80".to_string()))
-        );
-        assert_eq!(pinned_host_port("3000"), None);
-        assert_eq!(pinned_host_port("3000/udp"), None);
     }
 
     #[test]

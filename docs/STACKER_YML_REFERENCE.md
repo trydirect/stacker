@@ -22,7 +22,6 @@
   - [target](#deploytarget) · [compose_file](#deploycompose_file) · [cloud](#deploycloud) · [server](#deployserver)
 - [install — Marketplace Install Inputs](#install)
 - [environments — Named Environments](#environments)
-- [volumes — Named Volumes](#volumes)
 - [ai — AI Assistant](#ai)
 - [monitoring — Health & Metrics](#monitoring)
   - [status_panel](#monitoringstatus_panel) · [healthcheck](#monitoringhealthcheck) · [metrics](#monitoringmetrics) · [alerts](#monitoringalerts)
@@ -202,9 +201,6 @@ hooks:
   post_deploy: ./scripts/post-deploy.sh
   on_failure: ./scripts/notify-failure.sh
 
-volumes:
-  pgdata: {}
-
 env_file: .env
 
 env:
@@ -368,7 +364,7 @@ app:
 
 *Optional* · `string[]` · Default: `[]`
 
-Volume mounts for the main app container. Supports bind mounts (`./host:/container`) and named volumes (`name:/path`).
+Volume mounts for the main app container. Supports bind mounts (`./host:/container`) and named volumes (`name:/path`). Named volumes referenced here or in `services[].volumes` are declared automatically at the top level of the generated `docker-compose.yml` (`src/cli/generator/compose.rs`) — `stacker.yml` has no separate `volumes:` section.
 
 ```yaml
 app:
@@ -408,7 +404,7 @@ Additional containers deployed alongside your main application — databases, ca
 | `image` | `string` | **yes** | — | Docker image reference |
 | `ports` | `string[]` | no | `[]` | Port mappings (`"host:container"`) |
 | `environment` | `map<string, string>` | no | `{}` | Environment variables |
-| `volumes` | `string[]` | no | `[]` | Volume mounts (`"name:/path"` or `"./host:/container"`) |
+| `volumes` | `string[]` | no | `[]` | Volume mounts (`"name:/path"` or `"./host:/container"`) — named volumes are declared automatically at the top level |
 | `depends_on` | `string[]` | no | `[]` | Services this depends on (started first) |
 | `command` | `string` | no | — | Override the container's default command |
 | `entrypoint` | `string` | no | — | Override the image's entrypoint |
@@ -1007,24 +1003,6 @@ unsafe case alike. The author knows how their service treats the secret; the
 platform cannot compute it. Get this wrong in the unsafe direction and every
 buyer inherits the author's credential.
 
-## `volumes`
-
-*Optional* · `map<string, object>` · Default: `{}`
-
-Top-level named Docker volumes shared across services. Equivalent to the `volumes:` block in `docker-compose.yml`. Each key is the volume name; the value is a volume configuration object (typically empty `{}` for the default local driver).
-
-```yaml
-volumes:
-  ollama: {}
-  pgdata: {}
-  redis_data:
-    driver: local
-```
-
-Named volumes referenced in `app.volumes` or `services[].volumes` but not listed here are created implicitly by Docker Compose. Use this section when you need to configure the volume driver or share a volume name explicitly across services.
-
----
-
 ## `ai`
 
 *Optional* · `object` · Default: `enabled: false`
@@ -1617,7 +1595,6 @@ Stacker validates your configuration both syntactically (YAML structure) and sem
 | Code | Rule | Field |
 |------|------|-------|
 | `W001` | Port conflict — multiple services bind the same host port | `services.ports` |
-| `W002` | Named volume referenced in `volumes` but not mounted by any service | `volumes` |
 | `W003` | A `proxy:` block plus a service publishing the same ingress host port (80/443/81) — likely conflict *(added in 0.3.2)* | `proxy` / `services.ports` |
 | `W004` | Marketplace listing metadata is incomplete (see [MARKETPLACE_PUBLISH.md](MARKETPLACE_PUBLISH.md)) — publish review only, never blocks a deploy | `marketplace` |
 | `W005` | A `networks:` entry marked `external` in the compose file of `deploy.compose_file` — a preview machine has no such network and `docker compose up` refuses to start *(with `--preview`)* | `networks.<name>.external` |
@@ -1625,9 +1602,10 @@ Stacker validates your configuration both syntactically (YAML structure) and sem
 | `W007` | The app runs php-fpm (FastCGI) and no web server / no command serving HTTP — a preview's HTTP probe never gets an answer *(with `--preview`)* | `app.type` / `app.image` / `app.dockerfile` / `app.command` |
 | `W008` | A bind mount whose source is outside the project directory or absolute — a preview machine does not have that host path, so Docker mounts an empty directory *(with `--preview`)* | `app.volumes` / `services.volumes` |
 | `W009` | `app.image` with a fixed tag and no `app.build`/`app.dockerfile` — a preview pulls that image and never builds the code under review *(with `--preview`)* | `app.image` |
-| `W010` | A fixed host port in `ports` (e.g. `"8080:80"`) — previews publish container ports only and route to whatever host port Docker assigns *(with `--preview`)* | `app.ports` / `services.ports` |
 
-`W005`–`W010` run only with `stacker config validate --preview`. They read the
+`W005`–`W009` run only with `stacker config validate --preview`. A fixed host
+port (`"8080:80"`) is not flagged: the preview pipeline publishes container
+ports only and picks the host port itself. They read the
 config the way a preview will: a clean machine that has only the project's own
 files and its env files, where `${VAR}` references are filled from
 `.env.example` and the `env_file` (default `.env`) only. Without `--preview`
@@ -1658,7 +1636,7 @@ Configuration issues:
 | `stacker logs` | Show container logs |
 | `stacker secrets` | Manage local `.env` secrets or remote Vault-backed service/server secrets |
 | `stacker destroy` | Tear down the stack |
-| `stacker config validate` | Validate `stacker.yml` (`--preview` adds the preview-only warnings `W005`–`W010`) |
+| `stacker config validate` | Validate `stacker.yml` (`--preview` adds the preview-only warnings `W005`–`W009`) |
 | `stacker config show` | Display resolved configuration |
 | `stacker config fix` | Interactively fix missing required config fields |
 | `stacker config setup ai` | Configure `ai.*` settings without hand-editing YAML |
