@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_valid::Validate;
 
@@ -11,7 +12,7 @@ use crate::cli::error::{CliError, Severity, ValidationIssue};
 // AppType — discoverable project types
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AppType {
     Static,
@@ -47,7 +48,7 @@ impl Default for AppType {
 // DeployTarget — where to deploy
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DeployTarget {
     Local,
@@ -75,7 +76,7 @@ impl Default for DeployTarget {
 // ProxyType — reverse proxy flavors
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProxyType {
     Nginx,
@@ -107,7 +108,7 @@ impl Default for ProxyType {
 // SslMode — certificate handling
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SslMode {
     Auto,
@@ -125,7 +126,7 @@ impl Default for SslMode {
 // AiProviderType — supported LLM providers
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AiProviderType {
     Openai,
@@ -155,7 +156,7 @@ impl Default for AiProviderType {
 // CloudProvider — supported cloud infrastructure providers
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum CloudProvider {
     Hetzner,
@@ -167,7 +168,7 @@ pub enum CloudProvider {
 }
 
 /// Cloud orchestration mode.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum CloudOrchestrator {
     Local,
@@ -199,7 +200,7 @@ impl fmt::Display for CloudProvider {
 /// never reached the compose (the `cap_add`/`privileged`/`platform`/`devices`
 /// family, and typos like `priveleged:` / `porst:`). Unknown keys are now a
 /// hard error naming the offending key and the valid alternatives.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppSource {
     #[serde(rename = "type", default)]
@@ -245,6 +246,7 @@ pub struct AppSource {
     #[serde(default)]
     pub cap_drop: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_flag")]
+    #[schemars(schema_with = "flag_or_flag_string_schema")]
     pub privileged: bool,
     #[serde(default)]
     pub platform: Option<String>,
@@ -268,7 +270,7 @@ fn default_app_path() -> PathBuf {
 }
 
 /// Docker build configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct BuildConfig {
     #[serde(default = "default_build_context")]
     pub context: String,
@@ -293,7 +295,7 @@ fn default_health_retries_compose() -> u32 {
 ///
 /// This is distinct from `MonitoringConfig::healthcheck`, which is an
 /// app-level HTTP endpoint polling configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, JsonSchema)]
 pub struct ComposeHealthcheck {
     pub test: String,
     #[serde(default = "default_health_interval")]
@@ -304,11 +306,12 @@ pub struct ComposeHealthcheck {
         default = "default_health_retries_compose",
         deserialize_with = "deserialize_number"
     )]
+    #[schemars(schema_with = "number_or_digit_string_schema")]
     pub retries: u32,
 }
 
 /// Additional container service alongside the app.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ServiceDefinition {
     pub name: String,
     pub image: String,
@@ -338,6 +341,7 @@ pub struct ServiceDefinition {
     #[serde(default)]
     pub cap_drop: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_flag")]
+    #[schemars(schema_with = "flag_or_flag_string_schema")]
     pub privileged: bool,
     #[serde(default)]
     pub platform: Option<String>,
@@ -352,7 +356,7 @@ pub struct ServiceDefinition {
 /// How a service runs, beyond its image and wiring. Each maps to the compose
 /// key of the same name (`aliases` to `networks.<network>.aliases`); left
 /// unset, the compose keeps its defaults.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ServiceRuntime {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<RestartPolicy>,
@@ -368,7 +372,7 @@ pub struct ServiceRuntime {
     pub deploy: Option<ServiceDeploy>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum RestartPolicy {
     No,
@@ -389,7 +393,7 @@ impl RestartPolicy {
 }
 
 /// The subset of compose `deploy:` a single host honours.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceDeploy {
     /// `0` keeps the service defined but not started. Also read from a
@@ -405,14 +409,14 @@ pub struct ServiceDeploy {
     pub resources: Option<ServiceResources>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceResources {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reservations: Option<ServiceReservations>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceReservations {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -421,7 +425,7 @@ pub struct ServiceReservations {
 
 /// A device the container reserves, e.g. an NVIDIA GPU:
 /// `{driver: nvidia, count: 1, capabilities: [gpu]}`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -459,6 +463,28 @@ impl Serialize for Count {
     }
 }
 
+impl JsonSchema for Count {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Count".into()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::any::type_name::<Self>().into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // A whole number, a numeric string, or a `${VAR}` reference the
+        // deploy fills in (see `count_from_value`).
+        serde_json::from_value(serde_json::json!({
+            "oneOf": [
+                {"type": "integer", "minimum": 0, "maximum": 4294967295u64},
+                {"type": "string", "description": "A numeric string or a ${VAR} reference"}
+            ]
+        }))
+        .expect("static schema")
+    }
+}
+
 /// `count: 2`, `count: all` or `count: ${VAR}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceCount {
@@ -483,6 +509,27 @@ impl<'de> Deserialize<'de> for DeviceCount {
                 .map(DeviceCount::Count)
                 .ok_or_else(|| serde::de::Error::custom("count must be a number or `all`")),
         }
+    }
+}
+
+impl JsonSchema for DeviceCount {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "DeviceCount".into()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::any::type_name::<Self>().into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // `count: 2`, `count: all` or `count: ${VAR}`.
+        serde_json::from_value(serde_json::json!({
+            "oneOf": [
+                {"type": "integer", "minimum": 0, "maximum": 4294967295u64},
+                {"type": "string", "description": "`all`, a numeric string, or a ${VAR} reference"}
+            ]
+        }))
+        .expect("static schema")
     }
 }
 
@@ -535,6 +582,48 @@ where
             scalar_text(&value)
         ))
     })
+}
+
+/// Schema for a field [`deserialize_number`] reads: a whole number, or the
+/// digit string a filled `${VAR}` leaves behind. Narrower than the parser on
+/// purpose (the parser also trims spaces) — but never wider.
+pub fn number_or_digit_string_schema(
+    _generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    serde_json::from_value(serde_json::json!({
+        "oneOf": [
+            {"type": "integer", "minimum": 0},
+            {"type": "string", "pattern": "^[0-9]+$"}
+        ]
+    }))
+    .expect("static schema")
+}
+
+/// Like [`number_or_digit_string_schema`], for `Option<T>` fields read with
+/// [`deserialize_optional_number`] — where an explicit empty value is `None`.
+pub fn optional_number_or_digit_string_schema(
+    _generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    serde_json::from_value(serde_json::json!({
+        "oneOf": [
+            {"type": "integer", "minimum": 0},
+            {"type": "string", "pattern": "^[0-9]+$"},
+            {"type": "null"}
+        ]
+    }))
+    .expect("static schema")
+}
+
+/// Schema for a field [`deserialize_flag`] reads: a boolean, or the
+/// `"true"`/`"false"` string a filled `${VAR}` leaves behind.
+pub fn flag_or_flag_string_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    serde_json::from_value(serde_json::json!({
+        "oneOf": [
+            {"type": "boolean"},
+            {"type": "string", "enum": ["true", "false"]}
+        ]
+    }))
+    .expect("static schema")
 }
 
 fn deserialize_optional_number<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -656,12 +745,13 @@ where
 }
 
 /// Proxy/ingress configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct ProxyConfig {
     #[serde(rename = "type", default)]
     pub proxy_type: ProxyType,
 
     #[serde(default = "default_auto_detect", deserialize_with = "deserialize_flag")]
+    #[schemars(schema_with = "flag_or_flag_string_schema")]
     pub auto_detect: bool,
 
     #[serde(default)]
@@ -676,7 +766,7 @@ fn default_auto_detect() -> bool {
 }
 
 /// Per-domain routing and SSL settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DomainConfig {
     pub domain: String,
 
@@ -692,7 +782,7 @@ pub struct DomainConfig {
 /// flags so the imperative and declarative surfaces stay 1:1.
 ///
 /// See `config/docs/PIPE_IAC_AND_RESILIENCE_PLAN.md` §5.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PipeSpec {
     /// Unique pipe name (identity for reconcile).
     pub name: String,
@@ -717,6 +807,7 @@ pub struct PipeSpec {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_optional_number"
     )]
+    #[schemars(schema_with = "optional_number_or_digit_string_schema")]
     pub poll_interval: Option<u32>,
     /// Max delivery retries (→ pipe config).
     #[serde(
@@ -724,18 +815,21 @@ pub struct PipeSpec {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_optional_number"
     )]
+    #[schemars(schema_with = "optional_number_or_digit_string_schema")]
     pub retry: Option<u32>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_optional_number"
     )]
+    #[schemars(schema_with = "optional_number_or_digit_string_schema")]
     pub retry_backoff_ms: Option<u64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_optional_number"
     )]
+    #[schemars(schema_with = "optional_number_or_digit_string_schema")]
     pub retry_backoff_max_ms: Option<u64>,
     /// Run another pipe (by name) on failure / success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -781,7 +875,7 @@ impl PipeSpec {
 /// TODO: Currently these credentials are passed through on every deploy (env vars or stacker.yml).
 /// In the future, store docker credentials server-side (similar to how `cloud_token` is persisted
 /// in the `clouds` table) or in HashiCorp Vault, so users only need to provide them once.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct RegistryConfig {
     /// Docker registry username (or from env `STACKER_DOCKER_USERNAME`).
     #[serde(default)]
@@ -798,7 +892,7 @@ pub struct RegistryConfig {
 }
 
 /// Per-target deployment profile in multi-target configs.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct DeployProfileConfig {
     #[serde(default)]
     pub environment: Option<String>,
@@ -833,7 +927,7 @@ impl DeployProfileConfig {
 }
 
 /// Deployment target configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct DeployConfig {
     #[serde(default)]
     pub target: DeployTarget,
@@ -956,7 +1050,7 @@ impl DeployConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct EnvironmentConfig {
     #[serde(default)]
     pub compose_file: Option<PathBuf>,
@@ -965,7 +1059,7 @@ pub struct EnvironmentConfig {
     pub env_file: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct InstallConfig {
     #[serde(default)]
     pub inputs: serde_json::Map<String, serde_json::Value>,
@@ -975,7 +1069,7 @@ pub struct InstallConfig {
 ///
 /// Only read at publish time (`stacker submit`) — ignored by deploy. See
 /// `docs/MARKETPLACE_PUBLISH.md` for the review requirements these fields feed.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct MarketplacePublishConfig {
     /// Explicit opt-in switch. `false` makes `stacker submit` refuse.
@@ -1013,7 +1107,7 @@ pub struct MarketplacePublishConfig {
 }
 
 /// Pricing terms inside the `marketplace:` block.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct MarketplacePricing {
     /// `free`, `one_time`, or `subscription`.
@@ -1084,7 +1178,7 @@ impl MarketplacePublishConfig {
 }
 
 /// Cloud provider settings for cloud deployments.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CloudConfig {
     pub provider: CloudProvider,
 
@@ -1126,7 +1220,7 @@ pub struct CloudConfig {
 }
 
 /// Remote server settings for server deployments.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ServerConfig {
     pub host: String,
 
@@ -1137,6 +1231,7 @@ pub struct ServerConfig {
     pub ssh_key: Option<PathBuf>,
 
     #[serde(default = "default_ssh_port", deserialize_with = "deserialize_number")]
+    #[schemars(schema_with = "number_or_digit_string_schema")]
     pub port: u16,
 }
 
@@ -1168,9 +1263,10 @@ fn default_ai_timeout() -> u64 {
 }
 
 /// AI/LLM assistant configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct AiConfig {
     #[serde(default, deserialize_with = "deserialize_flag")]
+    #[schemars(schema_with = "flag_or_flag_string_schema")]
     pub enabled: bool,
 
     #[serde(default)]
@@ -1191,6 +1287,7 @@ pub struct AiConfig {
         default = "default_ai_timeout",
         deserialize_with = "deserialize_number"
     )]
+    #[schemars(schema_with = "number_or_digit_string_schema")]
     pub timeout: u64,
 
     #[serde(default)]
@@ -1198,9 +1295,10 @@ pub struct AiConfig {
 }
 
 /// Monitoring and health check configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct MonitoringConfig {
     #[serde(default, deserialize_with = "deserialize_flag")]
+    #[schemars(schema_with = "flag_or_flag_string_schema")]
     pub status_panel: bool,
 
     #[serde(default)]
@@ -1217,18 +1315,20 @@ pub struct MonitoringConfig {
 /// Config for the `stacker monitor` container-health alarm (§10 of the PIPE
 /// IaC/resilience plan). Reuses `HandlerRef` as the notification target, so an
 /// alert can hit a webhook (ntfy/Slack) or, later, run a pipe.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AlertConfig {
     /// Poll interval in seconds for the watch loop (default 60).
     #[serde(
         default = "default_alert_interval",
         deserialize_with = "deserialize_number"
     )]
+    #[schemars(schema_with = "number_or_digit_string_schema")]
     pub interval: u64,
     /// Where to deliver the alert (required).
     pub target: AlertTarget,
     /// Also notify when containers recover to healthy (default true).
     #[serde(default = "default_true", deserialize_with = "deserialize_flag")]
+    #[schemars(schema_with = "flag_or_flag_string_schema")]
     pub on_recovery: bool,
 }
 
@@ -1244,7 +1344,7 @@ pub struct AlertConfig {
 /// (A dedicated type, rather than reusing `HandlerRef` directly, because
 /// `serde_yaml` renders externally-tagged enums as `!tag` — awkward in a config
 /// file — whereas this untagged form reads naturally.)
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum AlertTarget {
     /// Terminal + desktop notification (OS notification, terminal bell, stderr).
@@ -1272,7 +1372,7 @@ fn default_true() -> bool {
 }
 
 /// Healthcheck settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct HealthcheckConfig {
     #[serde(default = "default_health_endpoint")]
     pub endpoint: String,
@@ -1290,17 +1390,19 @@ fn default_health_interval() -> String {
 }
 
 /// Metrics collection settings.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct MetricsConfig {
     #[serde(default, deserialize_with = "deserialize_flag")]
+    #[schemars(schema_with = "flag_or_flag_string_schema")]
     pub enabled: bool,
 
     #[serde(default, deserialize_with = "deserialize_flag")]
+    #[schemars(schema_with = "flag_or_flag_string_schema")]
     pub telegraf: bool,
 }
 
 /// Lifecycle hook commands.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct HookConfig {
     #[serde(default)]
     pub pre_build: Option<PathBuf>,
@@ -1317,6 +1419,7 @@ pub struct HookConfig {
         skip_serializing_if = "is_false",
         deserialize_with = "deserialize_flag"
     )]
+    #[schemars(schema_with = "flag_or_flag_string_schema")]
     pub notify: bool,
 }
 
@@ -1326,14 +1429,14 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// Project identity metadata.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct ProjectConfig {
     /// Registered User Service identity used as remote deploy payload `stack_code`.
     #[serde(default)]
     pub identity: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigContract {
     #[serde(default)]
@@ -1344,7 +1447,7 @@ pub struct ConfigContract {
 ///
 /// Mirrors `shared-fixtures/api-contracts/marketplace-field-policy.json`
 /// (`stacker/tests/contracts/marketplace-field-policy.contract.json`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Mutability {
     /// Author's value is baked in; never exposed to an installer.
@@ -1358,7 +1461,7 @@ pub enum Mutability {
 }
 
 /// Generator/validation shape for a field's value, selected via `type:`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldType {
     Hex,
@@ -1374,7 +1477,7 @@ pub enum FieldType {
 /// When present, tells the frontend which input widget to render.
 /// Independent from `FieldType` — a field can have both a generation
 /// type (`type: base64`) and a display hint (`display: password`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayType {
     Boolean,
@@ -1384,9 +1487,12 @@ pub enum DisplayType {
 }
 
 /// Declared policy for one `config_contract.services.<service>.fields.<NAME>` entry.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct FieldPolicy {
     pub mutability: Mutability,
+    /// Defaults to `true` at parse time (see [`RawFieldPolicy`]); `#[serde(default)]`
+    /// only marks it optional in the generated JSON Schema.
+    #[serde(default)]
     pub required: bool,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub type_spec: Option<FieldType>,
@@ -1403,7 +1509,9 @@ pub struct FieldPolicy {
     /// (blog form and User Service) - e.g. `^sk-[A-Za-z0-9_-]+$`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Defaults to empty at parse time (see [`RawFieldPolicy`]); `#[serde(default)]`
+    /// only marks it optional in the generated JSON Schema.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_key: Option<String>,
@@ -1657,6 +1765,36 @@ impl<'de> Deserialize<'de> for VolumePolicy {
     }
 }
 
+impl JsonSchema for VolumePolicy {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "VolumePolicy".into()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::any::type_name::<Self>().into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Only `fixed` and `generated` are accepted at parse time (the
+        // Deserialize impl above rejects the two value-typing mutabilities),
+        // so the schema offers just those.
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "mutability": {
+                    "type": "string",
+                    "enum": ["fixed", "generated"],
+                    "description": "`fixed` ships the author's content in the image; \
+                                    `generated` resets the volume so the buyer's machine creates it"
+                }
+            },
+            "required": ["mutability"],
+            "additionalProperties": false
+        }))
+        .expect("static schema")
+    }
+}
+
 /// Per-service field policy declarations.
 ///
 /// Backed by a single `fields: HashMap<String, FieldPolicy>`. Accepts and
@@ -1875,6 +2013,45 @@ impl Serialize for TargetConfigContract {
     }
 }
 
+impl JsonSchema for TargetConfigContract {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "TargetConfigContract".into()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::any::type_name::<Self>().into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Mirrors `RawTargetConfigContract`: the legacy required/optional/
+        // secret name lists plus the richer `fields:`/`volumes:` maps. The
+        // parse-time rules that need more than shapes (a block must declare
+        // something; a generated field needs a type) are enforced by the
+        // custom Deserialize and deliberately not duplicated here.
+        let field_policy = generator.subschema_for::<FieldPolicy>();
+        let volume_policy = generator.subschema_for::<VolumePolicy>();
+        let string_list = serde_json::json!({"type": "array", "items": {"type": "string"}});
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "required": string_list,
+                "optional": string_list,
+                "secret": string_list,
+                "fields": {
+                    "type": "object",
+                    "additionalProperties": field_policy
+                },
+                "volumes": {
+                    "type": "object",
+                    "additionalProperties": volume_policy
+                }
+            },
+            "additionalProperties": false
+        }))
+        .expect("static schema")
+    }
+}
+
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // StackerConfig — the root configuration type
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1909,7 +2086,23 @@ impl Default for ConfigOrigin {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, Validate)]
+/// `services:` accepts a sequence of service definitions (each declaring its
+/// own `name:`) or a map keyed by service name — `deserialize_services`
+/// normalises both into `Vec<ServiceDefinition>`. The schema allows both
+/// shapes so a map-form config validates too.
+fn services_json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let service = generator.subschema_for::<ServiceDefinition>();
+    let service_again = service.clone();
+    serde_json::from_value(serde_json::json!({
+        "oneOf": [
+            {"type": "array", "items": service},
+            {"type": "object", "additionalProperties": service_again}
+        ]
+    }))
+    .expect("static schema")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, Validate, JsonSchema)]
 pub struct StackerConfig {
     #[validate(min_length = 1)]
     #[validate(max_length = 128)]
@@ -1928,6 +2121,7 @@ pub struct StackerConfig {
     pub app: AppSource,
 
     #[serde(default, deserialize_with = "deserialize_services")]
+    #[schemars(schema_with = "services_json_schema")]
     pub services: Vec<ServiceDefinition>,
 
     #[serde(default)]

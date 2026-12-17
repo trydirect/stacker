@@ -1075,6 +1075,8 @@ enum ConfigCommands {
     },
     /// Print a full commented `stacker.yml` reference example
     Example,
+    /// Print the JSON Schema for stacker.yml (editor validation / SchemaStore)
+    Schema,
     /// Interactively fix missing required config fields
     Fix {
         #[arg(long, value_name = "FILE")]
@@ -2536,6 +2538,9 @@ fn get_command(
             ),
             ConfigCommands::Example => {
                 Box::new(stacker::console::commands::cli::config::ConfigExampleCommand::new())
+            }
+            ConfigCommands::Schema => {
+                Box::new(stacker::console::commands::cli::config::ConfigSchemaCommand::new())
             }
             ConfigCommands::Fix { file, interactive } => Box::new(
                 stacker::console::commands::cli::config::ConfigFixCommand::new(file, interactive),
