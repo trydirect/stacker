@@ -100,6 +100,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         image_id,
         ssh_key_ids,
         user_data: Some(user_data),
+        // This tool clones by hand; the identity labels are a route-level
+        // concern (`POST /api/v1/deploy/clone`).
+        labels: Default::default(),
     };
 
     let connector = HetznerCloudClient::from_env().map_err(|e| e.to_string())?;

@@ -77,19 +77,67 @@ pub async fn delete_preview(
         .ok("Delete preview"))
 }
 
-/// Best-effort cleanup of everything that points at a server row, short of the
-/// row itself: the Vault SSH key (when no other server shares it), the
-/// marketplace billing hold (`server_deleted` + voided hold) and the
-/// deployment's agent (Vault token + record). Warnings only — the caller
-/// decides how to treat a failure. Shared by `DELETE /server/{id}` and the
-/// clone delete route (`routes::oneclick_deploy::clone_delete`), so a clone
-/// VM's records are cleaned exactly like any other server's.
-pub(crate) async fn cleanup_related_records(
+/// Stop the marketplace billing of one deployment: mark the
+/// `deployment_daily` authorization `server_deleted` (stops the daily metering)
+/// and void the remaining hold. Hard semantics on purpose — every failure here
+/// leaves a billed resource running, so a caller that is deleting the server
+/// must treat an `Err` as "do not remove the records yet, retry later". A hold
+/// that is already gone (404) or already voided (409) is settled, not an
+/// error: a retry after a partial failure must be able to finish.
+pub(crate) async fn stop_marketplace_billing(
+    pg_pool: &PgPool,
+    user_service: &Arc<dyn UserServiceConnector>,
+    deployment_hash: &str,
+) -> Result<(), String> {
+    let auth =
+        match db::marketplace_billing::find_by_deployment_hash(pg_pool, deployment_hash).await {
+            Ok(auth) => auth,
+            Err(err) => return Err(format!("billing lookup failed: {err}")),
+        };
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    if auth.billing_cycle.as_deref() != Some("deployment_daily") {
+        return Ok(());
+    }
+
+    if auth.server_deleted_at.is_none() {
+        tracing::info!(
+            "Marking deployment_daily authorization {} as server_deleted",
+            auth.authorization_id
+        );
+        db::marketplace_billing::mark_server_deleted(pg_pool, &auth.authorization_id)
+            .await
+            .map_err(|err| format!("mark_server_deleted failed: {err}"))?;
+    }
+
+    // Void the remaining hold.
+    let service_token = std::env::var("STACKER_SERVICE_TOKEN").unwrap_or_default();
+    match user_service
+        .void_install_charge(&service_token, &auth.authorization_id, "server_deleted")
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(crate::connectors::ConnectorError::NotFound(_))
+        | Err(crate::connectors::ConnectorError::Conflict(_)) => {
+            // Already gone / already voided: nothing left to bill.
+            Ok(())
+        }
+        Err(err) => Err(format!("void_install_charge failed: {err}")),
+    }
+}
+
+/// Best-effort cleanup of everything that points at a server row and cannot
+/// bill anyone: the Vault SSH key (when no other server shares it) and the
+/// deployment's agent (Vault token + record). Warnings only — a failure here
+/// orphans no billed resource. Billing is [`stop_marketplace_billing`] and has
+/// its own, stricter contract.
+pub(crate) async fn cleanup_unbilled_records(
     pg_pool: &PgPool,
     vault_client: &VaultClient,
-    user_service: &Arc<dyn UserServiceConnector>,
     user_id: &str,
     server: &Server,
+    deployment_hash: Option<&str>,
 ) {
     // 1. Check if SSH key is shared before cleaning up
     let ssh_key_shared = if let Some(ref vault_path) = server.vault_key_path {
@@ -115,51 +163,15 @@ pub(crate) async fn cleanup_related_records(
         }
     }
 
-    // 3. Clean up agents linked via deployment → project
-    if let Ok(Some(deployment)) =
-        db::deployment::fetch_by_project_id(pg_pool, server.project_id).await
-    {
-        // 3a. Stop daily billing for deployment_daily authorizations
-        if let Ok(Some(auth)) =
-            db::marketplace_billing::find_by_deployment_hash(pg_pool, &deployment.deployment_hash)
-                .await
-        {
-            if auth.billing_cycle.as_deref() == Some("deployment_daily")
-                && auth.server_deleted_at.is_none()
-            {
-                tracing::info!(
-                    "Marking deployment_daily authorization {} as server_deleted",
-                    auth.authorization_id
-                );
-                if let Err(err) =
-                    db::marketplace_billing::mark_server_deleted(pg_pool, &auth.authorization_id)
-                        .await
-                {
-                    tracing::warn!("mark_server_deleted error: {}", err);
-                }
-                // Void remaining hold
-                let service_token = std::env::var("STACKER_SERVICE_TOKEN").unwrap_or_default();
-                if let Err(err) = user_service
-                    .void_install_charge(&service_token, &auth.authorization_id, "server_deleted")
-                    .await
-                {
-                    tracing::warn!("void_install_charge after server delete failed: {}", err);
-                }
-            }
-        }
-
-        // 3b. Delete agent record
-        if let Ok(Some(agent)) =
-            db::agent::fetch_by_deployment_hash(pg_pool, &deployment.deployment_hash).await
+    // 3. Delete the agent linked to the deployment
+    if let Some(deployment_hash) = deployment_hash {
+        if let Ok(Some(agent)) = db::agent::fetch_by_deployment_hash(pg_pool, deployment_hash).await
         {
             // Delete agent token from Vault
-            if let Err(e) = vault_client
-                .delete_agent_token(&deployment.deployment_hash)
-                .await
-            {
+            if let Err(e) = vault_client.delete_agent_token(deployment_hash).await {
                 tracing::warn!(
                     "Failed to delete agent token from Vault for deployment {}: {}",
-                    deployment.deployment_hash,
+                    deployment_hash,
                     e
                 );
             }
@@ -168,12 +180,49 @@ pub(crate) async fn cleanup_related_records(
             if let Err(e) = db::agent::delete(pg_pool, agent.id).await {
                 tracing::warn!(
                     "Failed to delete agent record for deployment {}: {}",
-                    deployment.deployment_hash,
+                    deployment_hash,
                     e
                 );
             }
         }
     }
+}
+
+/// The full cleanup `DELETE /server/{id}` performs: billing (warn-only here —
+/// this route predates the strict contract) and the unbilled records. Resolves
+/// the deployment by project, as that route always has. The clone delete route
+/// runs the two halves itself, keyed by the deployment hash the clone recorded.
+pub(crate) async fn cleanup_related_records(
+    pg_pool: &PgPool,
+    vault_client: &VaultClient,
+    user_service: &Arc<dyn UserServiceConnector>,
+    user_id: &str,
+    server: &Server,
+) {
+    let deployment_hash = db::deployment::fetch_by_project_id(pg_pool, server.project_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|deployment| deployment.deployment_hash);
+
+    if let Some(deployment_hash) = deployment_hash.as_deref() {
+        if let Err(err) = stop_marketplace_billing(pg_pool, user_service, deployment_hash).await {
+            tracing::warn!(
+                "billing cleanup for deployment {} failed: {}. Continuing with server deletion.",
+                deployment_hash,
+                err
+            );
+        }
+    }
+
+    cleanup_unbilled_records(
+        pg_pool,
+        vault_client,
+        user_id,
+        server,
+        deployment_hash.as_deref(),
+    )
+    .await;
 }
 
 #[tracing::instrument(name = "Delete user's server with cleanup.", skip_all)]
@@ -197,6 +246,21 @@ pub async fn item(
             Some(server) => Ok(server),
             None => Err(JsonResponse::<Server>::build().not_found("")),
         })?;
+
+    // A clone-created server is deleted through its own route, which also
+    // removes the provider VM — answering here would clear the records and
+    // leave the VM running and billing. Point the caller at the right door.
+    if let Some(mapping) =
+        crate::db::clone_server_map::fetch_by_server_id(pg_pool.get_ref(), server.id)
+            .await
+            .map_err(|err| JsonResponse::<Server>::build().internal_server_error(err))?
+    {
+        return Err(JsonResponse::<Server>::build().conflict(format!(
+            "this server was created by deploy/clone — delete it with \
+             DELETE /api/v1/deploy/clone/{}, not here",
+            mapping.provider_server_id
+        )));
+    }
 
     // 1-3. Vault SSH key, billing hold and agent: the shared cleanup, so a
     // server is dismantled the same way from every delete path.

@@ -205,6 +205,24 @@ mod tests {
         > {
             unreachable!("the bake path never deletes firewalls")
         }
+        async fn fetch_server_labels(
+            &self,
+            _t: &str,
+            _s: i64,
+        ) -> Result<
+            Option<std::collections::BTreeMap<String, String>>,
+            crate::connectors::ConnectorError,
+        > {
+            unreachable!("the bake path never reads labels")
+        }
+        async fn change_server_labels(
+            &self,
+            _t: &str,
+            _s: i64,
+            _l: std::collections::BTreeMap<String, String>,
+        ) -> Result<(), crate::connectors::ConnectorError> {
+            unreachable!("the bake path never writes labels")
+        }
     }
 
     /// A connector that cannot match the target — the shape of a wrong
@@ -286,6 +304,24 @@ mod tests {
             crate::connectors::ConnectorError,
         > {
             unreachable!("the bake path never deletes firewalls")
+        }
+        async fn fetch_server_labels(
+            &self,
+            _t: &str,
+            _s: i64,
+        ) -> Result<
+            Option<std::collections::BTreeMap<String, String>>,
+            crate::connectors::ConnectorError,
+        > {
+            unreachable!("the bake path never reads labels")
+        }
+        async fn change_server_labels(
+            &self,
+            _t: &str,
+            _s: i64,
+            _l: std::collections::BTreeMap<String, String>,
+        ) -> Result<(), crate::connectors::ConnectorError> {
+            unreachable!("the bake path never writes labels")
         }
     }
 

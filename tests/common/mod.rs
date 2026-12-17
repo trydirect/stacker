@@ -486,8 +486,8 @@ pub async fn create_test_deployment(
 /// Insert a test client record and return its id.
 pub async fn create_test_client(pool: &PgPool, user_id: &str) -> i32 {
     sqlx::query(
-        r#"INSERT INTO client (user_id, secret, enabled, created_at, updated_at)
-        VALUES ($1, 'test-client-secret', true, NOW(), NOW())
+        r#"INSERT INTO client (user_id, secret, created_at, updated_at)
+        VALUES ($1, 'test-client-secret', NOW(), NOW())
         RETURNING id"#,
     )
     .bind(user_id)

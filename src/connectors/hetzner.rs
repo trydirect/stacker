@@ -41,6 +41,9 @@ pub struct HetznerCreateServerRequest {
     /// cloud-init user-data injected at first boot: per-user env, secrets and the
     /// small deterministic config render (domain/TLS). The ONLY per-deploy variance.
     pub user_data: Option<String>,
+    /// Provider labels attached to the server (identity markers the clone
+    /// delete route verifies before it deletes anything).
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +109,17 @@ struct HetznerActionBody {
     status: String,
 }
 
+/// Response of `GET /servers/{id}` — only the labels matter here.
+#[derive(Debug, Deserialize)]
+struct HetznerServerLookupResponse {
+    server: HetznerServerLabelsBody,
+}
+
+#[derive(Debug, Deserialize)]
+struct HetznerServerLabelsBody {
+    labels: Option<std::collections::BTreeMap<String, String>>,
+}
+
 /// Bounded wait for a delete action: polls while the action is `running`.
 const DELETE_ACTION_POLLS: usize = 30;
 const DELETE_ACTION_POLL_INTERVAL_MS: u64 = 1000;
@@ -166,6 +180,24 @@ pub trait HetznerCloudConnector: Send + Sync {
         token: &str,
         firewall_id: i64,
     ) -> Result<HetznerDeleteOutcome, ConnectorError>;
+
+    /// The labels of a server (`GET /servers/{id}`), or `None` when the
+    /// provider does not know the id (404). Callers use labels as the
+    /// provider-side identity of a clone VM before deleting it.
+    async fn fetch_server_labels(
+        &self,
+        token: &str,
+        server_id: i64,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, ConnectorError>;
+
+    /// Replace a server's labels (`POST /servers/{id}/actions/change_labels`),
+    /// waiting for the action. Hetzner replaces the whole label set.
+    async fn change_server_labels(
+        &self,
+        token: &str,
+        server_id: i64,
+        labels: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), ConnectorError>;
 
     /// Resolve a snapshot target to the provider's server id without acting on
     /// it. Exposed so a caller that is about to modify the machine can confirm
@@ -239,12 +271,12 @@ impl HetznerCloudClient {
             })
     }
 
-    /// Wait for a delete action to settle. The resource must actually be gone
-    /// before the caller removes the platform records pointing at it — a record
-    /// deleted while the provider is still deleting leaves the user's next push
-    /// waiting on a dead address. An action that is no longer queryable (404)
-    /// has settled too: the resource is gone from the account.
-    async fn wait_for_delete_action(
+    /// Wait for a resource action to settle. A delete must actually complete
+    /// before the caller removes the platform records pointing at the resource
+    /// — a record deleted while the provider is still deleting leaves the
+    /// user's next push waiting on a dead address. An action that is no longer
+    /// queryable (404) has settled too: the resource is gone from the account.
+    async fn wait_for_action(
         &self,
         token: &str,
         action: Option<&HetznerActionBody>,
@@ -331,12 +363,21 @@ impl HetznerCloudClient {
                 error_with_body(response, &format!("Hetzner delete-{resource} failed")).await,
             );
         }
-        let body: HetznerActionEnvelope = response
-            .json()
+        // 204 No Content is a valid delete answer (Hetzner's firewall delete
+        // answers exactly that): an empty body carries no action to wait for,
+        // not a parse error. An action payload that does not parse is a real
+        // failure — but a delete with no body is simply done.
+        let text = response
+            .text()
             .await
             .map_err(|err| ConnectorError::InvalidResponse(err.to_string()))?;
-        self.wait_for_delete_action(token, body.action.as_ref())
-            .await?;
+        let body: HetznerActionEnvelope = if text.trim().is_empty() {
+            HetznerActionEnvelope { action: None }
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|err| ConnectorError::InvalidResponse(err.to_string()))?
+        };
+        self.wait_for_action(token, body.action.as_ref()).await?;
         Ok(HetznerDeleteOutcome::Deleted)
     }
 }
@@ -414,6 +455,9 @@ impl HetznerCloudConnector for HetznerCloudClient {
         }
         if let Some(user_data) = &request.user_data {
             payload["user_data"] = json!(user_data);
+        }
+        if !request.labels.is_empty() {
+            payload["labels"] = json!(request.labels);
         }
 
         let response = self
@@ -577,6 +621,66 @@ impl HetznerCloudConnector for HetznerCloudClient {
         firewall_id: i64,
     ) -> Result<HetznerDeleteOutcome, ConnectorError> {
         self.delete_resource(token, "firewalls", firewall_id).await
+    }
+
+    async fn fetch_server_labels(
+        &self,
+        token: &str,
+        server_id: i64,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, ConnectorError> {
+        let response = self
+            .http_client
+            .get(format!("{}/servers/{}", self.base_url, server_id))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(ConnectorError::from)?;
+        let status = response.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(error_with_body(response, "Hetzner server lookup failed").await);
+        }
+        let body: HetznerServerLookupResponse = response
+            .json()
+            .await
+            .map_err(|err| ConnectorError::InvalidResponse(err.to_string()))?;
+        Ok(Some(body.server.labels.unwrap_or_default()))
+    }
+
+    async fn change_server_labels(
+        &self,
+        token: &str,
+        server_id: i64,
+        labels: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), ConnectorError> {
+        let response = self
+            .http_client
+            .post(format!(
+                "{}/servers/{}/actions/change_labels",
+                self.base_url, server_id
+            ))
+            .bearer_auth(token)
+            .json(&json!({ "labels": labels }))
+            .send()
+            .await
+            .map_err(ConnectorError::from)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(error_with_body(response, "Hetzner change-labels failed").await);
+        }
+        let text = response
+            .text()
+            .await
+            .map_err(|err| ConnectorError::InvalidResponse(err.to_string()))?;
+        let body: HetznerActionEnvelope = if text.trim().is_empty() {
+            HetznerActionEnvelope { action: None }
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|err| ConnectorError::InvalidResponse(err.to_string()))?
+        };
+        self.wait_for_action(token, body.action.as_ref()).await
     }
 }
 
@@ -1463,5 +1567,95 @@ mod tests {
             client.delete_firewall("test-token", 10).await.unwrap(),
             HetznerDeleteOutcome::AlreadyGone
         );
+    }
+
+    #[tokio::test]
+    async fn a_204_with_an_empty_body_counts_as_deleted() {
+        // Hetzner's firewall delete answers 204 No Content: done, no action.
+        let api = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/firewalls/11"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&api)
+            .await;
+
+        let client = HetznerCloudClient::new(api.uri()).unwrap();
+        assert_eq!(
+            client.delete_firewall("test-token", 11).await.unwrap(),
+            HetznerDeleteOutcome::Deleted,
+            "an empty delete answer is a done delete, not a parse failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_server_labels_reads_labels_and_none_on_404() {
+        let api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/servers/5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "server": {
+                    "id": 5,
+                    "labels": { "deployment_hash": "deployment_x", "stacker_server_id": "970" }
+                }
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/servers/6"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&api)
+            .await;
+
+        let client = HetznerCloudClient::new(api.uri()).unwrap();
+        let labels = client
+            .fetch_server_labels("test-token", 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            labels.get("deployment_hash").map(String::as_str),
+            Some("deployment_x")
+        );
+        assert_eq!(
+            labels.get("stacker_server_id").map(String::as_str),
+            Some("970")
+        );
+        assert_eq!(
+            client.fetch_server_labels("test-token", 6).await.unwrap(),
+            None,
+            "a 404 is 'no such server', not an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn change_server_labels_replaces_the_label_set() {
+        let api = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/servers/5/actions/change_labels"))
+            .and(body_partial_json(json!({
+                "labels": { "deployment_hash": "deployment_x" }
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "action": { "id": 99, "status": "success", "command": "change_labels", "resources": [] }
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+
+        let client = HetznerCloudClient::new(api.uri()).unwrap();
+        client
+            .change_server_labels(
+                "test-token",
+                5,
+                std::collections::BTreeMap::from([(
+                    "deployment_hash".to_string(),
+                    "deployment_x".to_string(),
+                )]),
+            )
+            .await
+            .unwrap();
     }
 }
