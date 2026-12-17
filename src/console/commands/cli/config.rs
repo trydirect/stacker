@@ -2168,6 +2168,36 @@ impl CallableTrait for ConfigExampleCommand {
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// `stacker config schema`
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/// `stacker config schema`
+///
+/// Prints the JSON Schema for `stacker.yml` on stdout — the schema editors
+/// use (via the `# yaml-language-server: $schema=` comment `stacker init`
+/// writes) and the one committed as `schemas/stacker.schema.json`. Derived
+/// from the config structs in `cli::config_parser`, so it cannot drift from
+/// what the parser accepts unnoticed (`tests/config_schema.rs` pins the
+/// committed copy to the structs).
+pub struct ConfigSchemaCommand;
+
+impl ConfigSchemaCommand {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl CallableTrait for ConfigSchemaCommand {
+    fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
+        print!(
+            "{}",
+            crate::cli::config_schema::stacker_config_schema_json()
+        );
+        Ok(())
+    }
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // `stacker config lock` / `stacker config unlock`
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
