@@ -107,14 +107,6 @@ pub async fn run(
         api_pool_arc.clone(),
         settings_arc.clone(),
     ));
-    {
-        // One check at startup, printed as a table: the public /health_check
-        // shows only the overall status, the log shows which service is down.
-        let checker = health_checker.clone();
-        tokio::spawn(async move {
-            println!("{}", crate::health::dependency_report(&checker).await);
-        });
-    }
     let health_checker = web::Data::new(health_checker);
 
     let health_metrics = Arc::new(HealthMetrics::new(1000));
