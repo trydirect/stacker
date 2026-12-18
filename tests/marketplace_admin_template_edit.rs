@@ -217,3 +217,35 @@ async fn admin_can_edit_a_draft_template_too() {
     assert_eq!("Draft Corrected", stored.name);
     assert_eq!("draft", stored.status);
 }
+
+#[tokio::test]
+async fn markup_in_short_description_is_rejected_for_author_and_admin() {
+    let app = app().await;
+    let template_id = insert_template(&app.db_pool, "short-description-markup", "draft").await;
+    let payload = json!({"short_description": "<script>alert(1)</script>"});
+    let client = reqwest::Client::new();
+
+    let author = client
+        .put(format!("{}/api/templates/{}", app.address, template_id))
+        .header("Authorization", format!("Bearer {}", common::USER_A_TOKEN))
+        .json(&payload)
+        .send()
+        .await
+        .expect("Failed to send creator edit request");
+    assert_eq!(StatusCode::BAD_REQUEST, author.status());
+
+    let admin = client
+        .put(format!(
+            "{}/api/admin/templates/{}",
+            app.address, template_id
+        ))
+        .header("Authorization", format!("Bearer {}", create_admin_jwt()))
+        .json(&payload)
+        .send()
+        .await
+        .expect("Failed to send admin edit request");
+    assert_eq!(StatusCode::BAD_REQUEST, admin.status());
+
+    let stored = fetch_template(&app.db_pool, &template_id).await;
+    assert_eq!(Some("original short".to_string()), stored.short_description);
+}
