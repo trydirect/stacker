@@ -28,6 +28,21 @@ All notable changes to this project will be documented in this file.
   indistinguishable from a URL path and may be masked only in part. Encode
   such passwords (`%40`, `%2F`).
 
+### Fixed - one deploy no longer rewrites the IP of every server in the project (#477)
+
+- The deploy progress listener updated `srv_ip` of every server row of the
+  project, so other rows showed the IP of the machine just deployed. It now
+  updates one row: the one that the cloud provider confirms has the reported
+  IP. When no row or more than one row matches, nothing is written.
+- New column `server.provider_server_id`: the cloud provider's id for the
+  server. It is stored at creation (clone and API deploy) and learned once
+  for older rows when name and IP both match. Matching a server to the
+  provider uses this id first, and the name only for older rows.
+  `PUT /server/{id}` does not change it.
+- A deploy that fails validation right after creating its server row
+  removes that row again. A row that existed before the deploy is never
+  removed.
+
 ### Added - delete a cloned VM: `DELETE /api/v1/deploy/clone/{provider_server_id}` (#469)
 
 - Deletes, in one call, a server created by `POST /api/v1/deploy/clone`:
