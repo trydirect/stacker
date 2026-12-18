@@ -81,6 +81,12 @@ pub fn sign_test_jwt(header_b64: &str, payload_b64: &str) -> String {
 }
 
 pub async fn spawn_app_with_configuration(mut configuration: Settings) -> Option<TestApp> {
+    // PG* env wins over the configuration file, as everywhere else in this
+    // harness: a CI job container resolves its postgres service by name
+    // (`PGHOST=postgres`), where 127.0.0.1 is the container itself. Without
+    // this every spawn path that skipped the override could not reach the
+    // test database at all.
+    apply_test_database_env_overrides(&mut configuration);
     ensure_test_access_control_conf();
     set_test_internal_key();
 
@@ -320,6 +326,11 @@ pub async fn spawn_app_two_users_on_team_plan() -> Option<TwoUserTestApp> {
 pub async fn spawn_app_two_users_with_configuration(
     mut configuration: Settings,
 ) -> Option<TwoUserTestApp> {
+    // Same rule as spawn_app_with_configuration: PG* env (the CI service
+    // coordinates) wins over the configuration file. The two-user family used
+    // to skip this and silently never reached a database outside a developer
+    // machine with a local configuration.yaml.
+    apply_test_database_env_overrides(&mut configuration);
     // Disable DockerHub connector in tests to skip Redis connection timeout
     if let Some(ref mut cfg) = configuration.connectors.dockerhub_service {
         cfg.enabled = false;
