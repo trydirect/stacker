@@ -4,6 +4,59 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.13] — 2026-12-18
+
+### Security - secret values no longer leave through read surfaces (#473, #475)
+
+- The agent snapshot, the server logs, MCP `list_project_apps` and
+  `GET .../apps` returned stored app env secrets in clear while the endpoints
+  next to them redacted. All four now mask them.
+- Masking by value shape, on top of masking by key name: a secret inside the
+  value of a key no name heuristic recognises is masked too. This covers URL
+  userinfo passwords (`DATABASE_URL=postgresql://user:password@host/db` and
+  any other scheme; scheme, user, host and path stay readable), `password=` /
+  `token=` / `sig=` pairs in DSNs and query strings, PEM private key blocks and
+  well-known token shapes (GitHub, Stripe, Slack, AWS, Vault, JWT). It applies
+  to the env and config reads, the command read APIs, the agent snapshot and
+  MCP.
+- Saving masked material back is safe. `POST .../apps` (`config_files`,
+  `environment`) and `PUT .../apps/{code}/env` put the stored value back
+  behind a `[REDACTED]` marker. A URL keeps its stored password only when
+  scheme, user and host are unchanged; otherwise the save is refused with
+  `422 re-enter the password for: ...` and nothing is written.
+- Known limit: a password that contains an unencoded `@` followed by `/` is
+  indistinguishable from a URL path and may be masked only in part. Encode
+  such passwords (`%40`, `%2F`).
+
+### Added - delete a cloned VM: `DELETE /api/v1/deploy/clone/{provider_server_id}` (#469)
+
+- Deletes, in one call, a server created by `POST /api/v1/deploy/clone`:
+  the cloud server, the firewall the clone created and the platform records.
+  `?dry_run=true` shows what would be deleted.
+- Only the owner can delete, and only a server the clone route created:
+  every other case gets the same `404`. Servers cloned before this release
+  are not covered and stay manual.
+- Before deleting, the cloud server's labels are checked against the platform
+  records. Billing is settled before the records are removed, and a repeated
+  call finishes an interrupted delete.
+- `DELETE /server/{id}` refuses such a server with `409` and points to the
+  new route.
+
+### Added - internal endpoint: the project for a git repository (#472)
+
+- `POST /api/internal/projects/by-git-repo` (service-to-service,
+  `x-internal-key`) returns the user's project that tracks a GitHub
+  repository. With `create_if_missing` it creates an empty project when none
+  exists. Several matches return the candidates and never create one.
+- Only projects the user owns are considered. The route fails closed when
+  the internal key is not configured.
+
+### Tests
+
+- Every test spawn path honours the `PG*` database environment, so the
+  integration tests reach the CI database. The CLI test job timeout is now
+  35 minutes (#474).
+
 ### Added - `stacker preview check`: run and probe the stack locally (#462)
 
 - Generates `.stacker/`, builds, starts the stack, finds the app's host port
