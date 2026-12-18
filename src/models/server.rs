@@ -50,6 +50,11 @@ pub struct Server {
     /// `None` means nothing is pinned yet, so the next successful connection
     /// records what the server presented (trust on first use).
     pub host_key_fingerprint: Option<String>,
+    /// The provider-side identity of the server (e.g. the Hetzner server id).
+    /// Written at creation where known; provider actions prefer it over
+    /// name/IP matching. `None` for rows created before the column existed —
+    /// those resolve via the logged name/IP fallback.
+    pub provider_server_id: Option<i64>,
 }
 
 impl Default for Server {
@@ -74,6 +79,7 @@ impl Default for Server {
             key_status: default_key_status(),
             name: None,
             host_key_fingerprint: None,
+            provider_server_id: None,
         }
     }
 }

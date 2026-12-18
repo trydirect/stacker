@@ -38,6 +38,14 @@ fn vault_key_response(public_key: &str, private_key: &str) -> serde_json::Value 
     })
 }
 
+/// A fresh OpenSSH private key generated at test time — the repository holds
+/// no key material (the pre-commit guard enforces this).
+fn generated_private_key() -> String {
+    stacker::helpers::VaultClient::generate_ssh_keypair()
+        .expect("generate test keypair")
+        .1
+}
+
 async fn set_server_ip(pool: &sqlx::PgPool, server_id: i32, ip: &str) {
     sqlx::query("UPDATE server SET srv_ip = $1 WHERE id = $2")
         .bind(ip)
@@ -197,7 +205,7 @@ async fn test_get_public_key_success() {
         .and(path_regex(vault_ssh_path_regex("test_user_id", server_id)))
         .respond_with(ResponseTemplate::new(200).set_body_json(vault_key_response(
             expected_pub_key,
-            "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----",
+            &generated_private_key(),
         )))
         .mount(app.vault_server)
         .await;
@@ -741,7 +749,7 @@ async fn test_host_key_pin_is_cleared_when_the_ip_changes() {
         .expect("first pin should be accepted");
 
     // Same IP reported again (a redeploy onto the same machine): pin survives.
-    stacker::db::server::update_srv_ip(&app.db_pool, project_id, "203.0.113.10", None)
+    stacker::db::server::update_srv_ip(&app.db_pool, server_id, "203.0.113.10", None)
         .await
         .expect("update_srv_ip with an unchanged IP");
     assert_eq!(
@@ -752,7 +760,7 @@ async fn test_host_key_pin_is_cleared_when_the_ip_changes() {
 
     // The address actually changed: drop the pin so the new machine can be
     // trusted on first use.
-    stacker::db::server::update_srv_ip(&app.db_pool, project_id, "203.0.113.99", None)
+    stacker::db::server::update_srv_ip(&app.db_pool, server_id, "203.0.113.99", None)
         .await
         .expect("update_srv_ip with a new IP");
     assert_eq!(

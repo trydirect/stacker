@@ -789,6 +789,9 @@ pub async fn clone_server(
         )),
         connection_mode: "ssh".to_string(),
         key_status: "active".to_string(),
+        // The provider identity is known here and now: store it so provider
+        // actions key on the id, never on IP/name.
+        provider_server_id: Some(provisioned.id),
         ..Default::default()
     };
 

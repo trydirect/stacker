@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE server\n        SET\n            host_key_fingerprint = $2,\n            updated_at = NOW() at time zone 'utc'\n        WHERE id = $1\n          AND host_key_fingerprint IS NULL\n        RETURNING\n            id,\n            user_id,\n            project_id,\n            cloud_id,\n            region,\n            zone,\n            server,\n            os,\n            disk_type,\n            created_at,\n            updated_at,\n            srv_ip,\n            ssh_port,\n            ssh_user,\n            vault_key_path,\n            connection_mode,\n            key_status,\n            name,\n            host_key_fingerprint\n        ",
+  "query": "\n        UPDATE server\n        SET\n            connection_mode = $2,\n            updated_at = NOW() at time zone 'utc'\n        WHERE id = $1\n        RETURNING\n            id,\n            user_id,\n            project_id,\n            cloud_id,\n            region,\n            zone,\n            server,\n            os,\n            disk_type,\n            created_at,\n            updated_at,\n            srv_ip,\n            ssh_port,\n            ssh_user,\n            vault_key_path,\n            connection_mode,\n            key_status,\n            name,\n            host_key_fingerprint,\n            provider_server_id\n        ",
   "describe": {
     "columns": [
       {
@@ -97,12 +97,17 @@
         "ordinal": 18,
         "name": "host_key_fingerprint",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 19,
+        "name": "provider_server_id",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
       "Left": [
         "Int4",
-        "Text"
+        "Varchar"
       ]
     },
     "nullable": [
@@ -124,8 +129,9 @@
       false,
       false,
       true,
+      true,
       true
     ]
   },
-  "hash": "63817f5e244ba8842b51bcc0dd45cd4c66ff4567ec30d2a98b410eb20a03d089"
+  "hash": "badea18a3da65b055b4171acdbe72152b10b184d428cec801b8977e6b871e34f"
 }

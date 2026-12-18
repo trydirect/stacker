@@ -209,7 +209,7 @@ async fn reconcile_server_ip_from_provider(pool: &PgPool, project_id: i32) {
         .await
         {
             Ok(Some(ip)) => {
-                match db::server::update_srv_ip(pool, project_id, &ip, server.ssh_port).await {
+                match db::server::update_srv_ip(pool, server.id, &ip, server.ssh_port).await {
                     Ok(s) => println!(
                         "IP reconcile: set server {} srv_ip={} from provider for project {}",
                         s.id, ip, project_id
@@ -230,6 +230,130 @@ async fn reconcile_server_ip_from_provider(pool: &PgPool, project_id: i32) {
             ),
         }
     }
+}
+
+/// The Hetzner API token of a saved cloud credential (same decoding rules the
+/// IP reconcile above uses), or `None` for a non-Hetzner cloud.
+async fn hetzner_token_for_cloud(pool: &PgPool, cloud_id: i32) -> Option<String> {
+    let cloud = match db::cloud::fetch(pool, cloud_id).await {
+        Ok(Some(cloud)) => cloud,
+        Ok(None) => return None,
+        Err(e) => {
+            eprintln!(
+                "server row resolution: could not load cloud {}: {}",
+                cloud_id, e
+            );
+            return None;
+        }
+    };
+    if normalize_provider(&cloud.provider) != Some("htz") {
+        return None;
+    }
+    let cloud = if cloud.save_token == Some(true) {
+        CloudForm::decode_model(cloud, true)
+    } else {
+        cloud
+    };
+    cloud
+        .cloud_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// Which server row a provisioned IP belongs to.
+///
+/// Identity is the provider's: rows carrying a stored `provider_server_id`
+/// are matched by id against the provider's servers; rows from before the
+/// column existed fall back to a name match and learn their id here (logged
+/// by the matcher). A bare-IP match against rows is deliberately absent —
+/// that is how one deploy used to rewrite `srv_ip` of every row of a project.
+/// `None` means "unidentified": the caller must skip the update instead of
+/// guessing.
+async fn resolve_server_row_for_reported_ip(
+    pool: &PgPool,
+    project_id: i32,
+    reported_ip: &str,
+) -> Option<crate::models::Server> {
+    let servers = db::server::fetch_by_project(pool, project_id).await.ok()?;
+    if servers.is_empty() {
+        return None;
+    }
+    if servers.len() == 1 {
+        // One row for the whole project: there is nothing to disambiguate.
+        return servers.into_iter().next();
+    }
+
+    // One provider listing per cloud credential.
+    let mut listings: std::collections::HashMap<
+        i32,
+        Vec<crate::connectors::hetzner::HetznerServer>,
+    > = std::collections::HashMap::new();
+    let mut winner: Option<crate::models::Server> = None;
+    for server in &servers {
+        let Some(cloud_id) = server.cloud_id else {
+            continue;
+        };
+        if let std::collections::hash_map::Entry::Vacant(entry) = listings.entry(cloud_id) {
+            let Some(token) = hetzner_token_for_cloud(pool, cloud_id).await else {
+                continue;
+            };
+            match crate::connectors::hetzner::fetch_servers(
+                &crate::connectors::hetzner::api_base_url(),
+                &token,
+            )
+            .await
+            {
+                Ok(list) => {
+                    entry.insert(list);
+                }
+                Err(err) => {
+                    eprintln!("server row resolution: provider lookup failed: {}", err);
+                    continue;
+                }
+            }
+        }
+        let provider_servers = &listings[&cloud_id];
+        let target = crate::connectors::hetzner::HetznerSnapshotTarget {
+            provider_server_id: server.provider_server_id,
+            server_name: server.name.clone(),
+            public_ip: None,
+        };
+        let Some(matched) =
+            crate::connectors::hetzner::find_matching_hetzner_server(provider_servers, &target)
+        else {
+            continue;
+        };
+        // A name match is only a hypothesis: confirm it against the reported
+        // IP before believing it. A name collision (user-chosen names are not
+        // unique) must never write another machine's id onto a row.
+        if crate::connectors::hetzner::hetzner_server_ip(matched) != Some(reported_ip) {
+            continue;
+        }
+        // Confirmed by two independent keys (name + IP): a row that learned
+        // its identity by name now stores the provider id, so the next lookup
+        // is exact.
+        if server.provider_server_id.is_none() {
+            if let Err(err) =
+                db::server::update_provider_server_id(pool, server.id, matched.id).await
+            {
+                eprintln!(
+                    "server row resolution: could not store provider id {} for server {}: {}",
+                    matched.id, server.id, err
+                );
+            }
+        }
+        if winner.is_some() {
+            eprintln!(
+                "server row resolution: more than one server row claims the reported IP (project {}); skipping",
+                project_id
+            );
+            return None;
+        }
+        winner = Some(server.clone());
+    }
+    winner
 }
 
 fn extract_public_ports(metadata: &Value) -> Vec<String> {
@@ -583,21 +707,40 @@ impl crate::console::commands::CallableTrait for ListenCommand {
                                         // "paused" / "failed").
                                         let ip_from_message = progress_message_server_ip(&msg);
                                         if let Some(ip) = &ip_from_message {
-                                            match db::server::update_srv_ip(
+                                            // Identify the row through the
+                                            // provider, never by project: the
+                                            // old project-keyed update rewrote
+                                            // srv_ip of every row of the
+                                            // project on a single deploy.
+                                            match resolve_server_row_for_reported_ip(
                                                 db_pool.get_ref(),
                                                 row.project_id,
                                                 ip,
-                                                msg.ssh_port,
                                             )
                                             .await
                                             {
-                                                Ok(s) => println!(
-                                                    "Updated server {} srv_ip={} for project {}",
-                                                    s.id, ip, row.project_id
-                                                ),
-                                                Err(e) => eprintln!(
-                                                    "Failed to update srv_ip for project {}: {}",
-                                                    row.project_id, e
+                                                Some(target) => {
+                                                    match db::server::update_srv_ip(
+                                                        db_pool.get_ref(),
+                                                        target.id,
+                                                        ip,
+                                                        msg.ssh_port,
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(s) => println!(
+                                                            "Updated server {} srv_ip={} for project {}",
+                                                            s.id, ip, row.project_id
+                                                        ),
+                                                        Err(e) => eprintln!(
+                                                            "Failed to update srv_ip for server {}: {}",
+                                                            target.id, e
+                                                        ),
+                                                    }
+                                                }
+                                                None => eprintln!(
+                                                    "Could not identify which server row the reported IP belongs to (project {}); skipping srv_ip update",
+                                                    row.project_id
                                                 ),
                                             }
                                         }

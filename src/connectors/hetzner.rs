@@ -1047,7 +1047,7 @@ async fn error_with_body(response: reqwest::Response, context: &str) -> Connecto
     }
 }
 
-fn find_matching_hetzner_server<'a>(
+pub(crate) fn find_matching_hetzner_server<'a>(
     servers: &'a [HetznerServer],
     target: &HetznerSnapshotTarget,
 ) -> Option<&'a HetznerServer> {
@@ -1060,13 +1060,56 @@ fn find_matching_hetzner_server<'a>(
         .as_deref()
         .filter(|value| !value.trim().is_empty());
 
-    servers.iter().find(|server| {
+    if let Some(expected_id) = target.provider_server_id {
+        return servers.iter().find(|server| server.id == expected_id);
+    }
+
+    // Old rows carry no provider id: fall back to name/IP, loudly, so the
+    // fallback is visible in the logs instead of silently matching a machine
+    // that happens to hold the recorded IP today.
+    let matched = servers.iter().find(|server| {
         expected_ip.is_some_and(|ip| hetzner_server_ip(server) == Some(ip))
             || expected_name.is_some_and(|name| server.name == name)
-    })
+    });
+    if matched.is_some() {
+        tracing::warn!(
+            "matched a Hetzner server by name/IP fallback (no provider_server_id stored);              prefer storing the provider id so this lookup is exact"
+        );
+    }
+    matched
 }
 
-fn hetzner_server_ip(server: &HetznerServer) -> Option<&str> {
+/// List the provider's servers (one `GET /servers`), for callers that resolve
+/// server-row identity themselves.
+pub(crate) async fn fetch_servers(
+    base_url: &str,
+    token: &str,
+) -> Result<Vec<HetznerServer>, ConnectorError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(ConnectorError::from)?;
+
+    let response = client
+        .get(format!("{}/servers", base_url.trim_end_matches('/')))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(ConnectorError::from)?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(status_to_error(status, "Hetzner server lookup failed"));
+    }
+
+    let body: HetznerServersResponse = response
+        .json()
+        .await
+        .map_err(|err| ConnectorError::InvalidResponse(err.to_string()))?;
+    Ok(body.servers)
+}
+
+pub(crate) fn hetzner_server_ip(server: &HetznerServer) -> Option<&str> {
     server
         .public_net
         .as_ref()
@@ -1080,9 +1123,9 @@ struct HetznerServersResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct HetznerServer {
-    id: i64,
-    name: String,
+pub(crate) struct HetznerServer {
+    pub(crate) id: i64,
+    pub(crate) name: String,
     #[serde(default)]
     public_net: Option<HetznerServerPublicNet>,
 }
