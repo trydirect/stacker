@@ -79,7 +79,8 @@ pub struct CreateTemplateRequest {
     pub confirm_no_secrets: Option<bool>,
     /// Pricing: "free", "one_time", or "subscription"
     pub plan_type: Option<String>,
-    pub required_plan_name: Option<String>,
+    // No `required_plan_name`: the subscription plan a buyer needs is set by
+    // an admin (pricing / admin edit routes), never by the template author.
     /// Price amount (e.g. 9.99). Ignored when plan_type is "free"
     pub price: Option<f64>,
     /// ISO 4217 currency code, default "USD"
@@ -254,7 +255,7 @@ pub async fn create_handler(
                 Some(infrastructure_requirements.clone()),
                 update_price,
                 update_billing_cycle.as_deref(),
-                req.required_plan_name.as_deref(),
+                None, // required_plan_name: admin-only
                 update_currency.as_deref(),
                 req.public_ports.clone(),
                 req.vendor_url.as_deref(),
@@ -276,7 +277,7 @@ pub async fn create_handler(
                 Some(infrastructure_requirements.clone()),
                 update_price,
                 update_billing_cycle.as_deref(),
-                req.required_plan_name.as_deref(),
+                None, // required_plan_name: admin-only
                 update_currency.as_deref(),
                 req.public_ports.clone(),
                 req.vendor_url.as_deref(),
@@ -318,7 +319,7 @@ pub async fn create_handler(
             infrastructure_requirements,
             price,
             &billing_cycle,
-            req.required_plan_name.as_deref(),
+            None, // required_plan_name: admin-only
             &currency,
             req.public_ports.clone(),
             req.vendor_url.as_deref(),
@@ -421,6 +422,7 @@ pub struct UpdateTemplateRequest {
     pub confirm_no_secrets: Option<bool>,
     pub infrastructure_requirements: Option<serde_json::Value>,
     pub plan_type: Option<String>,
+    /// Honoured only on the admin edit route; ignored for the author.
     pub required_plan_name: Option<String>,
     pub price: Option<f64>,
     pub currency: Option<String>,
@@ -934,7 +936,7 @@ pub(crate) async fn apply_template_update(
                 infrastructure_requirements,
                 price,
                 req.plan_type.as_deref(),
-                req.required_plan_name.as_deref(),
+                None, // required_plan_name: admin-only
                 req.currency.as_deref(),
                 req.public_ports.clone(),
                 req.vendor_url.as_deref(),
@@ -1362,7 +1364,7 @@ pub struct ResubmitRequest {
     pub changelog: Option<String>,
     pub infrastructure_requirements: Option<serde_json::Value>,
     pub plan_type: Option<String>,
-    pub required_plan_name: Option<String>,
+    // No `required_plan_name`: admin-only, see `CreateTemplateRequest`.
     pub price: Option<f64>,
     pub currency: Option<String>,
     pub public_ports: Option<serde_json::Value>,
@@ -1503,7 +1505,7 @@ pub async fn resubmit_handler(
         req.infrastructure_requirements.clone(),
         price,
         req.plan_type.as_deref(),
-        req.required_plan_name.as_deref(),
+        None, // required_plan_name: admin-only
         req.currency.as_deref(),
         req.public_ports.clone(),
         req.vendor_url.as_deref(),
