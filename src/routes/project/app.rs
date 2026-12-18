@@ -27,7 +27,7 @@ use sqlx::PgPool;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::helpers::redact::restore_env_values_in_text;
+use crate::helpers::redact::{restore_env_map_values, restore_env_values_in_text};
 use crate::project_app::hydration::{
     hydrate_project_app, hydrate_single_app, raw_config_material, redact_app_environment,
     HydratedProjectApp,
@@ -81,6 +81,7 @@ async fn restore_masked_config_files(
     let material = raw_config_material(project, &existing).await?;
 
     let mut restored = Vec::with_capacity(files.len());
+    let mut reentry_required: Vec<String> = Vec::new();
     for file in files {
         let mut file = file.clone();
         let name = file.get("name").and_then(Value::as_str).map(str::to_string);
@@ -98,18 +99,74 @@ async fn restore_masked_config_files(
                         .flatten()
                 });
                 if let Some(stored) = stored {
+                    let outcome = restore_env_values_in_text(stored, &content);
+                    for key in &outcome.reentry_required {
+                        reentry_required.push(format!("{name}:{key}"));
+                    }
                     if let Some(object) = file.as_object_mut() {
-                        object.insert(
-                            "content".to_string(),
-                            Value::String(restore_env_values_in_text(stored, &content)),
-                        );
+                        object.insert("content".to_string(), Value::String(outcome.text));
                     }
                 }
             }
         }
         restored.push(file);
     }
+
+    // A `[REDACTED]` that cannot be restored safely (a URL whose scheme, user
+    // or host changed) must not be persisted over the real value — the caller
+    // gets 422 and enters the secret again.
+    if !reentry_required.is_empty() {
+        return Err(JsonResponse::<()>::build().unprocessable_entity(format!(
+            "re-enter the password for: {}",
+            reentry_required.join(", ")
+        )));
+    }
     Ok(Value::Array(restored))
+}
+
+/// The env-map twin of [`restore_masked_config_files`]: the GET reads mask
+/// `environment` (whole values and secrets inside URL values), so the editor
+/// round-trips markers on save. Stored values return behind the markers; a
+/// partial restore that cannot be done safely (a URL whose host/user changed)
+/// refuses with 422 instead of persisting a marker or splicing a password
+/// into the wrong place. No marker in the payload means no fetch and no
+/// change.
+async fn restore_masked_environment(
+    pool: &PgPool,
+    project: &Project,
+    code: &str,
+    env: &Value,
+) -> Result<Value, actix_web::Error> {
+    let Some(incoming) = env.as_object() else {
+        return Ok(env.clone());
+    };
+    let has_markers = incoming.values().any(|value| {
+        value
+            .as_str()
+            .is_some_and(|text| text.contains("[REDACTED]"))
+    });
+    if !has_markers {
+        return Ok(env.clone());
+    }
+
+    let Some(existing) = db::project_app::fetch_by_project_and_code(pool, project.id, code)
+        .await
+        .map_err(JsonResponse::internal_server_error)?
+    else {
+        return Ok(env.clone());
+    };
+    let Some(stored) = existing.environment.as_ref().and_then(Value::as_object) else {
+        return Ok(env.clone());
+    };
+
+    let (restored, reentry_required) = restore_env_map_values(stored, incoming);
+    if !reentry_required.is_empty() {
+        return Err(JsonResponse::<()>::build().unprocessable_entity(format!(
+            "re-enter the password for: {}",
+            reentry_required.join(", ")
+        )));
+    }
+    Ok(Value::Object(restored))
 }
 
 async fn ensure_no_service_secret_key_conflicts(
@@ -360,7 +417,17 @@ pub async fn create_app(
     app.code = code.to_string();
     app.name = payload.name.clone().unwrap_or_else(|| code.to_string());
     app.image = image.to_string();
-    app.environment = payload.env.clone();
+    // The GET .../apps reads mask `environment` (whole values and secrets
+    // inside URL values), and the app editor round-trips it on save. Restore
+    // the stored values behind the markers; an unsafe partial restore (a URL
+    // whose host/user changed) refuses with 422 instead of persisting a
+    // marker or splicing a password into the wrong place.
+    app.environment = match payload.env.as_ref() {
+        Some(env) => {
+            Some(restore_masked_environment(pg_pool.get_ref(), &project, code, env).await?)
+        }
+        None => None,
+    };
     app.ports = payload.ports.clone();
     app.volumes = payload.volumes.clone();
     app.domain = payload.domain.clone();
@@ -696,8 +763,18 @@ pub async fn update_env_vars(
 
     let mut env = app.environment.clone().unwrap_or(json!({}));
     if let (Some(existing), Some(new)) = (env.as_object_mut(), body.variables.as_object()) {
-        for (key, value) in new {
-            existing.insert(key.clone(), value.clone());
+        // Masked input (the editor round-trips the masked GET) gets its
+        // stored values back; an unsafe partial restore refuses with 422
+        // instead of merging a marker over a real value.
+        let (restored, reentry_required) = restore_env_map_values(existing, new);
+        if !reentry_required.is_empty() {
+            return Err(JsonResponse::<()>::build().unprocessable_entity(format!(
+                "re-enter the password for: {}",
+                reentry_required.join(", ")
+            )));
+        }
+        for (key, value) in restored {
+            existing.insert(key, value);
         }
     }
     app.environment = Some(env);

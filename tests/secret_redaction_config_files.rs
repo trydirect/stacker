@@ -18,6 +18,14 @@ use stacker::mcp::{ToolContext, ToolHandler};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
+// Value-class fixtures: shaped like a real connection string but obviously
+// fake (`demo`). This repository is public.
+const URL_WITH_PASSWORD: &str =
+    "postgresql://demo_user:demo_pass_12345@db.internal.example:5432/demo"; // pragma: allowlist secret
+const URL_WITH_PASSWORD_MASKED: &str =
+    "postgresql://demo_user:[REDACTED]@db.internal.example:5432/demo"; // pragma: allowlist secret
+const URL_PASSWORD_CLEARTEXT: &str = "demo_pass_12345"; // pragma: allowlist secret
+
 static APP: OnceCell<common::TestAppWithVaultShared> = OnceCell::const_new();
 static VAULT_MOCK_READY: OnceCell<()> = OnceCell::const_new();
 
@@ -99,17 +107,20 @@ async fn apps_read_masks_secret_values_in_config_files() {
         &app,
         project_id,
         &code,
-        json!({ "API_TOKEN": secret, "VISIBLE_SETTING": "visible-value" }),
+        json!({ "API_TOKEN": secret, "VISIBLE_SETTING": "visible-value", "DATABASE_URL": URL_WITH_PASSWORD }),
         json!([
             {
                 "name": ".env",
-                "content": format!("API_TOKEN={}\nVISIBLE_SETTING=visible-value", secret)
+                "content": format!(
+                    "API_TOKEN={}\nDATABASE_URL={}\nVISIBLE_SETTING=visible-value",
+                    secret, URL_WITH_PASSWORD
+                )
             },
             {
                 "name": "docker-compose.yml",
                 "content": format!(
-                    "services:\n  web:\n    environment:\n      API_TOKEN: {}\n      VISIBLE_SETTING: visible-value\n    image: nginx:stable\n",
-                    secret
+                    "services:\n  web:\n    environment:\n      API_TOKEN: {}\n      DATABASE_URL: {}\n      VISIBLE_SETTING: visible-value\n    image: nginx:stable\n",
+                    secret, URL_WITH_PASSWORD
                 )
             }
         ]),
@@ -122,15 +133,27 @@ async fn apps_read_masks_secret_values_in_config_files() {
         !body.contains(&secret),
         "the secret must not appear in the GET .../apps response: {body}"
     );
+    assert!(
+        !body.contains(URL_PASSWORD_CLEARTEXT),
+        "value-level secrets must not appear in the GET .../apps response: {body}"
+    );
 
     let hydrated = &apps[0];
     assert_eq!(hydrated["environment"]["API_TOKEN"], "[REDACTED]");
     assert_eq!(hydrated["environment"]["VISIBLE_SETTING"], "visible-value");
+    assert_eq!(
+        hydrated["environment"]["DATABASE_URL"], URL_WITH_PASSWORD_MASKED,
+        "a URL password under an unrecognised key name must still be masked"
+    );
 
     let env_content = file_content(&hydrated["config_files"], ".env");
     assert!(
         env_content.contains("API_TOKEN=[REDACTED]"),
         ".env values must be masked: {env_content}"
+    );
+    assert!(
+        env_content.contains(URL_WITH_PASSWORD_MASKED),
+        ".env URL passwords must be masked: {env_content}"
     );
     assert!(
         env_content.contains("VISIBLE_SETTING=visible-value"),
@@ -141,6 +164,10 @@ async fn apps_read_masks_secret_values_in_config_files() {
     assert!(
         compose_content.contains("API_TOKEN: \"[REDACTED]\""),
         "compose values must be masked: {compose_content}"
+    );
+    assert!(
+        compose_content.contains(&format!("DATABASE_URL: {}", URL_WITH_PASSWORD_MASKED)),
+        "compose URL passwords must be masked: {compose_content}"
     );
     assert!(
         compose_content.contains("image: nginx:stable"),
@@ -234,7 +261,10 @@ async fn saving_round_tripped_config_files_keeps_the_stored_secrets() {
     let project_id = common::create_test_project(&app.db_pool, "test_user_id").await;
     let secret = format!("round-trip-secret-{}", uuid::Uuid::new_v4());
     let code = format!("web-{}", uuid::Uuid::new_v4());
-    let stored_env = format!("API_TOKEN={}\nVISIBLE_SETTING=visible-value", secret);
+    let stored_env = format!(
+        "API_TOKEN={}\nDATABASE_URL={}\nVISIBLE_SETTING=visible-value",
+        secret, URL_WITH_PASSWORD
+    );
     let stored_compose = format!(
         "services:\n  web:\n    environment:\n      API_TOKEN: {}\n      VISIBLE_SETTING: visible-value\n    image: nginx:stable\n",
         secret
@@ -261,7 +291,10 @@ async fn saving_round_tripped_config_files_keeps_the_stored_secrets() {
         json!([
             {
                 "name": ".env",
-                "content": "API_TOKEN=[REDACTED]\nVISIBLE_SETTING=user-edited-value"  // pragma: allowlist secret
+                "content": format!(
+                    "API_TOKEN=[REDACTED]\nDATABASE_URL={}\nVISIBLE_SETTING=user-edited-value",
+                    URL_WITH_PASSWORD_MASKED
+                )  // pragma: allowlist secret
             },
             {
                 "name": "docker-compose.yml",
@@ -294,6 +327,10 @@ async fn saving_round_tripped_config_files_keeps_the_stored_secrets() {
             "the save must restore the stored secret in {column}: {env_content}"
         );
         assert!(
+            env_content.contains(&format!("DATABASE_URL={}", URL_WITH_PASSWORD)),
+            "the save must restore the stored URL password in {column}: {env_content}"
+        );
+        assert!(
             env_content.contains("VISIBLE_SETTING=user-edited-value"),
             "a real user edit must survive: {env_content}"
         );
@@ -312,6 +349,233 @@ async fn saving_round_tripped_config_files_keeps_the_stored_secrets() {
             "no marker may be persisted in {column}: {compose_content}"
         );
     }
+}
+
+#[tokio::test]
+async fn saving_an_edited_url_is_refused_with_422() {
+    let app = app().await;
+    let project_id = common::create_test_project(&app.db_pool, "test_user_id").await;
+    let code = format!("web-{}", uuid::Uuid::new_v4());
+    let stored_env = format!(
+        "DATABASE_URL={}\nVISIBLE_SETTING=visible-value",
+        URL_WITH_PASSWORD
+    );
+
+    create_app(
+        &app,
+        project_id,
+        &code,
+        json!({ "DATABASE_URL": URL_WITH_PASSWORD }),
+        json!([{ "name": ".env", "content": stored_env }]),
+    )
+    .await;
+
+    // The editor round-trips the masked read, but the user repointed the URL
+    // at another host while leaving the password as the marker: the stored
+    // password must not be spliced into a different host.
+    let response = reqwest::Client::new()
+        .post(format!("{}/project/{}/apps", app.address, project_id))
+        .bearer_auth("test-bearer-token")
+        .json(&json!({
+            "code": code,
+            "image": "nginx:stable",
+            "config_files": [{
+                "name": ".env",
+                "content": "DATABASE_URL=postgresql://demo_user:[REDACTED]@other.example.com:5432/demo\nVISIBLE_SETTING=visible-value"  // pragma: allowlist secret
+            }],
+        }))
+        .send()
+        .await
+        .expect("Failed to save app");
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "an unsafe URL edit must be refused"
+    );
+    let body: Value = response.json().await.expect("error body should be JSON");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("re-enter the password"),
+        "the refusal must say the password has to be entered again: {body}"
+    );
+
+    // Nothing was persisted over the stored value.
+    let raw: String = sqlx::query_scalar(
+        "SELECT config_files::text FROM project_app WHERE project_id = $1 AND code = $2",
+    )
+    .bind(project_id)
+    .bind(&code)
+    .fetch_one(&app.db_pool)
+    .await
+    .expect("Failed to read stored app");
+    let parsed: Value = serde_json::from_str(&raw).expect("column should be JSON");
+    let env_content = file_content(&parsed, ".env");
+    assert!(
+        env_content.contains(&format!("DATABASE_URL={}", URL_WITH_PASSWORD)),
+        "the stored URL must survive the refused save: {env_content}"
+    );
+}
+
+#[tokio::test]
+async fn saving_a_round_tripped_environment_keeps_the_stored_values() {
+    let app = app().await;
+    let project_id = common::create_test_project(&app.db_pool, "test_user_id").await;
+    let secret = format!("env-round-trip-secret-{}", uuid::Uuid::new_v4());
+    let code = format!("web-{}", uuid::Uuid::new_v4());
+
+    create_app(
+        &app,
+        project_id,
+        &code,
+        json!({ "API_TOKEN": secret, "DATABASE_URL": URL_WITH_PASSWORD }),
+        json!([]),
+    )
+    .await;
+
+    // True round trip: save back exactly what the masked read returned.
+    let apps = read_apps(&app, project_id).await;
+    let masked_env = apps[0]["environment"].clone();
+    assert!(
+        !masked_env.to_string().contains(URL_PASSWORD_CLEARTEXT),
+        "the read must be masked: {masked_env}"
+    );
+    create_app(&app, project_id, &code, masked_env, json!([])).await;
+
+    let raw: String = sqlx::query_scalar(
+        "SELECT environment::text FROM project_app WHERE project_id = $1 AND code = $2",
+    )
+    .bind(project_id)
+    .bind(&code)
+    .fetch_one(&app.db_pool)
+    .await
+    .expect("Failed to read stored app");
+    let environment: Value = serde_json::from_str(&raw).expect("column should be JSON");
+    assert_eq!(environment["API_TOKEN"], secret.as_str());
+    assert_eq!(environment["DATABASE_URL"], URL_WITH_PASSWORD);
+}
+
+#[tokio::test]
+async fn saving_an_edited_environment_url_is_refused_with_422() {
+    let app = app().await;
+    let project_id = common::create_test_project(&app.db_pool, "test_user_id").await;
+    let code = format!("web-{}", uuid::Uuid::new_v4());
+
+    create_app(
+        &app,
+        project_id,
+        &code,
+        json!({ "DATABASE_URL": URL_WITH_PASSWORD }),
+        json!([]),
+    )
+    .await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{}/project/{}/apps", app.address, project_id))
+        .bearer_auth("test-bearer-token")
+        .json(&json!({
+            "code": code,
+            "image": "nginx:stable",
+            "env": {
+                "DATABASE_URL": "postgresql://demo_user:[REDACTED]@other.example.com:5432/demo" // pragma: allowlist secret
+            },
+        }))
+        .send()
+        .await
+        .expect("Failed to save app");
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "an unsafe URL edit must be refused"
+    );
+    let body: Value = response.json().await.expect("error body should be JSON");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("re-enter the password"),
+        "the refusal must say the password has to be entered again: {body}"
+    );
+
+    let raw: String = sqlx::query_scalar(
+        "SELECT environment::text FROM project_app WHERE project_id = $1 AND code = $2",
+    )
+    .bind(project_id)
+    .bind(&code)
+    .fetch_one(&app.db_pool)
+    .await
+    .expect("Failed to read stored app");
+    let environment: Value = serde_json::from_str(&raw).expect("column should be JSON");
+    assert_eq!(environment["DATABASE_URL"], URL_WITH_PASSWORD);
+}
+
+#[tokio::test]
+async fn put_env_restores_markers_and_refuses_changed_urls() {
+    let app = app().await;
+    let project_id = common::create_test_project(&app.db_pool, "test_user_id").await;
+    let code = format!("web-{}", uuid::Uuid::new_v4());
+
+    create_app(
+        &app,
+        project_id,
+        &code,
+        json!({ "DATABASE_URL": URL_WITH_PASSWORD }),
+        json!([]),
+    )
+    .await;
+
+    // A path edit keeps working: the stored password is spliced into the URL.
+    let response = reqwest::Client::new()
+        .put(format!(
+            "{}/project/{}/apps/{}/env",
+            app.address, project_id, code
+        ))
+        .bearer_auth("test-bearer-token")
+        .json(&json!({
+            "variables": {
+                "DATABASE_URL": "postgresql://demo_user:[REDACTED]@db.internal.example:5432/other" // pragma: allowlist secret
+            }
+        }))
+        .send()
+        .await
+        .expect("Failed to update env");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let raw: String = sqlx::query_scalar(
+        "SELECT environment::text FROM project_app WHERE project_id = $1 AND code = $2",
+    )
+    .bind(project_id)
+    .bind(&code)
+    .fetch_one(&app.db_pool)
+    .await
+    .expect("Failed to read stored app");
+    let environment: Value = serde_json::from_str(&raw).expect("column should be JSON");
+    assert_eq!(
+        environment["DATABASE_URL"],
+        "postgresql://demo_user:demo_pass_12345@db.internal.example:5432/other" // pragma: allowlist secret
+    );
+
+    // A host change is refused.
+    let response = reqwest::Client::new()
+        .put(format!(
+            "{}/project/{}/apps/{}/env",
+            app.address, project_id, code
+        ))
+        .bearer_auth("test-bearer-token")
+        .json(&json!({
+            "variables": {
+                "DATABASE_URL": "postgresql://demo_user:[REDACTED]@other.example.com:5432/demo" // pragma: allowlist secret
+            }
+        }))
+        .send()
+        .await
+        .expect("Failed to update env");
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "an unsafe URL edit must be refused"
+    );
 }
 
 #[tokio::test]

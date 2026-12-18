@@ -422,7 +422,15 @@ mod hydrate {
                 if crate::helpers::redact::is_sensitive_env_key(&key) {
                     (key.clone(), Value::String("[REDACTED]".to_string()))
                 } else {
-                    (key.clone(), value.clone())
+                    // No key name betrays these: secrets inside the value
+                    // (URL userinfo passwords, DSN pairs, token shapes).
+                    let value = match value.as_str() {
+                        Some(text) => {
+                            Value::String(crate::helpers::redact::redact_secret_values(text))
+                        }
+                        None => value.clone(),
+                    };
+                    (key.clone(), value)
                 }
             })
             .collect();

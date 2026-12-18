@@ -216,7 +216,13 @@ pub(crate) fn redact_sensitive_json(value: &JsonValue) -> JsonValue {
         JsonValue::Array(items) => {
             JsonValue::Array(items.iter().map(redact_sensitive_json).collect())
         }
-        other => other.clone(),
+        // Strings under non-sensitive keys still carry value-level secrets —
+        // URL userinfo passwords, DSN pairs, token shapes (same masking
+        // GET .../env and the app hydration apply).
+        other => match other.as_str() {
+            Some(text) => JsonValue::String(crate::helpers::redact::redact_secret_values(text)),
+            None => other.clone(),
+        },
     }
 }
 
