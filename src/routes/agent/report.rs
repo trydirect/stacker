@@ -204,6 +204,19 @@ pub async fn report_handler(
             // Remove from queue if still there (shouldn't be, but cleanup)
             let _ = db::command::remove_from_queue(agent_pool.as_ref(), &payload.command_id).await;
 
+            // build_release carries a repository token: drop it from the
+            // stored command as soon as the agent reported back.
+            if command.r#type == "build_release" {
+                if let Err(err) = db::command::scrub_finished_build_release_token(
+                    agent_pool.as_ref(),
+                    &payload.command_id,
+                )
+                .await
+                {
+                    tracing::error!(command_id = %payload.command_id, error = %err, "failed to scrub build_release token");
+                }
+            }
+
             // Record where the stack's compose actually lives, as the agent
             // found it, so deployment state stops guessing the path.
             // Best-effort, like the bookkeeping below.

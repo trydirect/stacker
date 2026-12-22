@@ -1306,6 +1306,51 @@ impl ConfigRenderer {
         validated_runtime_env_union(drop_unrepresentable_env_entries(service))
     }
 
+    /// Vault service secrets stored for `app_code` of the project
+    /// (`stacker secrets set --scope service --service <app_code>`), validated
+    /// like [`Self::resolve_project_service_secrets`]. Unlike that one it
+    /// does not need a `project_app` row: a project linked to a repository
+    /// may have none, and its secrets are keyed by the app code alone. Vault
+    /// is contacted only when such secrets exist.
+    pub async fn resolve_service_secrets_for_app_code(
+        &self,
+        pool: &PgPool,
+        project: &Project,
+        app_code: &str,
+    ) -> Result<HashMap<String, String>> {
+        let secrets =
+            db::remote_secret::list_service_secrets(pool, &project.user_id, project.id, app_code)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("Failed to load service secret metadata: {}", error)
+                })?;
+        if secrets.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let vault = self.vault_service.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Vault is required to render service secrets for app '{}'",
+                app_code
+            )
+        })?;
+        let mut service = BTreeMap::new();
+        for secret in secrets {
+            let value = vault
+                .fetch_secret_value(&secret.vault_path)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "Failed to fetch service secret '{}' for app '{}': {}",
+                        secret.name,
+                        app_code,
+                        error
+                    )
+                })?;
+            service.insert(secret.name, value);
+        }
+        validated_runtime_env_union(drop_unrepresentable_env_entries(service))
+    }
+
     /// Sync all app configs to Vault
     pub async fn sync_to_vault(&self, bundle: &ConfigBundle) -> Result<SyncResult, VaultError> {
         let vault = match &self.vault_service {
