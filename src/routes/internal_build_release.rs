@@ -14,8 +14,8 @@
 //! - the deployment must belong to `user_id`, and its agent must be online;
 //! - the request is validated before anything is stored; nothing in an
 //!   error or a response echoes the token;
-//! - runtime env comes from the deployment's own service secrets, never from
-//!   the caller;
+//! - runtime env is the project's service secrets, as for a full deploy;
+//!   never from the caller;
 //! - the token is removed from the stored command once the agent reported
 //!   back (`db::command::scrub_finished_build_release_token`).
 
@@ -197,7 +197,7 @@ pub async fn enqueue(
         }
     }
 
-    // Runtime env: the deployment's own service secrets for this app.
+    // Runtime env: the project's service secrets, as for a full deploy.
     let project = match db::project::fetch(pool.get_ref(), deployment.project_id).await {
         Ok(Some(project)) => project,
         Ok(None) => {
@@ -215,9 +215,14 @@ pub async fn enqueue(
         Err(_) => services::ConfigRenderer::new(),
     };
     let env_vars = match renderer {
+        // The same secrets a full deploy of this project gets
+        // (`routes/project/deploy.rs`). A service secret can only be stored
+        // for an existing project_app row, so the project's apps cover every
+        // one. Server-scoped secrets are the server's own infrastructure
+        // credentials and must never reach an app's env.
         Ok(renderer) => {
             renderer
-                .resolve_service_secrets_for_app_code(pool.get_ref(), &project, &body.app_code)
+                .resolve_project_service_secrets(pool.get_ref(), &project)
                 .await
         }
         Err(err) => Err(err),
