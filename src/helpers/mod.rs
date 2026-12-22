@@ -8,6 +8,7 @@ pub mod cors;
 pub mod db_pools;
 pub mod internal_key;
 pub(crate) mod json;
+pub mod metrics_token;
 pub mod mq_manager;
 pub mod project;
 pub mod redact;

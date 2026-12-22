@@ -456,6 +456,12 @@ pub fn validate_command_parameters(
     parameters: &Option<Value>,
 ) -> Result<Option<Value>, String> {
     match command_type {
+        // Queued by the platform only (`/api/internal/build-release`): it
+        // carries a repository token and the deployment's secrets, which a
+        // caller-supplied command must not be able to shape.
+        "build_release" => {
+            Err("build_release is queued by the platform only, not through this route".to_string())
+        }
         "health" => {
             let value = parameters.clone().unwrap_or_else(|| json!({}));
             let params: HealthCommandRequest = serde_json::from_value(value)

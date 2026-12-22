@@ -38,6 +38,13 @@ where
     fn call(&self, mut req: ServiceRequest) -> Self::Future {
         let service = self.service.clone();
         async move {
+            // Metrics endpoints authenticate the scraper in the handler
+            // (METRICS_TOKEN); its bearer token is not a user token.
+            if crate::helpers::metrics_token::is_metrics_path(req.path()) {
+                method::anonym(&mut req)?;
+                return Ok(req);
+            }
+
             let _ = method::try_agent(&mut req).await?
                 || method::try_jwt(&mut req).await?
                 || method::try_oauth(&mut req).await?
