@@ -442,6 +442,34 @@ sqlx migrate run
 cargo run --bin server                           # http://127.0.0.1:8000
 ```
 
+### CORS
+
+Any origin is accepted by default. Set `CORS_ALLOWED_ORIGINS` to a
+comma-separated list (`https://example.com,https://app.example.com`) to send
+CORS headers only to those origins; other origins, including `null`, get none
+and the browser blocks their cross-origin reads. Same-origin and non-browser
+clients are not affected.
+### Health and metrics endpoints
+
+- `GET /health_check` - public; returns only `{"status": "healthy|degraded|unhealthy"}`
+  (HTTP 200, or 503 when the database is down). Per-dependency details are in the
+  server log at startup and in `console debug health`.
+- `GET /metrics` (Prometheus text format) and `GET /health_check/metrics` (request
+  statistics, JSON) - open by default. Set `METRICS_TOKEN` in the server environment
+  to require `Authorization: Bearer <METRICS_TOKEN>`; requests without it get 401.
+  Prometheus scrape config:
+
+  ```yaml
+  scrape_configs:
+    - job_name: stacker
+      metrics_path: /metrics
+      authorization:
+        type: Bearer
+        credentials_file: /etc/prometheus/stacker_metrics_token  # pragma: allowlist secret
+      static_configs:
+        - targets: ["stacker:8000"]
+  ```
+
 ### Key API endpoints
 
 | Endpoint | Description |

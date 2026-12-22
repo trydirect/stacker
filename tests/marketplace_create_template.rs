@@ -2354,3 +2354,46 @@ async fn template_detail_surfaces_the_source_commit() {
             .expect("source_commit must be surfaced in the API response"),
     );
 }
+
+#[tokio::test]
+async fn create_template_rejects_markup_in_short_description() {
+    let app = match common::spawn_app().await {
+        Some(app) => app,
+        None => return,
+    };
+    let client = Client::new();
+
+    let response = create_template_with_body(
+        &client,
+        &app.address,
+        "test-bearer-token",
+        json!({
+            "name": "Markup Template",
+            "slug": "markup-short-description-template",
+            "short_description": "Great app <img src=x onerror=alert(1)>",
+        }),
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, response.status());
+
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stack_template WHERE slug = $1")
+        .bind("markup-short-description-template")
+        .fetch_one(&app.db_pool)
+        .await
+        .expect("count");
+    assert_eq!(0, stored);
+
+    // Plain text with a literal '<' is still accepted.
+    let response = create_template_with_body(
+        &client,
+        &app.address,
+        "test-bearer-token",
+        json!({
+            "name": "Plain Template",
+            "slug": "plain-short-description-template",
+            "short_description": "Deploys in < 5 minutes",
+        }),
+    )
+    .await;
+    assert_eq!(StatusCode::CREATED, response.status());
+}

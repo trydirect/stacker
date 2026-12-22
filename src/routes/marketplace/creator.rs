@@ -166,6 +166,7 @@ pub async fn create_handler(
 ) -> Result<impl Responder> {
     let req = body.into_inner();
     validate_config_contract(req.config_contract.as_ref())?;
+    ensure_plain_text_short_description(req.short_description.as_deref())?;
 
     let tags = req.tags.unwrap_or(serde_json::json!([]));
     let tech_stack = req.tech_stack.unwrap_or(serde_json::json!({}));
@@ -498,7 +499,18 @@ fn ensure_listing_descriptions(
 ) -> Result<(), actix_web::Error> {
     models::validate_listing_descriptions(short_description, long_description).map_err(
         |violation| JsonResponse::<serde_json::Value>::build().bad_request(violation.message),
-    )
+    )?;
+    ensure_plain_text_short_description(short_description)
+}
+
+/// `short_description` is stored and served as plain text; refuse markup on
+/// every write (create, author update, admin edit) and at submit/resubmit.
+fn ensure_plain_text_short_description(
+    short_description: Option<&str>,
+) -> Result<(), actix_web::Error> {
+    models::validate_plain_text_short_description(short_description).map_err(|violation| {
+        JsonResponse::<serde_json::Value>::build().bad_request(violation.message)
+    })
 }
 
 /// Deployment statuses that count as "this project has actually run" for the
@@ -914,6 +926,7 @@ pub(crate) async fn apply_template_update(
     authority: UpdateAuthority,
 ) -> Result<web::Json<crate::helpers::json::JsonResponse<serde_json::Value>>> {
     validate_config_contract(req.config_contract.as_ref())?;
+    ensure_plain_text_short_description(req.short_description.as_deref())?;
     let infrastructure_requirements = req.infrastructure_requirements.clone();
 
     // Normalize pricing: plan_type "free" forces price to 0
