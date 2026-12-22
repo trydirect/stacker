@@ -13,6 +13,17 @@ use tokio::time::sleep;
 /// service-to-service endpoint must send it as `X-Internal-Key`.
 pub const BDD_INTERNAL_KEY: &str = "bdd-internal-key";
 
+/// Vault mock address of the spawned app, for steps that seed config values.
+static BDD_VAULT_ADDR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The address of the spawned app's Vault mock (set by `spawn_bdd_app`).
+pub fn bdd_vault_address() -> String {
+    BDD_VAULT_ADDR
+        .get()
+        .expect("BDD app not spawned yet")
+        .clone()
+}
+
 pub struct BddTestApp {
     pub address: String,
     pub db_pool: PgPool,
@@ -78,6 +89,13 @@ pub async fn spawn_bdd_app() -> Option<BddTestApp> {
     configuration.vault.address = vault_server.uri();
     configuration.vault.token = "bdd-vault-token".to_string();
     configuration.vault.api_prefix = "v1".to_string();
+    let _ = BDD_VAULT_ADDR.set(vault_server.uri());
+    // `GetVaultConfigTool` builds its `VaultService::from_env()` - without
+    // these it talks to a dead 127.0.0.1:8200 and refusal assertions pass
+    // for the wrong reason.
+    std::env::set_var("VAULT_ADDRESS", vault_server.uri());
+    std::env::set_var("VAULT_TOKEN", "bdd-vault-token");
+    std::env::set_var("VAULT_CONFIG_PATH_PREFIX", "agent");
 
     // Unique database per BDD run
     configuration.database.database_name = format!("bdd_{}", uuid::Uuid::new_v4());

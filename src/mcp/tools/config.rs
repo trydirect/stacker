@@ -868,6 +868,18 @@ impl ToolHandler for GetVaultConfigTool {
         let params: Args =
             serde_json::from_value(args).map_err(|e| format!("Invalid arguments: {}", e))?;
 
+        // Service keys carry credentials and raw secret bodies; a generic
+        // config reader serves named config files only. Refused before any
+        // lookup so no error path can echo the content.
+        if crate::project_app::is_secret_config_key(&params.app_code)
+            || params.app_code.starts_with('_')
+        {
+            return Err(format!(
+                "config key '{}' is a service key and cannot be read",
+                params.app_code
+            ));
+        }
+
         // Verify deployment ownership via deployment table
         let deployment =
             db::deployment::fetch_by_deployment_hash(&context.pg_pool, &params.deployment_hash)

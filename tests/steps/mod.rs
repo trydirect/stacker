@@ -22,6 +22,7 @@ pub mod pipe;
 pub mod project;
 pub mod prometheus;
 pub mod resilience;
+pub mod service_keys;
 pub mod streaming;
 pub mod supporting;
 pub mod visual_editor;
