@@ -685,7 +685,41 @@ async fn update_template_persists_latest_version_contract_fields_for_drafts() {
     .expect("Expected template metadata to persist");
 
     assert_eq!(json!("developer-tools"), template_fields["category_code"]);
-    assert_eq!(json!("professional"), template_fields["required_plan_name"]);
+    // The author sent "professional"; the buyer's required plan is admin-only.
+    assert_eq!(Value::Null, template_fields["required_plan_name"]);
+}
+
+#[tokio::test]
+async fn create_template_ignores_author_required_plan_name() {
+    let app = match common::spawn_app().await {
+        Some(app) => app,
+        None => return,
+    };
+    let client = Client::new();
+
+    let response = create_template_with_body(
+        &client,
+        &app.address,
+        "test-bearer-token",
+        json!({
+            "name": "Plan Escalation Template",
+            "slug": "plan-escalation-template",
+            "required_plan_name": "enterprise",
+        }),
+    )
+    .await;
+    assert_eq!(StatusCode::CREATED, response.status());
+
+    let body: Value = response.json().await.expect("valid JSON");
+    let template_id = body["item"]["id"].as_str().expect("template id");
+
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT required_plan_name FROM stack_template WHERE id = $1::uuid")
+            .bind(Uuid::parse_str(template_id).expect("uuid"))
+            .fetch_one(&app.db_pool)
+            .await
+            .expect("template row");
+    assert_eq!(None, stored);
 }
 
 #[tokio::test]
