@@ -442,6 +442,13 @@ sqlx migrate run
 cargo run --bin server                           # http://127.0.0.1:8000
 ```
 
+### CORS
+
+Any origin is accepted by default. Set `CORS_ALLOWED_ORIGINS` to a
+comma-separated list (`https://example.com,https://app.example.com`) to send
+CORS headers only to those origins; other origins, including `null`, get none
+and the browser blocks their cross-origin reads. Same-origin and non-browser
+clients are not affected.
 ### Health and metrics endpoints
 
 - `GET /health_check` - public; returns only `{"status": "healthy|degraded|unhealthy"}`

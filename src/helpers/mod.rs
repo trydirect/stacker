@@ -4,6 +4,7 @@ pub mod agent_identity;
 pub mod agent_token;
 pub mod chat;
 pub mod client;
+pub mod cors;
 pub mod db_pools;
 pub mod internal_key;
 pub(crate) mod json;
