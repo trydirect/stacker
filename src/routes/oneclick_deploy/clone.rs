@@ -245,18 +245,6 @@ pub async fn clone_server(
         }));
     }
 
-    // Plan numeric limits (plan-numeric-limits contract): refuse before any
-    // project/deployment/server row is created.
-    if let Err(err) = crate::services::plan_limits::ensure_deployment_allowed(
-        pg_pool.get_ref(),
-        settings.get_ref(),
-        user.as_ref(),
-    )
-    .await
-    {
-        return HttpResponse::from_error(crate::services::plan_limits::map_plan_limit_error(err));
-    }
-
     // Resolve the baked snapshot image_id.
     let snapshot = match if let Some(channel) = &form.channel {
         if channel != crate::helpers::bake_registry::CHANNEL_UNSTABLE {
@@ -313,6 +301,19 @@ pub async fn clone_server(
             ),
         }));
     };
+
+    // Plan numeric limits (plan-numeric-limits contract): refuse before any
+    // project/deployment/server row is created (after the local admin/bake
+    // checks above, which create nothing and must keep answering first).
+    if let Err(err) = crate::services::plan_limits::ensure_deployment_allowed(
+        pg_pool.get_ref(),
+        settings.get_ref(),
+        user.as_ref(),
+    )
+    .await
+    {
+        return HttpResponse::from_error(crate::services::plan_limits::map_plan_limit_error(err));
+    }
 
     // ── field_policy regeneration point ───────────────────────────────────
     // A baked snapshot froze whatever value each field held when the source box

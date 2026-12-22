@@ -766,8 +766,10 @@ async fn mcp_start_deployment_is_refused_with_zero_deployments_left() {
     };
     let project_id = app.project().await;
 
-    let mut settings = stacker::configuration::Settings::default();
-    settings.user_service_url = app.user_service_url.clone();
+    let settings = stacker::configuration::Settings {
+        user_service_url: app.user_service_url.clone(),
+        ..Default::default()
+    };
     let context = stacker::mcp::ToolContext {
         user: Arc::new(stacker::models::User {
             id: FREE_ID.to_string(),
@@ -868,12 +870,29 @@ async fn marketplace_install_is_refused_with_zero_deployments_left() {
 
 /// The one-click clone (`POST /api/v1/deploy/clone`,
 /// src/routes/oneclick_deploy/clone.rs) mints project + deployment + server
-/// rows: it must be refused before any of them.
+/// rows: it must be refused before any of them. A baked snapshot must exist
+/// so the request gets past the route's local bake checks (which answer
+/// before the gate) to the gate itself.
 #[tokio::test]
 async fn clone_is_refused_with_zero_deployments_left() {
     let Some(app) = App::spawn(exhausted_free_plan()).await else {
         return;
     };
+
+    stacker::db::baked_snapshot::record(
+        &app.pool,
+        "wordpress",
+        "1.0.0",
+        "hetzner",
+        444002406,
+        true,
+        None,
+        None,
+        None,
+        Some("cpx11"),
+    )
+    .await
+    .expect("record baked snapshot");
 
     let resp = app
         .client
