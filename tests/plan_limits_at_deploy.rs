@@ -1,54 +1,116 @@
-//! O2 (previews OPEN-TASKS, PR previews#153): are the plan's NUMERIC limits
-//! enforced at deploy time?
+//! O2 (previews OPEN-TASKS, PR previews#153): the plan's NUMERIC deploy
+//! limits are enforced at deploy time.
 //!
-//! The User Service advertises numeric plan limits — the MCP tool description
-//! names them "max deployments, apps per deployment, storage, bandwidth"
-//! (src/mcp/tools/user_service/mcp.rs:81) — and the `/me` payload carries a
-//! `deployments_left` counter (src/forms/user.rs:59-60). These tests pin the
-//! current behaviour: nothing at deploy time compares those numbers against
-//! what the user already has.
+//! The contract is pinned in tests/contracts/plan-numeric-limits.contract.json:
+//! `user.deployments_left` (the User Service's ready counter) and
+//! `entitlements.deployment_limit` from `/plans/info`, which Stacker compares
+//! against its own count of the user's `deployment` rows. A deploy that would
+//! mint deployment/server rows is refused with `limit_exceeded: <code>` before
+//! any row is created (src/services/plan_limits.rs).
 //!
-//! Every test runs a user on the free plan whose mocked limits are ALREADY
-//! EXHAUSTED (`deployments_left: 0`, `max_deployments: 1`,
-//! `apps_per_deployment: 1`, `supported_stacks: 1`). If any limit were
-//! enforced, each request below would be refused. Instead everything proceeds
-//! until an unrelated check — or succeeds outright.
+//! Apps per deployment and storage stay out of scope: the plan payload carries
+//! no numeric source for them (see the contract's `out_of_scope`) - one test
+//! pins that apps are not gated yet.
 //!
-//! The last test is the control: the very same mocked plan IS consulted and
-//! enforced on the team-sharing path (src/routes/project/invitation.rs:53-65),
-//! which proves the mock is wired correctly and the plan data is reachable —
-//! it is simply never consulted at deploy.
+//! The control at the bottom is unchanged from when these tests pinned the
+//! hole: the same exhausted plan IS consulted on the team-sharing path
+//! (src/routes/project/invitation.rs:53-65).
 
 mod common;
 
 use serde_json::{json, Value};
+use std::sync::Arc;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-/// A free-plan user whose numeric limits are already used up.
 const FREE_TOKEN: &str = "tok-free-exhausted";
 const FREE_ID: &str = "free_exhausted_user_id";
 const FREE_EMAIL: &str = "free.exhausted@try.direct";
 
-/// The numeric limits the User Service reports for this user. Everything the
-/// tests do exceeds them.
-const PLAN_INCLUDES: &str = r#"[{"name": "Max deployments: 1", "code": "max-deployments-1"},
-                               {"name": "Apps per deployment: 1", "code": "apps-per-deployment-1"},
-                               {"name": "Storage: 1GB", "code": "storage-1gb"}]"#;
+/// The plan as the User Service reports it - the real payload shape: the
+/// `plan.includes` entries are display copy with codes like `deploys-20`;
+/// the numbers the gate enforces come from `deployments_left` and the
+/// `/plans/info` catalog (see the contract).
+const FREE_INCLUDES: &str = r#"[{"name": "20 deploys per month", "code": "deploys-20"},
+                               {"name": "1 provider", "code": "provider-1"},
+                               {"name": "Community support", "code": "support-community"}]"#;
 
-fn free_user() -> stacker::forms::user::User {
+const PRO_INCLUDES: &str = r#"[{"name": "Unlimited deploys", "code": "deploys-unlimited"},
+                               {"name": "All providers", "code": "providers-all"},
+                               {"name": "Email support", "code": "support-email"}]"#;
+
+/// The mocked budget of the user under test.
+struct PlanFixture {
+    /// `user.deployments_left`: a number, or null for a plan with no counter.
+    deployments_left: Value,
+    /// `user.plan.code`.
+    plan_code: &'static str,
+    /// `entitlements.deployment_limit` for `plan_code` in the catalog.
+    deployment_limit: Option<i64>,
+}
+
+impl PlanFixture {
+    fn includes(&self) -> &'static str {
+        if self.plan_code.starts_with("plan-free-") {
+            FREE_INCLUDES
+        } else {
+            PRO_INCLUDES
+        }
+    }
+}
+
+/// A free-plan user whose counter is used up and whose local limit is 1.
+fn exhausted_free_plan() -> PlanFixture {
+    PlanFixture {
+        deployments_left: json!(0),
+        plan_code: "plan-free-periodically",
+        deployment_limit: Some(1),
+    }
+}
+
+/// Counter has room, but the local limit allows one deployment record.
+fn local_limit_of_one() -> PlanFixture {
+    PlanFixture {
+        deployments_left: json!(5),
+        plan_code: "plan-free-periodically",
+        deployment_limit: Some(1),
+    }
+}
+
+/// A plan with no deployment budget at all (null counter, null limit).
+fn unlimited_plan() -> PlanFixture {
+    PlanFixture {
+        deployments_left: Value::Null,
+        plan_code: "plan-plus-monthly",
+        deployment_limit: None,
+    }
+}
+
+fn plan_name(fixture: &PlanFixture) -> &'static str {
+    if fixture.plan_code.starts_with("plan-free-") {
+        "Free"
+    } else {
+        "Pro"
+    }
+}
+
+fn includes_value(fixture: &PlanFixture) -> Value {
+    serde_json::from_str(fixture.includes()).unwrap()
+}
+
+/// The auth `/me` payload: the full `forms::user::User` wire struct, with the
+/// plan and the counter the contract reads.
+fn auth_user(fixture: &PlanFixture) -> stacker::forms::user::User {
     stacker::forms::user::User {
         id: FREE_ID.to_string(),
         email: FREE_EMAIL.to_string(),
         role: "group_user".to_string(),
         email_confirmed: true,
-        // The `/me` counter the User Service computes for the plan. Zero.
-        deployments_left: json!(0),
-        // The plan object itself: a free plan whose numbers are tiny.
+        deployments_left: fixture.deployments_left.clone(),
         plan: Some(stacker::forms::user::Plan {
-            name: "Free".to_string(),
-            code: "plan-free-periodically".to_string(),
-            includes: serde_json::from_str(PLAN_INCLUDES).unwrap(),
+            name: plan_name(fixture).to_string(),
+            code: fixture.plan_code.to_string(),
+            includes: serde_json::from_str(fixture.includes()).unwrap(),
             supported_stacks: stacker::forms::user::SupportedStacks {
                 monthly: Some(1),
                 annually: Some(1),
@@ -59,8 +121,27 @@ fn free_user() -> stacker::forms::user::User {
     }
 }
 
-/// Mock OAuth `/me`: maps the bearer token to the exhausted free user.
-struct AuthResponder;
+/// The `/oauth_server/api/me` payload: exactly the fields the contract reads.
+fn plan_me_payload(fixture: &PlanFixture) -> Value {
+    json!({
+        "user": {
+            "email": FREE_EMAIL,
+            "deployments_left": fixture.deployments_left,
+            "plan": {
+                "name": plan_name(fixture),
+                "code": fixture.plan_code,
+                "includes": includes_value(fixture),
+                "supported_stacks": { "monthly": 1, "annually": 1 },
+                "active": true
+            }
+        }
+    })
+}
+
+/// Mock OAuth `/me`: maps the bearer token to the user under test.
+struct AuthResponder {
+    fixture: Arc<PlanFixture>,
+}
 
 impl Respond for AuthResponder {
     fn respond(&self, req: &Request) -> ResponseTemplate {
@@ -72,28 +153,45 @@ impl Respond for AuthResponder {
         if header.as_deref() != Some("Bearer tok-free-exhausted") {
             return ResponseTemplate::new(401);
         }
-        ResponseTemplate::new(200)
-            .set_body_json(stacker::forms::user::UserForm { user: free_user() })
+        ResponseTemplate::new(200).set_body_json(stacker::forms::user::UserForm {
+            user: auth_user(&self.fixture),
+        })
     }
 }
 
-/// Mock User Service `/oauth_server/api/me`: the plan as the User Service
-/// reports it — a free plan with exhausted numeric limits.
-struct PlanResponder;
+/// Mock `/oauth_server/api/me`: the plan endpoint the limit gate consults.
+struct PlanResponder {
+    fixture: Arc<PlanFixture>,
+}
 
 impl Respond for PlanResponder {
     fn respond(&self, _req: &Request) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(plan_me_payload(&self.fixture))
+    }
+}
+
+/// Mock `/plans/info`: the plan catalog with the `deployment_limit` entitlement.
+struct LimitsResponder {
+    fixture: Arc<PlanFixture>,
+}
+
+impl Respond for LimitsResponder {
+    fn respond(&self, _req: &Request) -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_json(json!({
-            "user": {
-                "email": FREE_EMAIL,
-                "deployments_left": 0,
-                "plan": {
-                    "name": "Free",
-                    "code": "plan-free-periodically",
-                    "includes": serde_json::from_str::<Value>(PLAN_INCLUDES).unwrap(),
-                    "supported_stacks": { "monthly": 1, "annually": 1 },
-                    "active": true
-                }
+            "success": true,
+            "plans": {
+                "month": [],
+                "year": [],
+                "free": [{
+                    "code": self.fixture.plan_code,
+                    "name": "Test plan",
+                    "entitlements": {
+                        "stack_builder_access": true,
+                        "ai_assistant_access": true,
+                        "max_cloud_providers": 1,
+                        "deployment_limit": self.fixture.deployment_limit
+                    }
+                }]
             }
         }))
     }
@@ -103,6 +201,7 @@ struct App {
     address: String,
     pool: sqlx::PgPool,
     client: reqwest::Client,
+    user_service_url: String,
     _auth: MockServer,
     user_service: MockServer,
     _vault: MockServer,
@@ -110,18 +209,31 @@ struct App {
 }
 
 impl App {
-    async fn spawn() -> Option<App> {
+    async fn spawn(fixture: PlanFixture) -> Option<App> {
+        let fixture = Arc::new(fixture);
+
         let auth = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/me"))
-            .respond_with(AuthResponder)
+            .respond_with(AuthResponder {
+                fixture: fixture.clone(),
+            })
             .mount(&auth)
             .await;
 
         let user_service = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/oauth_server/api/me"))
-            .respond_with(PlanResponder)
+            .respond_with(PlanResponder {
+                fixture: fixture.clone(),
+            })
+            .mount(&user_service)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/plans/info"))
+            .respond_with(LimitsResponder {
+                fixture: fixture.clone(),
+            })
             .mount(&user_service)
             .await;
         // The legacy-installation lookup that resolves an unknown
@@ -138,9 +250,8 @@ impl App {
             .await;
 
         // Cloud provider mock: a server-type list WITHOUT the type the deploy
-        // asks for, so the deploy fails at the post-insert server-type
-        // validation (src/routes/project/deploy.rs:426) — long after any plan
-        // gate would have had to reject it.
+        // asks for, so a deploy that gets past the plan gate stops at the
+        // provider's server-type validation (src/routes/project/deploy.rs:426).
         let provider = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/server_types"))
@@ -211,6 +322,7 @@ impl App {
                 .pool_max_idle_per_host(0)
                 .build()
                 .unwrap(),
+            user_service_url: user_service.uri(),
             _auth: auth,
             user_service,
             _vault: vault,
@@ -222,8 +334,8 @@ impl App {
         common::create_test_project(&self.pool, FREE_ID).await
     }
 
-    /// Count the requests the plan endpoint received. The deploy path must
-    /// not even FETCH the plan, let alone enforce its numbers.
+    /// Count the requests the plan endpoint received: every gated mint must
+    /// consult the plan to decide.
     async fn plan_endpoint_calls(&self) -> usize {
         self.user_service
             .received_requests()
@@ -251,6 +363,14 @@ impl App {
             .fetch_one(&self.pool)
             .await
             .expect("failed to count deployments")
+    }
+
+    async fn server_count(&self) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM server WHERE user_id = $1")
+            .bind(FREE_ID)
+            .fetch_one(&self.pool)
+            .await
+            .expect("failed to count servers")
     }
 
     async fn project_count(&self) -> i64 {
@@ -285,49 +405,13 @@ fn deploy_body() -> Value {
     })
 }
 
-/// `apps_per_deployment: 1` in the plan — and the user adds three apps to one
-/// project. `POST /{project_id}/apps` (src/routes/project/app.rs:243) never
-/// counts existing apps against a plan number: every request succeeds and
-/// every row lands.
+/// `deployments_left: 0` - and the user tries to deploy three times. Every
+/// `POST /{id}/deploy` (src/routes/project/deploy.rs:1924) must be refused
+/// for plan reasons BEFORE any row is created and before the provider's
+/// server-type validation is ever reached.
 #[tokio::test]
-async fn free_plan_user_adds_more_apps_than_the_plan_allows() {
-    let Some(app) = App::spawn().await else {
-        return;
-    };
-    let project_id = app.project().await;
-
-    for code in ["free-app-1", "free-app-2", "free-app-3"] {
-        let resp = app
-            .client
-            .post(format!("{}/project/{}/apps", app.address, project_id))
-            .bearer_auth(FREE_TOKEN)
-            .json(&json!({ "code": code, "image": "nginx:alpine" }))
-            .send()
-            .await
-            .expect("app create failed");
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::OK,
-            "app {} must be created: the plan's apps_per_deployment=1 is not enforced",
-            code
-        );
-    }
-
-    assert_eq!(
-        app.app_count(project_id).await,
-        3,
-        "three apps in one project with apps_per_deployment=1: the limit is not enforced"
-    );
-}
-
-/// `deployments_left: 0` — and the user deploys three times. Each
-/// `POST /{id}/deploy` (src/routes/project/deploy.rs:1924) gets past every
-/// gate a plan limit could live behind and deep into provisioning: it only
-/// stops at the provider's server-type validation ("cx99-inexistent",
-/// deploy.rs:426) — an error that is NOT a plan rejection (no 402/403).
-#[tokio::test]
-async fn free_plan_user_deploys_with_zero_deployments_left() {
-    let Some(app) = App::spawn().await else {
+async fn free_plan_user_with_zero_deployments_left_is_refused_at_deploy() {
+    let Some(app) = App::spawn(exhausted_free_plan()).await else {
         return;
     };
     let project_id = app.project().await;
@@ -346,33 +430,45 @@ async fn free_plan_user_deploys_with_zero_deployments_left() {
         let body: Value = resp.json().await.expect("response body should be json");
         let message = body["message"].as_str().unwrap_or_default();
 
-        assert!(
-            status != reqwest::StatusCode::PAYMENT_REQUIRED
-                && status != reqwest::StatusCode::FORBIDDEN,
-            "deploy attempt {attempt} must not be refused for plan/limit reasons, got {status}: {message}"
+        assert_eq!(
+            status,
+            reqwest::StatusCode::FORBIDDEN,
+            "deploy attempt {attempt} must be refused for plan reasons, got {status}: {message}"
         );
         assert!(
-            message.contains("cx99-inexistent"),
-            "deploy attempt {attempt} must reach the provider server-type validation (proving the \
-             deploy ran with zero plan enforcement), got {status}: {message}"
+            message.contains("limit_exceeded") && message.contains("deployments_left"),
+            "deploy attempt {attempt} must name the exceeded limit code, got {status}: {message}"
+        );
+        assert!(
+            !message.contains("cx99-inexistent"),
+            "deploy attempt {attempt} must be refused before the provider validation, got {status}: {message}"
         );
     }
 
     assert_eq!(
         app.plan_endpoint_calls().await,
+        3,
+        "every refused deploy must consult the plan to decide"
+    );
+    assert_eq!(
+        app.deployment_count().await,
         0,
-        "the deploy path must not even fetch the plan: nothing reads its numeric limits"
+        "a refused deploy must leave no deployment row"
+    );
+    assert_eq!(
+        app.server_count().await,
+        0,
+        "a refused deploy must leave no server row"
     );
 }
 
-/// `max_deployments: 1`, `deployments_left: 0` — and three `deploy_app`
-/// commands with fresh deployment hashes mint three projects AND three
-/// deployment records through the auto-create path of
-/// `POST /api/v1/commands` (src/routes/command/create.rs:137-201). No
-/// counter is consulted anywhere.
+/// `deployments_left: 0` - and three `deploy_app` commands with fresh
+/// deployment hashes try to mint projects AND deployment records through the
+/// auto-create path of `POST /api/v1/commands`
+/// (src/routes/command/create.rs:137-201). All refused, nothing minted.
 #[tokio::test]
-async fn free_plan_user_mints_unlimited_projects_and_deployments_via_deploy_app() {
-    let Some(app) = App::spawn().await else {
+async fn deploy_app_minting_is_refused_with_zero_deployments_left() {
+    let Some(app) = App::spawn(exhausted_free_plan()).await else {
         return;
     };
 
@@ -394,34 +490,198 @@ async fn free_plan_user_mints_unlimited_projects_and_deployments_via_deploy_app(
             .send()
             .await
             .expect("command create failed");
+        let status = resp.status();
+        let body: Value = resp.json().await.expect("response body should be json");
+        let message = body["message"].as_str().unwrap_or_default();
         assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::CREATED,
-            "deploy_app attempt {attempt} must be accepted: no limit gates the auto-create of \
-             project + deployment records"
+            status,
+            reqwest::StatusCode::FORBIDDEN,
+            "deploy_app attempt {attempt} must be refused for plan reasons, got {status}: {message}"
+        );
+        assert!(
+            message.contains("limit_exceeded") && message.contains("deployments_left"),
+            "deploy_app attempt {attempt} must name the exceeded limit code, got {status}: {message}"
         );
     }
 
     assert_eq!(
         app.project_count().await,
-        3,
-        "three projects minted for one free user: max_deployments=1 is not enforced"
+        0,
+        "a refused deploy_app must not mint projects"
     );
     assert_eq!(
         app.deployment_count().await,
-        3,
-        "three deployment records for one free user with deployments_left=0: not enforced"
+        0,
+        "a refused deploy_app must not mint deployment records"
     );
 }
 
-/// Control: the SAME exhausted plan mock IS consulted and enforced on the
-/// team-sharing path. `require_team_plan` (src/routes/project/invitation.rs:53)
-/// refuses the invite with `plan_required` because the free plan cannot share
-/// projects. So the mock works and the plan is reachable — deploy paths simply
-/// never ask for it.
+/// The counter has room (`deployments_left: 5`) but the plan allows one
+/// deployment record (`deployment_limit: 1`). The first `deploy_app` mints
+/// one; the local count then has reached the limit and the second is refused.
+#[tokio::test]
+async fn deploy_app_minting_stops_at_the_local_deployment_limit() {
+    let Some(app) = App::spawn(local_limit_of_one()).await else {
+        return;
+    };
+
+    let first = app
+        .client
+        .post(format!("{}/api/v1/commands", app.address))
+        .bearer_auth(FREE_TOKEN)
+        .json(&json!({
+            "deployment_hash": "local-limit-hash-1",
+            "command_type": "deploy_app",
+            "parameters": {
+                "app_code": "local-limit-app-1",
+                "image": "nginx:alpine",
+                "parameters": { "image": "nginx:alpine" }
+            }
+        }))
+        .send()
+        .await
+        .expect("command create failed");
+    assert_eq!(
+        first.status(),
+        reqwest::StatusCode::CREATED,
+        "the first mint is within the local limit"
+    );
+
+    let second = app
+        .client
+        .post(format!("{}/api/v1/commands", app.address))
+        .bearer_auth(FREE_TOKEN)
+        .json(&json!({
+            "deployment_hash": "local-limit-hash-2",
+            "command_type": "deploy_app",
+            "parameters": {
+                "app_code": "local-limit-app-2",
+                "image": "nginx:alpine",
+                "parameters": { "image": "nginx:alpine" }
+            }
+        }))
+        .send()
+        .await
+        .expect("command create failed");
+    let status = second.status();
+    let body: Value = second.json().await.expect("response body should be json");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "the second mint must be refused at the local limit, got {status}: {message}"
+    );
+    assert!(
+        message.contains("limit_exceeded") && message.contains("deployment_limit"),
+        "the refusal must name the deployment_limit code, got {status}: {message}"
+    );
+
+    assert_eq!(
+        app.project_count().await,
+        1,
+        "only the first mint created a project"
+    );
+    assert_eq!(
+        app.deployment_count().await,
+        1,
+        "the local deployment count reached deployment_limit=1"
+    );
+}
+
+/// A plan with no deployment budget (null counter, null limit) must never be
+/// refused by the gate - deploys proceed to their normal failures.
+#[tokio::test]
+async fn plans_without_deployment_limits_are_not_refused() {
+    let Some(app) = App::spawn(unlimited_plan()).await else {
+        return;
+    };
+    let project_id = app.project().await;
+
+    let resp = app
+        .client
+        .post(format!("{}/project/{}/deploy", app.address, project_id))
+        .bearer_auth(FREE_TOKEN)
+        .json(&deploy_body())
+        .send()
+        .await
+        .expect("deploy request failed");
+    let status = resp.status();
+    let body: Value = resp.json().await.expect("response body should be json");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(
+        status != reqwest::StatusCode::FORBIDDEN && status != reqwest::StatusCode::PAYMENT_REQUIRED,
+        "an unlimited plan must not be refused for plan reasons, got {status}: {message}"
+    );
+    assert!(
+        message.contains("cx99-inexistent"),
+        "the deploy must reach the provider server-type validation, got {status}: {message}"
+    );
+
+    let cmd = app
+        .client
+        .post(format!("{}/api/v1/commands", app.address))
+        .bearer_auth(FREE_TOKEN)
+        .json(&json!({
+            "deployment_hash": "unlimited-hash-1",
+            "command_type": "deploy_app",
+            "parameters": {
+                "app_code": "unlimited-app-1",
+                "image": "nginx:alpine",
+                "parameters": { "image": "nginx:alpine" }
+            }
+        }))
+        .send()
+        .await
+        .expect("command create failed");
+    assert_eq!(
+        cmd.status(),
+        reqwest::StatusCode::CREATED,
+        "deploy_app minting works on an unlimited plan"
+    );
+}
+
+/// OUT OF SCOPE (contract TODO): the plan payload has no numeric source for
+/// "apps per deployment", so adding apps is not gated yet - even for a plan
+/// whose deployment budget is used up. This pins the known gap so that
+/// covering it later is a deliberate change.
+#[tokio::test]
+async fn adding_apps_is_not_gated_by_plan_limits_yet() {
+    let Some(app) = App::spawn(exhausted_free_plan()).await else {
+        return;
+    };
+    let project_id = app.project().await;
+
+    for code in ["free-app-1", "free-app-2", "free-app-3"] {
+        let resp = app
+            .client
+            .post(format!("{}/project/{}/apps", app.address, project_id))
+            .bearer_auth(FREE_TOKEN)
+            .json(&json!({ "code": code, "image": "nginx:alpine" }))
+            .send()
+            .await
+            .expect("app create failed");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "app {} must be created: apps per deployment has no numeric limit source (TODO)",
+            code
+        );
+    }
+
+    assert_eq!(
+        app.app_count(project_id).await,
+        3,
+        "apps are not gated: the plan payload carries no apps-per-deployment limit (TODO)"
+    );
+}
+
+/// Control (unchanged since these tests pinned the hole): the SAME exhausted
+/// plan IS consulted and enforced on the team-sharing path.
+/// `require_team_plan` (src/routes/project/invitation.rs:53) refuses the
+/// invite with `plan_required` because the free plan cannot share projects.
 #[tokio::test]
 async fn the_same_exhausted_plan_is_enforced_for_team_sharing() {
-    let Some(app) = App::spawn().await else {
+    let Some(app) = App::spawn(exhausted_free_plan()).await else {
         return;
     };
     let project_id = app.project().await;
@@ -452,5 +712,205 @@ async fn the_same_exhausted_plan_is_enforced_for_team_sharing() {
     assert!(
         app.plan_endpoint_calls().await > 0,
         "the plan must have been fetched to make this decision"
+    );
+}
+
+/// The saved-cloud deploy path (`POST /{id}/deploy/{cloud_id}`,
+/// src/routes/project/deploy.rs:2068) has its own server creation
+/// (deploy.rs:2242) and must refuse the same way, before any row is created.
+#[tokio::test]
+async fn saved_deploy_path_is_refused_with_zero_deployments_left() {
+    let Some(app) = App::spawn(exhausted_free_plan()).await else {
+        return;
+    };
+    let project_id = app.project().await;
+
+    let resp = app
+        .client
+        .post(format!("{}/project/{}/deploy/99", app.address, project_id))
+        .bearer_auth(FREE_TOKEN)
+        .json(&deploy_body())
+        .send()
+        .await
+        .expect("saved deploy request failed");
+    let status = resp.status();
+    let body: Value = resp.json().await.expect("response body should be json");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "the saved deploy path must be refused for plan reasons, got {status}: {message}"
+    );
+    assert!(
+        message.contains("limit_exceeded") && message.contains("deployments_left"),
+        "the refusal must name the exceeded limit code, got {status}: {message}"
+    );
+    assert_eq!(
+        app.server_count().await,
+        0,
+        "a refused saved deploy must leave no server row"
+    );
+    assert_eq!(
+        app.deployment_count().await,
+        0,
+        "a refused saved deploy must leave no deployment row"
+    );
+}
+
+/// The MCP `start_deployment` tool (src/mcp/tools/deployment.rs:770) mints a
+/// deployment record: it must be refused the same way.
+#[tokio::test]
+async fn mcp_start_deployment_is_refused_with_zero_deployments_left() {
+    let Some(app) = App::spawn(exhausted_free_plan()).await else {
+        return;
+    };
+    let project_id = app.project().await;
+
+    let mut settings = stacker::configuration::Settings::default();
+    settings.user_service_url = app.user_service_url.clone();
+    let context = stacker::mcp::ToolContext {
+        user: Arc::new(stacker::models::User {
+            id: FREE_ID.to_string(),
+            first_name: "Free".to_string(),
+            last_name: "Exhausted".to_string(),
+            email: FREE_EMAIL.to_string(),
+            role: "group_user".to_string(),
+            email_confirmed: true,
+            mfa_verified: true,
+            access_token: Some(FREE_TOKEN.to_string()),
+        }),
+        pg_pool: app.pool.clone(),
+        settings: actix_web::web::Data::new(settings),
+    };
+    let registry = stacker::mcp::ToolRegistry::new();
+    let handler = registry.get("start_deployment").expect("tool registered");
+
+    let result = handler
+        .execute(json!({ "project_id": project_id }), &context)
+        .await;
+    let err = result.expect_err("the mint must be refused for plan reasons");
+    assert!(
+        err.contains("limit_exceeded") && err.contains("deployments_left"),
+        "the refusal must name the exceeded limit code, got: {err}"
+    );
+    assert_eq!(
+        app.deployment_count().await,
+        0,
+        "a refused start_deployment must leave no deployment row"
+    );
+}
+
+/// The marketplace install entry points
+/// (src/routes/marketplace/install.rs:861,1167) create project + deployment
+/// rows: the install must be refused before any of them.
+#[tokio::test]
+async fn marketplace_install_is_refused_with_zero_deployments_left() {
+    let Some(app) = App::spawn(exhausted_free_plan()).await else {
+        return;
+    };
+
+    let slug = "plan-limits-install-slug";
+    let created = app
+        .client
+        .post(format!("{}/api/templates", app.address))
+        .bearer_auth(FREE_TOKEN)
+        .json(&json!({
+            "name": "Plan Limits Template",
+            "slug": slug,
+            "version": "1.0.0",
+            "stack_definition": { "services": { "web": { "image": "nginx:1.28" } } },
+        }))
+        .send()
+        .await
+        .expect("template create request");
+    assert_eq!(
+        created.status(),
+        reqwest::StatusCode::CREATED,
+        "template creation should succeed"
+    );
+    sqlx::query("UPDATE stack_template SET status = 'approved' WHERE slug = $1")
+        .bind(slug)
+        .execute(&app.pool)
+        .await
+        .expect("approve template");
+
+    let resp = app
+        .client
+        .post(format!("{}/api/templates/{}/install", app.address, slug))
+        .bearer_auth(FREE_TOKEN)
+        .json(&json!({ "name": "Plan Limits Install" }))
+        .send()
+        .await
+        .expect("install request failed");
+    let status = resp.status();
+    let body: Value = resp.json().await.expect("response body should be json");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "the install must be refused for plan reasons, got {status}: {message}"
+    );
+    assert!(
+        message.contains("limit_exceeded") && message.contains("deployments_left"),
+        "the refusal must name the exceeded limit code, got {status}: {message}"
+    );
+    assert_eq!(
+        app.project_count().await,
+        0,
+        "a refused install must not create a project"
+    );
+    assert_eq!(
+        app.deployment_count().await,
+        0,
+        "a refused install must not create a deployment row"
+    );
+}
+
+/// The one-click clone (`POST /api/v1/deploy/clone`,
+/// src/routes/oneclick_deploy/clone.rs) mints project + deployment + server
+/// rows: it must be refused before any of them.
+#[tokio::test]
+async fn clone_is_refused_with_zero_deployments_left() {
+    let Some(app) = App::spawn(exhausted_free_plan()).await else {
+        return;
+    };
+
+    let resp = app
+        .client
+        .post(format!("{}/api/v1/deploy/clone", app.address))
+        .bearer_auth(FREE_TOKEN)
+        .json(&json!({
+            "stack": "wordpress",
+            "provider": "hetzner",
+            "region": "fsn1",
+            "server_type": "cpx11",
+            "domain": "example.com",
+            "admin_email": "admin@example.com",
+            "env": {}
+        }))
+        .send()
+        .await
+        .expect("clone request failed");
+    let status = resp.status();
+    let body: Value = resp.json().await.expect("response body should be json");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "the clone must be refused for plan reasons, got {status}: {message}"
+    );
+    assert!(
+        message.contains("limit_exceeded") && message.contains("deployments_left"),
+        "the refusal must name the exceeded limit code, got {status}: {message}"
+    );
+    assert_eq!(
+        app.project_count().await,
+        0,
+        "a refused clone must not create a project"
+    );
+    assert_eq!(
+        app.server_count().await,
+        0,
+        "a refused clone must not create a server row"
     );
 }
