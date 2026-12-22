@@ -172,6 +172,19 @@ async fn link_unknown_deployment(
         "source": "agent_register",
         "deployment_hash": deployment_hash,
     });
+
+    // Plan numeric limits (plan-numeric-limits contract): this mint has no
+    // user token - the caller is trusted (internal key or the control plane)
+    // and RegistrationInput carries only a user id - so the plan cannot be
+    // consulted and the check is skipped with a warning, the same rule as for
+    // other token-less agent/JWT callers (src/services/plan_limits.rs).
+    // TODO: enforce here once an internal caller can present plan limits.
+    tracing::warn!(
+        user_id = %user_id,
+        deployment_hash = %deployment_hash,
+        "plan limits not checked for agent-linked deployment: no user token"
+    );
+
     let project = models::Project::new(
         user_id.to_string(),
         format!(

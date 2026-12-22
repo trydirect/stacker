@@ -756,6 +756,16 @@ impl ToolHandler for StartDeploymentTool {
             return Err("Unauthorized: You do not own this project".to_string());
         }
 
+        // Plan numeric limits (plan-numeric-limits contract): refuse before
+        // the deployment row is created.
+        crate::services::plan_limits::ensure_deployment_allowed(
+            &context.pg_pool,
+            context.settings.get_ref(),
+            context.user.as_ref(),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+
         // Create deployment record with hash
         let deployment_hash = uuid::Uuid::new_v4().to_string();
         let deployment = crate::models::Deployment::new(

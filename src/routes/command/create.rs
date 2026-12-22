@@ -141,6 +141,16 @@ pub async fn create_handler(
                             &req.deployment_hash
                         );
 
+                        // Plan numeric limits (plan-numeric-limits contract):
+                        // refuse before the project/deployment rows are minted.
+                        crate::services::plan_limits::ensure_deployment_allowed(
+                            pg_pool.get_ref(),
+                            settings.get_ref(),
+                            user.as_ref(),
+                        )
+                        .await
+                        .map_err(crate::services::plan_limits::map_plan_limit_error)?;
+
                         // Get app_code to use as project name
                         let app_code_for_name = req
                             .parameters

@@ -1737,6 +1737,12 @@ pub(crate) async fn deploy_project(
 ) -> Result<(i32, i32)> {
     form.cloud.provider = form.cloud.provider.trim().to_string();
 
+    // Plan numeric limits (plan-numeric-limits contract): refuse before any
+    // deployment/server row is created.
+    services::ensure_deployment_allowed(pg_pool, settings, user)
+        .await
+        .map_err(services::map_plan_limit_error)?;
+
     if !form.validate().is_ok() {
         let errors = form.validate().unwrap_err().to_string();
         let err_msg = format!("Invalid form data received {:?}", errors);
@@ -2107,6 +2113,13 @@ pub async fn saved_item(
     let user = Arc::new(
         access::acting_user(&project, user.as_ref(), access, &sets.user_service_url).await?,
     );
+
+    // Plan numeric limits (plan-numeric-limits contract): refuse before any
+    // deployment/server row is created (this path creates its own server
+    // record and calls execute_deployment directly).
+    services::ensure_deployment_allowed(pg_pool.get_ref(), sets.get_ref(), user.as_ref())
+        .await
+        .map_err(services::map_plan_limit_error)?;
 
     let marketplace_template = if let Some(template_id) = project.source_template_id {
         let template = db::marketplace::get_by_id(pg_pool.get_ref(), template_id)

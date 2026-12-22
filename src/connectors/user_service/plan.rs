@@ -45,6 +45,62 @@ pub struct UserServiceMePlanResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct UserServiceMePlanUser {
     pub plan: SubscriptionPlan,
+    /// The User Service's ready deploy counter (plan-numeric-limits contract):
+    /// a JSON number, or null when the plan has no deployment counter.
+    pub deployments_left: Option<serde_json::Value>,
+}
+
+impl UserServiceMePlanUser {
+    /// `deployments_left` typed: the deployments the plan has left.
+    pub fn numeric_deployments_left(&self) -> Option<i64> {
+        deployments_left_count(self.deployments_left.as_ref())
+    }
+}
+
+/// Typed read of the `deployments_left` counter the `/me` payloads carry
+/// (auth `/me` → forms::user::User, `/oauth_server/api/me` →
+/// UserServiceMePlanUser). A JSON number or a numeric string; null/absent is
+/// "the plan has no deployment counter" (unlimited), not zero.
+pub fn deployments_left_count(value: Option<&serde_json::Value>) -> Option<i64> {
+    match value {
+        Some(serde_json::Value::Number(number)) => number.as_i64(),
+        Some(serde_json::Value::String(text)) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Typed read of `entitlements.deployment_limit` for a plan code from the
+/// `/plans/info` catalog payload (plan-numeric-limits contract). `Some(None)`
+/// is an entry whose limit is null (unlimited); an unknown plan code is a
+/// contract error, not "unlimited" - the caller refuses closed.
+pub fn plan_deployment_limit(
+    payload: &serde_json::Value,
+    plan_code: &str,
+) -> Result<Option<i64>, ConnectorError> {
+    let plans = payload
+        .get("plans")
+        .and_then(|plans| plans.as_object())
+        .ok_or_else(|| {
+            ConnectorError::InvalidResponse("plans/info payload has no plans object".to_string())
+        })?;
+    for bucket in plans.values() {
+        let Some(entries) = bucket.as_array() else {
+            continue;
+        };
+        for entry in entries {
+            if entry.get("code").and_then(|code| code.as_str()) != Some(plan_code) {
+                continue;
+            }
+            return Ok(entry
+                .get("entitlements")
+                .and_then(|entitlements| entitlements.get("deployment_limit"))
+                .and_then(|limit| deployments_left_count(Some(limit))));
+        }
+    }
+    Err(ConnectorError::HttpError(format!(
+        "plan code {} is not in the plans/info catalog",
+        plan_code
+    )))
 }
 
 impl UserServiceClient {
@@ -84,6 +140,38 @@ impl UserServiceClient {
         bearer_token: &str,
     ) -> Result<SubscriptionPlan, ConnectorError> {
         Ok(self.get_me_plan_response(bearer_token).await?.user.plan)
+    }
+
+    /// The `deployment_limit` entitlement the `/plans/info` catalog reports
+    /// for a plan code (plan-numeric-limits contract). An unknown plan code is
+    /// an error, not "unlimited".
+    pub async fn get_plan_deployment_limit(
+        &self,
+        plan_code: &str,
+    ) -> Result<Option<i64>, ConnectorError> {
+        let url = format!("{}/plans/info", self.base_url);
+
+        let response = self
+            .http_client
+            .get(&url)
+            .send()
+            .await
+            .map_err(ConnectorError::from)?;
+
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(ConnectorError::HttpError(format!(
+                "User Service error ({}): {}",
+                status, body
+            )));
+        }
+
+        let payload: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| ConnectorError::InvalidResponse(e.to_string()))?;
+        plan_deployment_limit(&payload, plan_code)
     }
 }
 
