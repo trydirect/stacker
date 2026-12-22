@@ -9,6 +9,8 @@ use common::{
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use wiremock::matchers::{method, path_regex};
+use wiremock::{Mock, ResponseTemplate};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const TOKEN: &str = "ghs_secret_token_value";
@@ -24,6 +26,18 @@ async fn insert_agent(pool: &PgPool, deployment_hash: &str, status: &str) {
     .execute(pool)
     .await
     .expect("insert agent");
+}
+
+async fn insert_project_app(pool: &PgPool, project_id: i32, code: &str) {
+    let app = stacker::models::ProjectApp::new(
+        project_id,
+        code.to_string(),
+        code.to_string(),
+        "nginx:stable".to_string(),
+    );
+    stacker::db::project_app::insert(pool, &app)
+        .await
+        .expect("insert app");
 }
 
 /// A project + deployment owned by `user`, with an agent in `agent_status`
@@ -253,4 +267,77 @@ async fn the_token_is_removed_from_the_stored_command_once_it_finished() {
         .unwrap();
     assert!(params.get("git_token").is_none(), "{params}");
     assert_eq!(params["commit"], SHA, "the rest of the record stays");
+}
+
+#[tokio::test]
+async fn the_env_carries_the_service_secrets_of_every_enabled_app() {
+    let Some(app) = common::spawn_app_with_vault().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let project_id = create_test_project(&app.db_pool, USER_A_ID).await;
+    create_test_deployment(&app.db_pool, USER_A_ID, project_id, "br-env").await;
+    insert_agent(&app.db_pool, "br-env", "online").await;
+
+    // Two enabled apps: "shop" is the request's app_code, "db" is another
+    // service of the same project.
+    for code in ["shop", "db"] {
+        insert_project_app(&app.db_pool, project_id, code).await;
+    }
+
+    // One service secret per app, the normal way: `remote_secret` metadata
+    // plus the value in Vault.
+    let secrets = [
+        ("shop", "SHOP_API_KEY", "shop-secret-value"),
+        ("db", "DB_PASSWORD", "db-secret-value"),
+    ];
+    for (code, name, value) in secrets {
+        let vault_path = format!(
+            "agent/users/{}/projects/{}/apps/{}/secrets/{}",
+            USER_A_ID, project_id, code, name
+        );
+        stacker::db::remote_secret::upsert_service_secret(
+            &app.db_pool,
+            USER_A_ID,
+            project_id,
+            code,
+            name,
+            &vault_path,
+            USER_A_ID,
+            "synced",
+        )
+        .await
+        .expect("service secret metadata insert failed");
+        Mock::given(method("GET"))
+            .and(path_regex(format!(r"/v1/{}", vault_path)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "data": {
+                        "value": value
+                    }
+                }
+            })))
+            .mount(&app.vault_server)
+            .await;
+    }
+
+    let (status, resp) = post(&app.address, &body(USER_A_ID, "br-env"), key()).await;
+    assert_eq!(status, 201, "{resp}");
+    let command_id = resp["command_id"].as_str().expect("command_id").to_string();
+
+    let params: Value = sqlx::query_scalar("SELECT parameters FROM commands WHERE command_id = $1")
+        .bind(&command_id)
+        .fetch_one(&app.db_pool)
+        .await
+        .expect("command row");
+    // The build env carries every enabled app's service secrets, not just
+    // the request's app_code: one .env feeds the whole compose file.
+    assert_eq!(
+        params["env_vars"]["SHOP_API_KEY"], "shop-secret-value",
+        "{params}"
+    );
+    assert_eq!(
+        params["env_vars"]["DB_PASSWORD"], "db-secret-value",
+        "{params}"
+    );
 }
