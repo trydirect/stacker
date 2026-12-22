@@ -507,3 +507,25 @@ pub async fn cancel(pool: &PgPool, command_id: &str) -> Result<Command, String> 
 
     Ok(command)
 }
+
+/// Remove the repository token from a finished `build_release` command: it
+/// is only needed until the agent ran the build, and must not stay in the
+/// command record after that. Other command types are left alone.
+#[tracing::instrument(name = "Scrub build_release token", skip(pool))]
+pub async fn scrub_finished_build_release_token(
+    pool: &PgPool,
+    command_id: &str,
+) -> Result<(), String> {
+    sqlx::query!(
+        r#"
+        UPDATE commands
+        SET parameters = parameters - 'git_token'
+        WHERE command_id = $1 AND type = 'build_release'
+        "#,
+        command_id,
+    )
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(|err| format!("Failed to scrub build_release token: {}", err))
+}
