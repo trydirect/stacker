@@ -683,10 +683,8 @@ async fn admin_detail_lists_extended_version_contract_for_resubmitted_templates(
     );
     assert_eq!(json!(29.0), detail_body["item"]["price"]);
     assert_eq!(json!("subscription"), detail_body["item"]["billing_cycle"]);
-    assert_eq!(
-        json!("professional"),
-        detail_body["item"]["required_plan_name"]
-    );
+    // The author's resubmit sent "professional"; the required plan is admin-only.
+    assert_eq!(Value::Null, detail_body["item"]["required_plan_name"]);
     assert_eq!(json!("USD"), detail_body["item"]["currency"]);
     let versions = detail_body["item"]["versions"]
         .as_array()

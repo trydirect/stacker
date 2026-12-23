@@ -6,6 +6,14 @@ use crate::services::{AppConfig, VaultService};
 
 pub(crate) const REGISTRY_AUTH_VAULT_KEY: &str = "_registry_auth";
 
+/// Config keys whose content carries secret values: registry credentials
+/// (`_registry_auth`), rendered env bodies (`*_env`) and config bundles
+/// (`*_configs`). Config-read surfaces must refuse them rather than serve
+/// them raw.
+pub(crate) fn is_secret_config_key(key: &str) -> bool {
+    key == REGISTRY_AUTH_VAULT_KEY || key.ends_with("_env") || key.ends_with("_configs")
+}
+
 pub(crate) fn registry_auth_from_form(
     registry: &RegistryForm,
 ) -> Option<RegistryAuthCommandRequest> {

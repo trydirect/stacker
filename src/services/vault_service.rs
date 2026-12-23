@@ -291,6 +291,17 @@ impl VaultService {
         }
     }
 
+    /// User-level registry credentials: one credential per user, used by
+    /// `deploy_app` commands that carry no `registry_auth` of their own,
+    /// unless the deployment overrides it (`_registry_auth` app config).
+    pub fn user_registry_auth_path(&self, user_id: &str) -> String {
+        format!(
+            "{}/users/{}/registry_auth",
+            self.prefix.trim_matches('/'),
+            user_id
+        )
+    }
+
     /// GitHub App webhook secret (WS-G): one secret per Stacker instance.
     pub fn github_webhook_secret_path(&self) -> String {
         format!("{}/github/webhook_secret", self.prefix.trim_matches('/'))

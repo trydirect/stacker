@@ -4,6 +4,75 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added - `stacker preview check`: run and probe the stack locally (#462)
+
+- Generates `.stacker/`, builds, starts the stack, finds the app's host port
+  from Docker and sends `GET /`; any HTTP answer within 90 seconds passes,
+  as a hosted preview does. On failure it prints the last 30 lines of the
+  app's log. Tears the stack down unless `--keep`. Exit code 0 on success.
+- Works with a pinned host port (`"3000:8000"`) and with a container-only
+  port (`"8000"`, the host port chosen by Docker).
+
+### Added - `stacker config validate --preview` (#467)
+
+- Warnings for configs that build on a developer machine but fail on a clean
+  one that has only the project's files and env files:
+  - `W005` an `external` network in the compose file of `deploy.compose_file`;
+  - `W006` a `${VAR}` / `${VAR:?}` with no value in the env files;
+  - `W007` a php-fpm app with nothing serving HTTP;
+  - `W008` a bind mount from outside the project or an absolute path;
+  - `W009` `app.image` with a fixed tag and no build: the code under review
+    would not be built.
+- Warnings only: validation does not fail on them.
+
+### Added - JSON Schema for `stacker.yml`: `stacker config schema` (#463)
+
+- Generated from the parser's own structs and committed as
+  `schemas/stacker.schema.json`; a test fails when the two disagree.
+  Unknown keys are rejected, so a misspelled field shows up in the editor.
+- Files written by `stacker init` start with a `yaml-language-server`
+  `$schema` line.
+- A root `volumes:` key is accepted but marked deprecated: it was documented
+  and never read; named volumes are declared from service mounts.
+
+### Fixed - the agent bundle keeps server-side `${VAR}` references (BUGS #73, #460)
+
+- `${VAR}` values in `app.environment`, `services[].environment` and the
+  top-level `env:` are left for the server to resolve (Vault secrets) instead
+  of failing locally with `Environment variable not found`. A kept reference
+  with no local value prints one line naming where to set it on the server.
+- The `Environment variable not found` error now names the YAML path of the
+  reference and the files that were consulted.
+
+### Changed - `/health_check` returns only the overall status (#464)
+
+- The body is `{"status": "healthy|degraded|unhealthy"}`; `version`,
+  `uptime_seconds` and `components` are gone, component failures go to the
+  server log. HTTP codes unchanged (200 healthy/degraded, 503 unhealthy).
+  Anything that read `components` or `version` must use `status` or the code.
+
+### Added - dependency table in the server log and `console debug health`
+
+- At startup the server checks every dependency (database, Redis, RabbitMQ,
+  Vault, User Service, Install Service, Docker Hub) and prints one table to
+  the log: status, response time, reason and address, credentials stripped.
+  The public `/health_check` shows only the overall status, so this is where
+  to look when it says `degraded`.
+- `console debug health` prints the same table on demand, from inside the
+  container: `docker exec <container> ./console debug health`.
+
+### Fixed - `install.sh` verifies the binary it installed
+
+- The "Verification" line ran the first `stacker` on `PATH`, so an older
+  copy (Homebrew, cargo) reported its own version after a successful install.
+  It now runs `${INSTALL_DIR}/stacker --version` and warns when another
+  `stacker` comes first on `PATH`.
+
+### Docs
+
+- `SKILL.md`: a Previews chapter - what a preview runs and a checklist (#468).
+- `BUGS.md` #74: the health check's Docker Hub probe answers 404 (#465).
+
 ## [0.3.12] — 2026-12-15
 
 ### Fixed — an unreachable Stacker API no longer reports a failed deployment (BUGS #71, #459)

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            id,\n            user_id,\n            project_id,\n            cloud_id,\n            region,\n            zone,\n            server,\n            os,\n            disk_type,\n            created_at,\n            updated_at,\n            srv_ip,\n            ssh_port,\n            ssh_user,\n            vault_key_path,\n            connection_mode,\n            key_status,\n            name,\n            host_key_fingerprint\n        FROM server\n        WHERE project_id=$1\n        ",
+  "query": "\n        SELECT\n            id,\n            user_id,\n            project_id,\n            cloud_id,\n            region,\n            zone,\n            server,\n            os,\n            disk_type,\n            created_at,\n            updated_at,\n            srv_ip,\n            ssh_port,\n            ssh_user,\n            vault_key_path,\n            connection_mode,\n            key_status,\n            name,\n            host_key_fingerprint,\n            provider_server_id\n        FROM server\n        WHERE user_id=$1\n        ",
   "describe": {
     "columns": [
       {
@@ -97,11 +97,16 @@
         "ordinal": 18,
         "name": "host_key_fingerprint",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 19,
+        "name": "provider_server_id",
+        "type_info": "Int8"
       }
     ],
     "parameters": {
       "Left": [
-        "Int4"
+        "Text"
       ]
     },
     "nullable": [
@@ -123,8 +128,9 @@
       false,
       false,
       true,
+      true,
       true
     ]
   },
-  "hash": "c376b100fd1f17dee3ef1cc5aa7e18727cc49f357f95651682a3ffbf17ce15e4"
+  "hash": "bcad0bb1f2ca81089b05c11b95d5b3f5bc41077c42fad0936b5cf8bb8a8690fb"
 }

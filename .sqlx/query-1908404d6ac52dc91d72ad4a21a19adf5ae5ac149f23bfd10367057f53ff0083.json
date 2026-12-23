@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE commands\n        SET parameters = parameters - 'git_token'\n        WHERE command_id = $1 AND type = 'build_release'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1908404d6ac52dc91d72ad4a21a19adf5ae5ac149f23bfd10367057f53ff0083"
+}

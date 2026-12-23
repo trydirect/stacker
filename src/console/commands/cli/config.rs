@@ -1063,10 +1063,32 @@ impl ValidateReport {
     }
 }
 
+/// Render one validation issue the way `stacker config validate` prints it.
+fn render_issue(issue: &crate::cli::error::ValidationIssue) -> String {
+    let severity = match issue.severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info => "info",
+    };
+    match &issue.field {
+        Some(field) => {
+            format!(
+                "[{}] {} ({}): {}",
+                issue.code, severity, field, issue.message
+            )
+        }
+        None => format!("[{}] {}: {}", issue.code, severity, issue.message),
+    }
+}
+
 /// Core validate logic — loads config, runs semantic checks, returns issues.
+/// With `preview`, the preview-only checks (W005–W009) are added and a
+/// `${VAR}` this machine happens to fill is not an early error: the preview
+/// checks report the value the preview will be missing (W006) instead.
 pub fn run_validate(
     config_path: &str,
     target_override: Option<&str>,
+    preview: bool,
 ) -> Result<ValidateReport, CliError> {
     let path = Path::new(config_path);
     if !path.exists() {
@@ -1092,28 +1114,37 @@ pub fn run_validate(
         Err(_) => Vec::new(),
     };
 
-    let config = StackerConfig::from_file_for_target(path, target_override)?;
+    // The preview checks read the raw file and never fail on a missing
+    // `${VAR}` — they report it — so they run before the resolved load below.
+    let preview_issues = if preview {
+        let raw_content = std::fs::read_to_string(path)?;
+        crate::cli::preview_checks::validate_preview(path, &raw_content, target_override)
+    } else {
+        Vec::new()
+    };
+
+    let config = match StackerConfig::from_file_for_target(path, target_override) {
+        Ok(config) => config,
+        Err(CliError::EnvVarNotFound { .. }) if preview => {
+            // The missing value is already reported as W006; keep the
+            // references as written so the rest of the report still runs.
+            StackerConfig::from_file_raw(path)?
+        }
+        Err(err) => return Err(err),
+    };
     let issues = config.validate_semantics();
-    let error_count = issues
+    let mut error_count = issues
         .iter()
         .filter(|issue| matches!(issue.severity, Severity::Error))
         .count();
-    messages.extend(issues.iter().map(|issue| {
-        let severity = match issue.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-            Severity::Info => "info",
-        };
-        match &issue.field {
-            Some(field) => {
-                format!(
-                    "[{}] {} ({}): {}",
-                    issue.code, severity, field, issue.message
-                )
-            }
-            None => format!("[{}] {}: {}", issue.code, severity, issue.message),
-        }
-    }));
+    messages.extend(issues.iter().map(render_issue));
+    // Preview findings are warnings; they count as errors only if a future
+    // check raises one, exactly like the regular warnings.
+    error_count += preview_issues
+        .iter()
+        .filter(|issue| matches!(issue.severity, Severity::Error))
+        .count();
+    messages.extend(preview_issues.iter().map(render_issue));
     Ok(ValidateReport {
         messages,
         error_count,
@@ -1183,24 +1214,32 @@ fn resolve_display_path(config_dir: &Path, env_file: &Path) -> String {
     }
 }
 
-/// `stacker config validate [--file stacker.yml]`
+/// `stacker config validate [--file stacker.yml] [--preview]`
 ///
-/// Validates a stacker.yml configuration file.
+/// Validates a stacker.yml configuration file. `--preview` adds the
+/// preview-only warnings (W005–W009, see `cli::preview_checks`): things that
+/// work on this machine but fail when a preview builds and runs the config on
+/// a clean one. Without `--preview` none of those checks run.
 pub struct ConfigValidateCommand {
     pub file: Option<String>,
     pub target: Option<String>,
+    pub preview: bool,
 }
 
 impl ConfigValidateCommand {
-    pub fn new(file: Option<String>, target: Option<String>) -> Self {
-        Self { file, target }
+    pub fn new(file: Option<String>, target: Option<String>, preview: bool) -> Self {
+        Self {
+            file,
+            target,
+            preview,
+        }
     }
 }
 
 impl CallableTrait for ConfigValidateCommand {
     fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
         let path = resolve_config_path(&self.file);
-        let report = run_validate(&path, self.target.as_deref())?;
+        let report = run_validate(&path, self.target.as_deref(), self.preview)?;
 
         if report.messages.is_empty() {
             eprintln!("✓ Configuration is valid");
@@ -2168,6 +2207,36 @@ impl CallableTrait for ConfigExampleCommand {
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// `stacker config schema`
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/// `stacker config schema`
+///
+/// Prints the JSON Schema for `stacker.yml` on stdout — the schema editors
+/// use (via the `# yaml-language-server: $schema=` comment `stacker init`
+/// writes) and the one committed as `schemas/stacker.schema.json`. Derived
+/// from the config structs in `cli::config_parser`, so it cannot drift from
+/// what the parser accepts unnoticed (`tests/config_schema.rs` pins the
+/// committed copy to the structs).
+pub struct ConfigSchemaCommand;
+
+impl ConfigSchemaCommand {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl CallableTrait for ConfigSchemaCommand {
+    fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
+        print!(
+            "{}",
+            crate::cli::config_schema::stacker_config_schema_json()
+        );
+        Ok(())
+    }
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // `stacker config lock` / `stacker config unlock`
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -2324,7 +2393,7 @@ mod tests {
     fn test_validate_returns_ok_for_valid_config() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = write_config(dir.path(), minimal_config_yaml());
-        let result = run_validate(&path, None).unwrap();
+        let result = run_validate(&path, None, false).unwrap();
         // Minimal valid config should have zero or few issues
         assert!(result.messages.len() < 5);
         assert!(!result.has_error());
@@ -2332,7 +2401,7 @@ mod tests {
 
     #[test]
     fn test_validate_missing_file_returns_error() {
-        let result = run_validate("/nonexistent/stacker.yml", None);
+        let result = run_validate("/nonexistent/stacker.yml", None, false);
         assert!(result.is_err());
     }
 
@@ -2349,7 +2418,7 @@ app:
 "#,
         );
 
-        let issues = run_validate(&path, None).unwrap();
+        let issues = run_validate(&path, None, false).unwrap();
         assert!(issues
             .messages
             .iter()
@@ -2372,10 +2441,10 @@ app:
             "name: e001-app\napp:\n  type: static\n  path: \".\"\ndeploy:\n  target: cloud\n",
         );
 
-        let report = run_validate(&path, None).unwrap();
+        let report = run_validate(&path, None, false).unwrap();
         assert!(report.has_error(), "E001 must count as error severity");
 
-        let result = ConfigValidateCommand::new(Some(path.clone()), None).call();
+        let result = ConfigValidateCommand::new(Some(path.clone()), None, false).call();
         assert!(
             result.is_err(),
             "config validate must exit non-zero on error-severity issues"
@@ -2390,7 +2459,7 @@ app:
             "name: warn-app\napp:\n  type: static\n  path: \".\"\nservices:\n  - name: a\n    image: nginx:alpine\n    ports:\n      - \"8080:80\"\n  - name: b\n    image: nginx:alpine\n    ports:\n      - \"8080:80\"\ndeploy:\n  target: local\n",
         );
 
-        let report = run_validate(&path, None).unwrap();
+        let report = run_validate(&path, None, false).unwrap();
         assert!(!report.messages.is_empty(), "W001 should be reported");
         assert!(
             !report.has_error(),
@@ -2398,11 +2467,73 @@ app:
             report.messages
         );
 
-        let result = ConfigValidateCommand::new(Some(path), None).call();
+        let result = ConfigValidateCommand::new(Some(path), None, false).call();
         assert!(
             result.is_ok(),
             "config validate must stay exit-0 for warning-only configs"
         );
+    }
+
+    #[test]
+    fn test_validate_preview_reports_preview_warnings_and_plain_validate_does_not() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = write_config(
+            dir.path(),
+            "name: preview-warn\napp:\n  type: custom\n  image: \"nginx:1.27\"\ndeploy:\n  target: local\n",
+        );
+
+        // Without --preview nothing changes: the preview checks do not run.
+        let plain = run_validate(&path, None, false).unwrap();
+        assert!(
+            plain.messages.iter().all(|m| !m.contains("[W009]")),
+            "plain validate must not run the preview checks: {:?}",
+            plain.messages
+        );
+
+        // With --preview the fixed image tag is reported — as a warning,
+        // which does not fail validation.
+        let preview = run_validate(&path, None, true).unwrap();
+        assert!(
+            preview
+                .messages
+                .iter()
+                .any(|m| m.contains("[W009]") && m.contains("nginx:1.27")),
+            "preview validate must report W009: {:?}",
+            preview.messages
+        );
+        assert!(
+            !preview.has_error(),
+            "preview warnings must not fail validation: {:?}",
+            preview.messages
+        );
+    }
+
+    #[test]
+    fn test_validate_preview_reports_unfilled_references_instead_of_failing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = write_config(
+            dir.path(),
+            "name: preview-env\napp:\n  type: static\n  path: \".\"\n  environment:\n    NEED: ${E15_NEEDS_A_VALUE_HERE}\ndeploy:\n  target: local\n",
+        );
+
+        // Plain validate is unchanged: an unfilled reference is still a
+        // hard error there.
+        assert!(
+            run_validate(&path, None, false).is_err(),
+            "plain validate must keep failing on an unfilled reference"
+        );
+
+        // With --preview it is a warning that names the variable.
+        let report = run_validate(&path, None, true).unwrap();
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|m| m.contains("[W006]") && m.contains("E15_NEEDS_A_VALUE_HERE")),
+            "preview validate must report W006: {:?}",
+            report.messages
+        );
+        assert!(!report.has_error());
     }
 
     #[test]

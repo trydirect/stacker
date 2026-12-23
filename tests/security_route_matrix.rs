@@ -318,6 +318,28 @@ const ROUTES: &[(&str, &str, Kind, &str)] = &[
         Token,
         "internal service key",
     ),
+    // Internal project lookup by Git repository (creates an empty project on
+    // request), called by other services.
+    (
+        "POST",
+        "/api/internal/projects/by-git-repo",
+        Token,
+        "internal service key",
+    ),
+    // Internal build_release: queue on a user's deployment (owner checked in
+    // the handler) and read its state (owner checked), by other services.
+    (
+        "POST",
+        "/api/internal/build-release",
+        Token,
+        "internal service key; deployment owner checked",
+    ),
+    (
+        "GET",
+        "/api/internal/build-release/{command_id}",
+        Token,
+        "internal service key; command owner checked",
+    ),
     (
         "POST",
         "/api/v1/agent/login",
@@ -447,6 +469,18 @@ const ROUTES: &[(&str, &str, Kind, &str)] = &[
         "/api/v1/commands/{deployment_hash}/{command_id}/cancel",
         Sweep,
         "",
+    ),
+    (
+        "PUT",
+        "/api/v1/registry-auth",
+        Own,
+        "the caller's own registry credential",
+    ),
+    (
+        "GET",
+        "/api/v1/registry-auth",
+        Own,
+        "the caller's own registry credential",
     ),
     (
         "GET",

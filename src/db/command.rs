@@ -4,8 +4,18 @@ use sqlx::PgPool;
 use tracing::Instrument;
 
 /// Insert a new command into the database
-#[tracing::instrument(name = "Insert command into database", skip(pool))]
+///
+/// The span records ids only: `Command.parameters` carries the rendered env
+/// and file bodies of a `deploy_app`, which must not reach the logs at any
+/// level.
+#[tracing::instrument(name = "Insert command into database", skip(pool, command))]
 pub async fn insert(pool: &PgPool, command: &Command) -> Result<Command, String> {
+    tracing::debug!(
+        command_id = %command.command_id,
+        deployment_hash = %command.deployment_hash,
+        command_type = %command.r#type,
+        "Insert command into database"
+    );
     let query_span = tracing::info_span!("Saving command to database");
     sqlx::query_as!(
         Command,
@@ -496,4 +506,26 @@ pub async fn cancel(pool: &PgPool, command_id: &str) -> Result<Command, String> 
     })?;
 
     Ok(command)
+}
+
+/// Remove the repository token from a finished `build_release` command: it
+/// is only needed until the agent ran the build, and must not stay in the
+/// command record after that. Other command types are left alone.
+#[tracing::instrument(name = "Scrub build_release token", skip(pool))]
+pub async fn scrub_finished_build_release_token(
+    pool: &PgPool,
+    command_id: &str,
+) -> Result<(), String> {
+    sqlx::query!(
+        r#"
+        UPDATE commands
+        SET parameters = parameters - 'git_token'
+        WHERE command_id = $1 AND type = 'build_release'
+        "#,
+        command_id,
+    )
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(|err| format!("Failed to scrub build_release token: {}", err))
 }

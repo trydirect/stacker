@@ -74,6 +74,11 @@ pub async fn item(
     }
     // Preserve key_status from existing record (not settable via form)
     server.key_status = server_row.key_status.clone();
+    // The provider identity is not settable via the form either: it is
+    // written at creation and by update_provider_server_id. A user edit
+    // (rename, ssh_user) must never erase it — that would drop provider
+    // matching back to name, exactly what G12 removes.
+    server.provider_server_id = server_row.provider_server_id;
 
     tracing::debug!("Updating server {:?}", server);
 

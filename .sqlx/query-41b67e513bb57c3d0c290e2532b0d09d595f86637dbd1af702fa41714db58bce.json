@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE clone_server_map\n           SET deleting_at = now()\n           WHERE provider_server_id = $1\n             AND (deleting_at IS NULL\n                  OR deleting_at < now() - interval '10 minutes')\n           RETURNING provider_server_id, server_id, provider_firewall_id,\n                     deployment_hash, deleting_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provider_server_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "server_id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider_firewall_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "deployment_hash",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "deleting_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "41b67e513bb57c3d0c290e2532b0d09d595f86637dbd1af702fa41714db58bce"
+}

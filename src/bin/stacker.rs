@@ -311,6 +311,11 @@ enum StackerCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Build and run the stack locally, then probe the app like a hosted preview
+    Preview {
+        #[command(subcommand)]
+        command: PreviewCommands,
+    },
     /// Create a project from a marketplace application template
     Install {
         /// Template slug from `stacker find`
@@ -885,6 +890,23 @@ Use this when Stacker already has a key for the server in Vault, but the server 
 }
 
 #[derive(Debug, Subcommand)]
+enum PreviewCommands {
+    /// Generate, build, run and probe the app locally; tear down afterwards
+    ///
+    /// Generates the same artifacts as `stacker deploy --target local
+    /// --dry-run`, builds and starts the stack with docker compose, waits for
+    /// the app's published port and GETs `/`. Exit code 0 when the app answers
+    /// HTTP (any status code counts, like a hosted preview's check), non-zero
+    /// otherwise. On failure the last 30 log lines of the `app` service are
+    /// printed. The stack is torn down afterwards unless `--keep`.
+    Check {
+        /// Keep the stack running after the check
+        #[arg(long)]
+        keep: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum ServiceCommands {
     /// Add a service from the template catalog to stacker.yml (interactive picker when no name given)
     Add {
@@ -1064,6 +1086,13 @@ enum ConfigCommands {
         /// the file when omitted.
         #[arg(long)]
         target: Option<String>,
+        /// Also run the preview-only checks (W005–W009): things that work on
+        /// this machine but fail when a preview builds and runs the config on
+        /// a clean one — unfilled ${VAR} references, external networks, host
+        /// paths and host ports, a fixed app.image tag, an app that serves no
+        /// HTTP. Without this flag none of those checks run.
+        #[arg(long)]
+        preview: bool,
     },
     /// Show resolved configuration
     Show {
@@ -1075,6 +1104,8 @@ enum ConfigCommands {
     },
     /// Print a full commented `stacker.yml` reference example
     Example,
+    /// Print the JSON Schema for stacker.yml (editor validation / SchemaStore)
+    Schema,
     /// Interactively fix missing required config fields
     Fix {
         #[arg(long, value_name = "FILE")]
@@ -2528,14 +2559,23 @@ fn get_command(
             stacker::console::commands::cli::rollback::RollbackCommand::new(version, confirm),
         ),
         StackerCommands::Config { command: cfg_cmd } => match cfg_cmd {
-            ConfigCommands::Validate { file, target } => Box::new(
-                stacker::console::commands::cli::config::ConfigValidateCommand::new(file, target),
+            ConfigCommands::Validate {
+                file,
+                target,
+                preview,
+            } => Box::new(
+                stacker::console::commands::cli::config::ConfigValidateCommand::new(
+                    file, target, preview,
+                ),
             ),
             ConfigCommands::Show { file, resolved } => Box::new(
                 stacker::console::commands::cli::config::ConfigShowCommand::new(file, resolved),
             ),
             ConfigCommands::Example => {
                 Box::new(stacker::console::commands::cli::config::ConfigExampleCommand::new())
+            }
+            ConfigCommands::Schema => {
+                Box::new(stacker::console::commands::cli::config::ConfigSchemaCommand::new())
             }
             ConfigCommands::Fix { file, interactive } => Box::new(
                 stacker::console::commands::cli::config::ConfigFixCommand::new(file, interactive),
@@ -3291,6 +3331,11 @@ fn get_command(
         StackerCommands::Services { json, deployment } => {
             Box::new(stacker::console::commands::cli::agent::ServicesCommand::new(json, deployment))
         }
+        StackerCommands::Preview { command } => match command {
+            PreviewCommands::Check { keep } => {
+                Box::new(stacker::console::commands::cli::preview::PreviewCheckCommand::new(keep))
+            }
+        },
         StackerCommands::Templates {
             category,
             tag,

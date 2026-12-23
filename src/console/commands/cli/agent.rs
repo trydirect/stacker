@@ -1096,8 +1096,23 @@ fn collect_local_config_files_for_agent_deploy(
 
     let active_target =
         crate::cli::deployment_lock::DeploymentLock::read_active_target(project_dir)?;
-    let mut config = StackerConfig::from_file(&config_path)?
-        .with_resolved_deploy_target(active_target.as_deref())?;
+    // Research G10: container-bound env values keep their `${VAR}` references
+    // here — the bundle ships them as written and the server resolves them.
+    let (config, unresolved) = StackerConfig::from_file_for_remote(&config_path)?;
+    for reference in &unresolved {
+        // Minimal guard for the flip side of G10: a reference with no local
+        // value is resolved on the server, where Compose would substitute an
+        // empty string silently if it is missing there too.
+        eprintln!(
+            "  \u{2139} ${{{}}} ({}) will be resolved on the server — make sure it is set \
+             there (stacker secrets set {} --scope service --service {})",
+            reference.var_name,
+            reference.path,
+            reference.var_name,
+            reference.service.as_deref().unwrap_or("<svc>"),
+        );
+    }
+    let mut config = config.with_resolved_deploy_target(active_target.as_deref())?;
     let active_environment = read_active_environment(project_dir)?;
     let requested_environment = environment_override.or(active_environment.as_deref());
     let Some((environment, environment_config)) =

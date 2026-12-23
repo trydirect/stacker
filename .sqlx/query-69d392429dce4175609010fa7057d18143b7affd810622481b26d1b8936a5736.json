@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE clone_server_map\n           SET deleting_at = NULL\n           WHERE provider_server_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "69d392429dce4175609010fa7057d18143b7affd810622481b26d1b8936a5736"
+}

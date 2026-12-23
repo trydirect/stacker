@@ -1,5 +1,6 @@
 pub use hydrate::{
-    hydrate_project_app, hydrate_single_app, redact_app_environment, HydratedProjectApp,
+    hydrate_project_app, hydrate_single_app, raw_config_material, redact_app_environment,
+    redact_environment_with_names, service_secret_names, HydratedProjectApp, RawConfigMaterial,
 };
 
 mod hydrate {
@@ -114,8 +115,6 @@ mod hydrate {
         app: ProjectApp,
     ) -> Result<HydratedProjectApp, Error> {
         let mut hydrated = HydratedProjectApp::from_project_app(app.clone());
-        let mut compose_config: Option<AppConfig> = None;
-        let mut env_config: Option<AppConfig> = None;
 
         if !hydrated.networks.is_array()
             || hydrated
@@ -138,6 +137,76 @@ mod hydrate {
             }
         }
 
+        let material = raw_config_material(project, &app).await?;
+        if let Some(compose) = material.compose {
+            hydrated.compose = Some(compose);
+        }
+        if let Some(environment) = material.environment {
+            hydrated.environment = environment;
+        }
+        hydrated.config_files = material.config_files;
+
+        let secret_names = service_secret_names(pool, &project.user_id, project.id, &app.code)
+            .await
+            .map_err(JsonResponse::internal_server_error)?;
+        hydrated.environment = redact_environment_with_names(hydrated.environment, &secret_names)
+            .map_err(JsonResponse::internal_server_error)?;
+        // The rendered `.env` and compose bodies in these fields carry the
+        // same secret values as `environment`; mask them by the same
+        // classification before the hydration is serialized. Write paths that
+        // round-trip this content restore the values with
+        // [`crate::helpers::redact::restore_env_values_in_text`].
+        for file in &mut hydrated.config_files {
+            file.content =
+                crate::helpers::redact::redact_env_values_in_text(&file.content, &secret_names);
+        }
+        if let Some(compose) = hydrated.compose.as_mut() {
+            *compose = crate::helpers::redact::redact_env_values_in_text(compose, &secret_names);
+        }
+        // The app editor's save mirrors `config_files` into `labels.config_files`
+        // — the mirror carries the same raw bodies and must be masked too.
+        if let Some(config_files) = hydrated.labels.get_mut("config_files") {
+            crate::helpers::redact::redact_config_file_contents(config_files, &secret_names);
+        }
+
+        Ok(hydrated)
+    }
+
+    /// Raw (unredacted) rendered config material for one app — the exact
+    /// content [`hydrate_single_app`] masks before returning it: the compose
+    /// body (Vault `{code}`), the env body (`{code}_env`), the config bundle
+    /// (`{code}_configs`) and the DB `config_files` fallback, with the `.env`
+    /// and compose entries pushed in as the hydration does. Used as the
+    /// restore source when a write path round-trips masked read material.
+    pub struct RawConfigMaterial {
+        pub compose: Option<String>,
+        pub environment: Option<Value>,
+        pub config_files: Vec<ConfigFile>,
+    }
+
+    impl RawConfigMaterial {
+        /// The raw content of one config file, by the name the read surfaces
+        /// show it under.
+        pub fn file_content(&self, name: &str) -> Option<&str> {
+            self.config_files
+                .iter()
+                .find(|file| file.name == name)
+                .map(|file| file.content.as_str())
+        }
+    }
+
+    pub async fn raw_config_material(
+        project: &Project,
+        app: &ProjectApp,
+    ) -> Result<RawConfigMaterial, Error> {
+        let mut material = RawConfigMaterial {
+            compose: None,
+            environment: None,
+            config_files: Vec::new(),
+        };
+        let mut compose_config: Option<AppConfig> = None;
+        let mut env_config: Option<AppConfig> = None;
+
         let deployment_hash = project
             .request_json
             .get("report")
@@ -149,14 +218,14 @@ mod hydrate {
             if let Ok(vault) = VaultService::from_env() {
                 if let Some(vault) = vault {
                     if let Some(compose) = fetch_optional_config(&vault, &hash, &app.code).await? {
-                        hydrated.compose = Some(compose.content.clone());
+                        material.compose = Some(compose.content.clone());
                         compose_config = Some(compose);
                     }
 
                     if let Some(config) =
                         fetch_optional_config(&vault, &hash, &format!("{}_env", app.code)).await?
                     {
-                        hydrated.environment = parse_env_to_json(&config.content);
+                        material.environment = Some(parse_env_to_json(&config.content));
                         env_config = Some(config);
                     }
 
@@ -164,15 +233,16 @@ mod hydrate {
                         fetch_optional_config(&vault, &hash, &format!("{}_configs", app.code))
                             .await?
                     {
-                        hydrated.config_files = parse_config_bundle(&config_bundle.content);
+                        material.config_files = parse_config_bundle(&config_bundle.content);
                     }
                 }
             }
         }
 
-        if hydrated.config_files.is_empty() {
-            if let Some(config_files) = app.config_files.and_then(|c| c.as_array().cloned()) {
-                hydrated.config_files = config_files
+        if material.config_files.is_empty() {
+            if let Some(config_files) = app.config_files.clone().and_then(|c| c.as_array().cloned())
+            {
+                material.config_files = config_files
                     .into_iter()
                     .filter_map(|file| {
                         let name = file.get("name").and_then(|v| v.as_str())?.to_string();
@@ -209,25 +279,15 @@ mod hydrate {
 
         if let Some(config) = env_config {
             let env_name = file_name_from_path(&config.destination_path, ".env");
-            push_config_file_if_missing(&mut hydrated.config_files, &env_name, &config);
+            push_config_file_if_missing(&mut material.config_files, &env_name, &config);
         }
 
         if let Some(config) = compose_config {
             let compose_name = file_name_from_path(&config.destination_path, "docker-compose.yml");
-            push_config_file_if_missing(&mut hydrated.config_files, &compose_name, &config);
+            push_config_file_if_missing(&mut material.config_files, &compose_name, &config);
         }
 
-        hydrated.environment = redact_app_environment(
-            pool,
-            &project.user_id,
-            project.id,
-            &app.code,
-            hydrated.environment,
-        )
-        .await
-        .map_err(JsonResponse::internal_server_error)?;
-
-        Ok(hydrated)
+        Ok(material)
     }
 
     pub async fn redact_app_environment(
@@ -237,11 +297,37 @@ mod hydrate {
         app_code: &str,
         env: Value,
     ) -> Result<Value, String> {
-        let mut redacted = redact_sensitive_env_vars(env);
+        let secret_names = service_secret_names(pool, user_id, project_id, app_code).await?;
+        redact_environment_with_names(env, &secret_names)
+    }
+
+    /// The registered service-secret names for one app — the registry half of
+    /// the secret classification (the other half is the name heuristic in
+    /// [`crate::helpers::redact::is_sensitive_env_key`]). A name listed here
+    /// is masked wherever secret values are redacted on read surfaces.
+    pub async fn service_secret_names(
+        pool: &PgPool,
+        user_id: &str,
+        project_id: i32,
+        app_code: &str,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
         let service_secrets =
             db::remote_secret::list_service_secrets(pool, user_id, project_id, app_code).await?;
+        Ok(service_secrets
+            .into_iter()
+            .map(|secret| secret.name)
+            .collect())
+    }
 
-        if service_secrets.is_empty() {
+    /// Mask sensitive-named env values and force every registered
+    /// service-secret name to `[REDACTED]`, regardless of its name.
+    pub fn redact_environment_with_names(
+        env: Value,
+        secret_names: &std::collections::BTreeSet<String>,
+    ) -> Result<Value, String> {
+        let mut redacted = redact_sensitive_env_vars(env);
+
+        if secret_names.is_empty() {
             return Ok(redacted);
         }
 
@@ -253,8 +339,8 @@ mod hydrate {
             .as_object_mut()
             .ok_or_else(|| "App environment must be a JSON object".to_string())?;
 
-        for secret in service_secrets {
-            object.insert(secret.name, Value::String("[REDACTED]".to_string()));
+        for name in secret_names {
+            object.insert(name.clone(), Value::String("[REDACTED]".to_string()));
         }
 
         Ok(redacted)
@@ -336,7 +422,15 @@ mod hydrate {
                 if crate::helpers::redact::is_sensitive_env_key(&key) {
                     (key.clone(), Value::String("[REDACTED]".to_string()))
                 } else {
-                    (key.clone(), value.clone())
+                    // No key name betrays these: secrets inside the value
+                    // (URL userinfo passwords, DSN pairs, token shapes).
+                    let value = match value.as_str() {
+                        Some(text) => {
+                            Value::String(crate::helpers::redact::redact_secret_values(text))
+                        }
+                        None => value.clone(),
+                    };
+                    (key.clone(), value)
                 }
             })
             .collect();

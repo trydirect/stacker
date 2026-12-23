@@ -8,6 +8,8 @@ pub(crate) mod deployment;
 pub(crate) mod dockerhub;
 pub(crate) mod handoff;
 pub mod health_checks;
+pub(crate) mod internal_build_release;
+pub(crate) mod internal_projects;
 pub(crate) mod legacy_installations;
 pub(crate) mod managed_usage;
 pub mod oneclick_deploy;
@@ -30,6 +32,7 @@ pub(crate) mod notification;
 pub use project::*;
 
 pub(crate) mod pipe;
+pub(crate) mod user_registry_auth;
 
 pub use agreement::*;
 pub use deployment::{

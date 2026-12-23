@@ -5,6 +5,7 @@ use stacker::helpers::AgentPgPool;
 use stacker::startup::run;
 use stacker::telemetry::{get_subscriber, init_subscriber};
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[actix_web::main]
@@ -77,6 +78,16 @@ async fn main() -> std::io::Result<()> {
     tracing::info!("Start server at {:?}", &address);
     let listener = TcpListener::bind(address)
         .unwrap_or_else(|_| panic!("failed to bind to {}", settings.app_port));
+
+    // One dependency check at startup, printed as a table: the public
+    // /health_check shows only the overall status, the log shows which service
+    // is down. Here, not in run(): the test harness calls run() with mocked
+    // services and counts their requests.
+    let checker =
+        stacker::health::HealthChecker::new(Arc::new(api_pool.clone()), Arc::new(settings.clone()));
+    actix_web::rt::spawn(async move {
+        println!("{}", stacker::health::dependency_report(&checker).await);
+    });
 
     run(listener, api_pool, agent_pool, settings).await?.await
 }

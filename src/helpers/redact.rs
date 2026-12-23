@@ -158,6 +158,644 @@ pub fn redact_yaml_string(yaml: &str) -> String {
     }
 }
 
+// ─── env-style text redaction ─────────────────────────────────────────────────
+
+/// Replace the value of every secret-classified key in env-style text — a
+/// rendered `.env` body or a compose file — with `[REDACTED]`.
+///
+/// A key is secret when [`is_sensitive_env_key`] matches its name or when the
+/// caller's `registered_secrets` set contains it (the service-secret registry,
+/// the same classification `redact_app_environment` layers over the name
+/// heuristic).
+///
+/// Line-based, so the text survives byte-for-byte apart from masked values —
+/// no YAML parse/re-serialize round trip. Recognised shapes: `KEY=value`,
+/// `export KEY=value`, `KEY: value` and the list form `- KEY=value` /
+/// `- KEY: value`. The `=` form keeps `[REDACTED]` bare; the `:` form quotes
+/// the marker (`"[REDACTED]"`) so the YAML value stays a string. Indentation
+/// and list markers are preserved; trailing comments on a masked line are
+/// dropped with the value.
+///
+/// When a masked `KEY:` line has its value on the following lines (a YAML
+/// block scalar or a nested mapping), those lines become `# [REDACTED]`
+/// comments until the key's indent is left again — otherwise the body of
+/// `KEY: >` would still carry the secret, and `KEY: "[REDACTED]"` followed by
+/// raw continuation lines would not parse as YAML at all. Blank lines inside
+/// such a block are commented out too, so [`restore_env_values_in_text`] can
+/// invert the masking exactly.
+///
+/// Limitation: masking is key-based, so a secret under a non-secret key name
+/// survives — the same blind spot `Command::redacted_for_view` documents.
+pub fn redact_env_values_in_text(text: &str, registered_secrets: &BTreeSet<String>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut block_indent: Option<usize> = None;
+    for line in text.split('\n') {
+        let indent = line.len() - line.trim_start().len();
+        if let Some(key_indent) = block_indent {
+            if line.trim().is_empty() {
+                out.push(format!("{}# [REDACTED]", " ".repeat(key_indent + 2)));
+            } else if indent > key_indent {
+                out.push(format!("{}# [REDACTED]", " ".repeat(indent)));
+            } else {
+                block_indent = None;
+            }
+            if block_indent.is_some() {
+                continue;
+            }
+        }
+        match redact_env_line(line, registered_secrets) {
+            LineRedaction::Unchanged => out.push(line.to_string()),
+            LineRedaction::Masked(masked) => out.push(masked),
+            LineRedaction::MaskedBlock { masked, key_indent } => {
+                out.push(masked);
+                block_indent = Some(key_indent);
+            }
+        }
+    }
+    // Secrets inside values no key name betrays — the `DATABASE_URL=
+    // postgresql://user:password@host/…` class, DSN pairs, PEM blocks, token
+    // shapes — are masked on top of the key-based pass above.
+    redact_secret_values(&out.join("\n"))
+}
+
+/// Whether a value token is the marker [`redact_env_values_in_text`] leaves
+/// behind, bare (`[REDACTED]`) or YAML-quoted (`"[REDACTED]"`).
+pub fn is_env_value_redaction_marker(value: &str) -> bool {
+    let value = value.trim();
+    value == "[REDACTED]" || value == "\"[REDACTED]\""
+}
+
+/// Mask secret values in the `content` of every file of a `config_files`-shaped
+/// JSON array (`[{name, content, …}]`), in place. The app editor's save path
+/// mirrors `config_files` into `labels.config_files` (`src/routes/project/app.rs`),
+/// so the mirror must be masked wherever the array itself is.
+pub fn redact_config_file_contents(
+    files: &mut serde_json::Value,
+    registered_secrets: &BTreeSet<String>,
+) {
+    let Some(items) = files.as_array_mut() else {
+        return;
+    };
+    for item in items {
+        if let Some(content) = item.get_mut("content") {
+            if let Some(text) = content.as_str() {
+                let redacted = redact_env_values_in_text(text, registered_secrets);
+                *content = serde_json::Value::String(redacted);
+            }
+        }
+    }
+}
+
+pub struct TextRestore {
+    pub text: String,
+    /// Keys whose `[REDACTED]` placeholder could not be restored safely — the
+    /// stored value no longer matches what came in (for a URL: scheme, user or
+    /// host changed). The caller must reject the write with 422 and ask for
+    /// the value to be entered again. Key names only — never values.
+    pub reentry_required: Vec<String>,
+}
+
+/// Put stored values back where `incoming` carries a redaction marker — the
+/// inverse of [`redact_env_values_in_text`] and [`redact_secret_values`], for
+/// write paths that round-trip masked read material (the app editor reads
+/// `GET .../apps` masked and saves the file content back; without this, saving
+/// would overwrite real secrets with markers).
+///
+/// Restoration is keyed by the stored text for the same key (same file/app as
+/// the read that masked it):
+/// - a full-value marker (`KEY=[REDACTED]`) restores the stored line verbatim;
+/// - a partial marker (the `[REDACTED]` a value-level mask left inside a URL
+///   or DSN) restores the stored value when the incoming value is exactly
+///   [`redact_secret_values`] of the stored one, and for a URL whose password
+///   is the marker it splices the stored password back into the new URL when
+///   scheme, user and host are unchanged;
+/// - anything else still carrying a marker with a stored counterpart is
+///   refused via [`TextRestore::reentry_required`] — the caller answers 422
+///   "re-enter the password" instead of persisting a marker;
+/// - a marker with no stored counterpart, and any value the caller actually
+///   changed (no marker left), passes through untouched.
+pub fn restore_env_values_in_text(stored: &str, incoming: &str) -> TextRestore {
+    let snippets = stored_env_snippets(stored);
+    let mut out: Vec<String> = Vec::new();
+    let mut reentry_required: Vec<String> = Vec::new();
+    let mut drop_placeholder_comments = false;
+    for line in incoming.split('\n') {
+        if drop_placeholder_comments && line.trim() == "# [REDACTED]" {
+            continue;
+        }
+        drop_placeholder_comments = false;
+
+        let Some(parsed) = parse_env_line(line) else {
+            out.push(line.to_string());
+            continue;
+        };
+
+        if is_env_value_redaction_marker(&parsed.value) {
+            match snippets.get(&parsed.key) {
+                Some(snippet) => {
+                    drop_placeholder_comments = snippet.len() > 1;
+                    out.extend(snippet.iter().cloned());
+                }
+                None => out.push(line.to_string()),
+            }
+            continue;
+        }
+
+        if parsed.value.contains("[REDACTED]") {
+            let stored_value = snippets
+                .get(&parsed.key)
+                .and_then(|snippet| (snippet.len() == 1).then(|| snippet[0].as_str()))
+                .and_then(|stored_line| parse_env_line(stored_line))
+                .map(|stored_parsed| stored_parsed.value);
+            if let Some(stored_value) = stored_value {
+                match restore_partial_value(&stored_value, &parsed.value) {
+                    PartialRestore::Restored(value) => {
+                        out.push(replace_env_line_value(line, &parsed, &value));
+                        continue;
+                    }
+                    PartialRestore::Reentry => {
+                        reentry_required.push(parsed.key.clone());
+                        out.push(line.to_string());
+                        continue;
+                    }
+                    PartialRestore::Keep => {}
+                }
+            }
+        }
+
+        out.push(line.to_string());
+    }
+    TextRestore {
+        text: out.join("\n"),
+        reentry_required,
+    }
+}
+
+enum PartialRestore {
+    Restored(String),
+    Reentry,
+    Keep,
+}
+
+/// Put stored values back where an incoming env map carries redaction
+/// markers — the map-level twin of [`restore_env_values_in_text`] for the
+/// `environment` round trip on the write APIs (`POST .../apps`,
+/// `PUT .../env`).
+///
+/// Per key: a full marker restores the stored value; a partial marker (a
+/// value-level mask inside a URL or DSN) follows [`restore_partial_value`]
+/// (exact masked round trip or URL password splice, anything else refused);
+/// a marker with no stored key, and any real user edit, passes through.
+/// Returns the restored map and the keys that need the real value again.
+pub fn restore_env_map_values(
+    stored: &serde_json::Map<String, serde_json::Value>,
+    incoming: &serde_json::Map<String, serde_json::Value>,
+) -> (serde_json::Map<String, serde_json::Value>, Vec<String>) {
+    let mut restored = serde_json::Map::new();
+    let mut reentry_required = Vec::new();
+    for (key, value) in incoming {
+        let mut value = value.clone();
+        let as_text = value.as_str().unwrap_or_default();
+        if is_env_value_redaction_marker(as_text) {
+            if let Some(stored_value) = stored.get(key) {
+                value = stored_value.clone();
+            }
+        } else if as_text.contains("[REDACTED]") {
+            if let Some(stored_text) = stored.get(key).and_then(|value| value.as_str()) {
+                match restore_partial_value(stored_text, as_text) {
+                    PartialRestore::Restored(text) => value = serde_json::Value::String(text),
+                    PartialRestore::Reentry => reentry_required.push(key.clone()),
+                    PartialRestore::Keep => {}
+                }
+            }
+        }
+        restored.insert(key.clone(), value);
+    }
+    (restored, reentry_required)
+}
+
+/// Decide what to do with a value that still carries a value-level marker.
+fn restore_partial_value(stored: &str, incoming: &str) -> PartialRestore {
+    if redact_secret_values(stored) == incoming {
+        return PartialRestore::Restored(stored.to_string());
+    }
+    // A URL whose password is the marker: the stored password returns into the
+    // new URL only when scheme, user and host are unchanged. The user check is
+    // "the incoming userinfo is the masked form of the stored one", which also
+    // covers `scheme://token@host` where the whole userinfo is the marker.
+    if let (Some(stored_url), Some(incoming_url)) =
+        (split_url_userinfo(stored), split_url_userinfo(incoming))
+    {
+        let user_ok = mask_userinfo(stored_url.userinfo) == incoming_url.userinfo;
+        if stored_url.scheme == incoming_url.scheme
+            && user_ok
+            && stored_url.host == incoming_url.host
+        {
+            return PartialRestore::Restored(format!(
+                "{}{}{}",
+                incoming_url.scheme, stored_url.userinfo, incoming_url.from_at
+            ));
+        }
+        return PartialRestore::Reentry;
+    }
+    // Any other unresolved marker with a stored counterpart would persist a
+    // marker over a real value — refuse instead.
+    PartialRestore::Reentry
+}
+
+struct UrlUserinfo<'a> {
+    scheme: &'a str,
+    userinfo: &'a str,
+    host: &'a str,
+    /// From the `@` on: `@host[:port][/path][?query]`.
+    from_at: &'a str,
+}
+
+fn split_url_userinfo(value: &str) -> Option<UrlUserinfo<'_>> {
+    static SCHEME: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let scheme = re(&SCHEME, r"(?i)^[a-z][a-z0-9+.\-]*://").find(value)?;
+    let span = &value[scheme.end()..];
+    let at = find_url_userinfo(span)?;
+    let from_at = &value[scheme.end() + at..];
+    let host = from_at[1..]
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    Some(UrlUserinfo {
+        scheme: scheme.as_str(),
+        userinfo: &span[..at],
+        host,
+        from_at,
+    })
+}
+
+fn replace_env_line_value(line: &str, parsed: &EnvLine, value: &str) -> String {
+    format!(
+        "{}{}{}",
+        &line[..parsed.value_start],
+        value,
+        &line[parsed.value_end..]
+    )
+}
+
+/// Key → stored lines for that key. For a key whose value sits on the
+/// following lines (a YAML block scalar or a nested mapping: `KEY:` with a
+/// `>`/`|` marker or an empty value), the snippet is the header plus every
+/// following line until the key's indent is left again, blank lines included
+/// — exactly the region [`redact_env_values_in_text`] turns into placeholder
+/// comments. For a same-line value the snippet is just its line. Snippets may
+/// overlap (a nested key also belongs to its parent's block), so every key is
+/// restorable on its own.
+fn stored_env_snippets(stored: &str) -> BTreeMap<String, Vec<String>> {
+    let mut snippets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let lines: Vec<&str> = stored.split('\n').collect();
+    for start in 0..lines.len() {
+        let line = lines[start];
+        let Some(parsed) = parse_env_line(line) else {
+            continue;
+        };
+        let mut end = start + 1;
+        if parsed.value_on_following_lines {
+            let indent = line.len() - line.trim_start().len();
+            while end < lines.len() {
+                let next = lines[end];
+                if next.trim().is_empty() || next.len() - next.trim_start().len() > indent {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        snippets
+            .entry(parsed.key)
+            .or_insert_with(|| lines[start..end].iter().map(|l| l.to_string()).collect());
+    }
+    snippets
+}
+
+struct EnvLine {
+    key: String,
+    value: String,
+    /// The value sits on the following lines (YAML block scalar or nested
+    /// mapping) rather than on this one.
+    value_on_following_lines: bool,
+    /// Byte offsets of the value in the parsed line, for in-place replacement.
+    value_start: usize,
+    value_end: usize,
+}
+
+/// Parse an env-style line (`KEY=value`, `export KEY=value`, `KEY: value`,
+/// `- KEY=value`), if any.
+fn parse_env_line(line: &str) -> Option<EnvLine> {
+    let trimmed = line.trim_start();
+    let body = trimmed.strip_prefix('-').unwrap_or(trimmed).trim_start();
+    let body = body.strip_prefix("export ").unwrap_or(body).trim_start();
+
+    let mut key_len = 0;
+    for (idx, ch) in body.char_indices() {
+        let ok = if idx == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-'
+        };
+        if !ok {
+            break;
+        }
+        key_len = idx + ch.len_utf8();
+    }
+    if key_len == 0 {
+        return None;
+    }
+
+    let rest = &body[key_len..];
+    let spaced = rest.trim_start();
+    let separator = spaced.chars().next()?;
+    if separator != '=' && separator != ':' {
+        return None;
+    }
+    let raw_value = &spaced[separator.len_utf8()..];
+    let value = raw_value.trim().to_string();
+    let value_on_following_lines =
+        separator == ':' && (value.is_empty() || value.starts_with('>') || value.starts_with('|'));
+    let value_start = (raw_value.as_ptr() as usize - line.as_ptr() as usize)
+        + (raw_value.len() - raw_value.trim_start().len());
+    let value_end = value_start + value.len();
+
+    Some(EnvLine {
+        key: body[..key_len].to_string(),
+        value,
+        value_on_following_lines,
+        value_start,
+        value_end,
+    })
+}
+
+enum LineRedaction {
+    Unchanged,
+    Masked(String),
+    MaskedBlock { masked: String, key_indent: usize },
+}
+
+fn redact_env_line(line: &str, registered_secrets: &BTreeSet<String>) -> LineRedaction {
+    let indent = line.len() - line.trim_start().len();
+    let trimmed = line.trim_start();
+    let body = trimmed.strip_prefix('-').unwrap_or(trimmed).trim_start();
+    let body = body.strip_prefix("export ").unwrap_or(body).trim_start();
+
+    let mut key_len = 0;
+    for (idx, ch) in body.char_indices() {
+        let ok = if idx == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-'
+        };
+        if !ok {
+            break;
+        }
+        key_len = idx + ch.len_utf8();
+    }
+    if key_len == 0 {
+        return LineRedaction::Unchanged;
+    }
+
+    let key = &body[..key_len];
+    if !is_sensitive_env_key(key) && !registered_secrets.contains(key) {
+        return LineRedaction::Unchanged;
+    }
+
+    let rest = &body[key_len..];
+    let spaced = rest.trim_start();
+    let Some(separator) = spaced.chars().next() else {
+        return LineRedaction::Unchanged;
+    };
+    if separator != '=' && separator != ':' {
+        return LineRedaction::Unchanged;
+    }
+
+    // Everything up to the value: indent, list marker, `export`, key and the
+    // spacing before the separator.
+    let head = &line[..line.len() - rest.len()];
+    let spacing = &rest[..rest.len() - spaced.len()];
+    let value = spaced[separator.len_utf8()..].trim();
+
+    if separator == '=' {
+        if value.is_empty() {
+            return LineRedaction::Unchanged;
+        }
+        return LineRedaction::Masked(format!("{head}{spacing}=[REDACTED]"));
+    }
+
+    // `KEY:` with the value on the following lines: a block scalar (`>`, `|`)
+    // or a nested mapping.
+    if value.is_empty() || value.starts_with('>') || value.starts_with('|') {
+        return LineRedaction::MaskedBlock {
+            masked: format!("{head}{spacing}: \"[REDACTED]\""),
+            key_indent: indent,
+        };
+    }
+    LineRedaction::Masked(format!("{head}{spacing}: \"[REDACTED]\""))
+}
+
+// ─── value-based secret masking ──────────────────────────────────────────────
+//
+// On top of the key-based masking above: secrets that hide inside the VALUE of
+// a key no name heuristic recognises — the `DATABASE_URL=postgresql://user:
+// password@host/db` class. Applied to every string that survives the key-based
+// passes (see redact_env_values_in_text, redact_environment_with_names,
+// Command::redacted_for_view). Replacement marker is `[REDACTED]`, the same one
+// the key-based passes leave, so restore_env_values_in_text can recognise it.
+
+/// Mask secret material that lives inside a value: URL userinfo passwords,
+/// `password=`/`token=`/`sig=`-style pairs in DSNs and query strings, PEM
+/// private key blocks and well-known token shapes (GitHub, Stripe, Slack, AWS,
+/// Vault, JWT).
+///
+/// The non-secret parts survive: the scheme, user, host and path of a URL, the
+/// surrounding DSN keys, non-secret tokens. Masking is shape-based, so a
+/// secret of an unrecognised shape under an unrecognised key still survives —
+/// the same documented blind spot as the key-based pass.
+pub fn redact_secret_values(text: &str) -> String {
+    let mut out = mask_pem_private_keys(text);
+    out = mask_url_userinfo_passwords(&out);
+    out = mask_inline_credentials(&out);
+    out = mask_aws_credentials(&out);
+    out = mask_known_token_shapes(&out);
+    out
+}
+
+fn re<'a>(slot: &'a std::sync::OnceLock<regex::Regex>, pattern: &str) -> &'a regex::Regex {
+    slot.get_or_init(|| regex::Regex::new(pattern).expect("hard-coded regex must compile"))
+}
+
+/// `-----BEGIN ... PRIVATE KEY-----` … `-----END ... PRIVATE KEY-----` — the
+/// whole block goes, headers included: the body lines match no key pattern of
+/// their own.
+fn mask_pem_private_keys(text: &str) -> String {
+    static PEM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    re(
+        &PEM,
+        r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    )
+    .replace_all(text, "[REDACTED]")
+    .into_owned()
+}
+
+/// `scheme://user:password@host/path` → `scheme://user:[REDACTED]@host/path`;
+/// `scheme://:password@host` keeps the empty user; a userinfo without `:`
+/// (a bare token, `scheme://token@host`) is masked whole. Only the userinfo is
+/// touched — scheme, host and path survive byte-for-byte. Any scheme counts:
+/// the userinfo form itself is the credential carrier.
+///
+/// Passwords routinely contain `/`, `+`, `@`, `#` or `?` unencoded (base64
+/// does), so the userinfo is not a character-class match: [`find_url_userinfo`]
+/// picks the terminator `@` by structure instead.
+fn mask_url_userinfo_passwords(text: &str) -> String {
+    static URL_SPAN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    re(&URL_SPAN, r#"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s'"]+)"#)
+        .replace_all(text, |caps: &regex::Captures| {
+            let scheme = &caps[1];
+            let span = &caps[2];
+            match find_url_userinfo(span) {
+                Some(at) => format!(
+                    "{}{}@{}",
+                    scheme,
+                    mask_userinfo(&span[..at]),
+                    &span[at + 1..]
+                ),
+                None => caps[0].to_string(),
+            }
+        })
+        .into_owned()
+}
+
+/// The index of the `@` that terminates the userinfo in the part of a URL
+/// after `://`, or `None` when there is no userinfo.
+///
+/// The candidate `@` must leave a host-like authority behind it (the
+/// authority — up to `/`, `?`, `#` — cannot contain another `@`) and its
+/// prefix must be userinfo-shaped: it contains `:` (a `user:password` pair,
+/// the password holding anything) or it contains no `/` (a bare token —
+/// `https://host/@user` must stay a path). Candidates are tried left to
+/// right, so `user:pass@host/path@x` stops at the first `@` (path intact)
+/// while `u:p@ss@host` falls through to the later one.
+fn find_url_userinfo(span: &str) -> Option<usize> {
+    span.match_indices('@').map(|(index, _)| index).find(|&at| {
+        let prefix = &span[..at];
+        let authority = span[at + 1..]
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        !authority.contains('@') && (prefix.contains(':') || !prefix.contains('/'))
+    })
+}
+
+/// The masked form of a URL userinfo: `user:password` → `user:[REDACTED]`,
+/// a bare token → `[REDACTED]`.
+fn mask_userinfo(userinfo: &str) -> String {
+    match userinfo.split_once(':') {
+        Some((user, _password)) => format!("{user}:[REDACTED]"),
+        None => "[REDACTED]".to_string(),
+    }
+}
+
+/// `password=…`, `pwd=…`, `secret=…`, `token=…`, `apikey`/`api_key=…`,
+/// `sig=…` pairs inside a value — libpq `host=… password=…`, JDBC
+/// `;password=…`, query strings `?password=…&token=…&sig=…`. The key must sit
+/// right before its separator (so `password_file=` and `token_endpoint=` are
+/// not touched) and must not continue a longer identifier (`nopassword=`).
+fn mask_inline_credentials(text: &str) -> String {
+    static INLINE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    re(
+        &INLINE,
+        r#"(?i)(^|[^A-Za-z0-9])(password|passwd|pwd|secret|token|api[_-]?key|sig)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s&;"',]+)"#,
+    )
+    .replace_all(text, |caps: &regex::Captures| {
+        // A line the key-based pass already masked must keep its marker —
+        // re-masking would strip the YAML quoting of `"[REDACTED]"`.
+        if is_env_value_redaction_marker(&caps[4]) {
+            return caps[0].to_string();
+        }
+        format!("{}{}{}[REDACTED]", &caps[1], &caps[2], &caps[3])
+    })
+    .into_owned()
+}
+
+/// An AWS access key id (`AKIA…`) is masked, and so is the 40-character
+/// secret that sits next to it on the same line. The "next to it" window is
+/// the line: a bare 40-character base64-ish string elsewhere is too common
+/// (hashes, digests) to mask blindly. The secret hunt is a run-length scan,
+/// not a regex: a word-boundary regex cannot express "exactly 40 characters
+/// of base64", and a partial match would leave half a secret behind.
+fn mask_aws_credentials(text: &str) -> String {
+    static AKIA: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let akia = re(&AKIA, r"AKIA[0-9A-Z]{16}");
+    text.split_inclusive('\n')
+        .map(|line| {
+            if !akia.is_match(line) {
+                return line.to_string();
+            }
+            let line = akia.replace_all(line, "[REDACTED]").into_owned();
+            mask_40_char_runs(&line)
+        })
+        .collect()
+}
+
+fn mask_40_char_runs(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut run = String::new();
+    for ch in line.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_alphanumeric() || ch == '/' || ch == '+' {
+            run.push(ch);
+            continue;
+        }
+        if run.len() == 40 {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(&run);
+        }
+        run.clear();
+        out.push(ch);
+    }
+    out.pop(); // the sentinel character added above
+    out
+}
+
+/// Well-known token shapes: GitHub (`ghp_`/`gho_`/… and `github_pat_`),
+/// Stripe (`sk_live_`/`rk_live_`/`sk-`), Slack (`xoxb-`/`xoxp-`), Vault
+/// (`hvs.` and bare `s.` service tokens) and JWTs (three base64url segments
+/// starting `eyJ`). No trailing word boundary: these tokens may legally end
+/// in `_` or `-`, where `\b` silently refuses to match and the secret would
+/// leak whole.
+fn mask_known_token_shapes(text: &str) -> String {
+    static TOKENS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // The bare `s.` Vault prefix is too collision-prone on its own (any
+    // `s.identifier` looks like it), so it additionally requires a digit and
+    // at least 24 token characters — a heuristic, marked as such.
+    re(
+        &TOKENS,
+        r"(?x)
+        \bgh[pousr]_[A-Za-z0-9]{20,}
+        | \bgithub_pat_[A-Za-z0-9_]{20,}
+        | \b(?:sk|rk)[-_](?:live|test)_[A-Za-z0-9]{16,}
+        | \bsk-[A-Za-z0-9]{16,}
+        | \bxox[bpas]-[A-Za-z0-9-]{10,}
+        | \bhvs\.[A-Za-z0-9_-]{20,}
+        | (^|[^A-Za-z0-9./_-])(s\.[A-Za-z0-9_-]{24,})
+        | \beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+
+        ",
+    )
+    .replace_all(text, |caps: &regex::Captures| {
+        if let Some(bare) = caps.get(2) {
+            if bare.as_str().chars().any(|c| c.is_ascii_digit()) {
+                return format!("{}[REDACTED]", &caps[1]);
+            }
+            return caps[0].to_string();
+        }
+        "[REDACTED]".to_string()
+    })
+    .into_owned()
+}
+
 // ─── generated-field stripping (publish-time, key-set driven) ───────────────────
 //
 // Unlike the name-heuristic redaction above, these replace the values of an
@@ -166,7 +804,7 @@ pub fn redact_yaml_string(yaml: &str) -> String {
 // `stack_definition` never carries the author's secret values for fields the
 // installer will regenerate — fail-closed if regeneration ever doesn't run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The author-declared field policy block. Its leaf values describe *how* a
 /// field is produced (`mutability`/`type`/`length`), never a secret value, so
@@ -318,8 +956,9 @@ pub fn strip_yaml_string_for_keys(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_sensitive_env_key, redact_sensitive_json_values, redact_yaml_string,
-        strip_json_values_for_keys, strip_yaml_string_for_keys,
+        is_sensitive_env_key, redact_env_values_in_text, redact_secret_values,
+        redact_sensitive_json_values, redact_yaml_string, restore_env_map_values,
+        restore_env_values_in_text, strip_json_values_for_keys, strip_yaml_string_for_keys,
     };
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -557,6 +1196,444 @@ mod tests {
         let list = &out["services"]["app"]["environment"];
         assert_eq!(list[0].as_str(), Some("SECRET_KEY=${MINIO_ROOT_PASSWORD}"));
         assert_eq!(list[1].as_str(), Some("DB_PASSWORD=***REDACTED***"));
+    }
+
+    // env-style text redaction + restore
+
+    fn registered_secrets() -> BTreeSet<String> {
+        ["MY_CUSTOM_NAME".to_string()].into_iter().collect()
+    }
+
+    #[test]
+    fn env_text_masks_secret_values_and_keeps_the_rest() {
+        let text = "API_TOKEN=real-secret\nHOST=example.com\nexport DB_PASSWORD=pw123\nPUBLIC_VALUE=visible\n";
+        let out = redact_env_values_in_text(text, &BTreeSet::new());
+        assert!(!out.contains("real-secret"), "{out}");
+        assert!(!out.contains("pw123"), "{out}");
+        assert!(out.contains("API_TOKEN=[REDACTED]"), "{out}");
+        assert!(out.contains("export DB_PASSWORD=[REDACTED]"), "{out}");
+        assert!(out.contains("HOST=example.com"), "{out}");
+        assert!(out.contains("PUBLIC_VALUE=visible"), "{out}");
+    }
+
+    #[test]
+    fn env_text_masks_registered_secret_names() {
+        let text = "MY_CUSTOM_NAME=value-1\nOTHER=value-2";
+        let out = redact_env_values_in_text(text, &registered_secrets());
+        assert!(!out.contains("value-1"), "{out}");
+        assert!(out.contains("MY_CUSTOM_NAME=[REDACTED]"), "{out}");
+        assert!(out.contains("OTHER=value-2"), "{out}");
+    }
+
+    #[test]
+    fn env_text_masks_compose_shapes_and_block_bodies() {
+        let text = "services:\n  web:\n    environment:\n      API_TOKEN: compose-secret\n      - DB_PASSWORD=list-secret\n      SAFE: kept\n      BIG_SECRET: >\n        block-secret-line\n        second-line\n    image: nginx:stable\n";
+        let out = redact_env_values_in_text(text, &BTreeSet::new());
+        assert!(!out.contains("compose-secret"), "{out}");
+        assert!(!out.contains("list-secret"), "{out}");
+        assert!(!out.contains("block-secret-line"), "{out}");
+        assert!(!out.contains("second-line"), "{out}");
+        assert!(out.contains("API_TOKEN: \"[REDACTED]\""), "{out}");
+        assert!(out.contains("- DB_PASSWORD=[REDACTED]"), "{out}");
+        assert!(out.contains("SAFE: kept"), "{out}");
+        assert!(out.contains("image: nginx:stable"), "{out}");
+    }
+
+    #[test]
+    fn restore_round_trips_masked_env_text() {
+        let stored = "API_TOKEN=real-secret\nHOST=example.com\nexport DB_PASSWORD=pw123\n";
+        let masked = redact_env_values_in_text(stored, &BTreeSet::new());
+        let restored = restore_env_values_in_text(stored, &masked);
+        assert!(restored.reentry_required.is_empty());
+        assert_eq!(restored.text, stored);
+    }
+
+    #[test]
+    fn restore_round_trips_masked_compose_text() {
+        let stored = "services:\n  web:\n    environment:\n      API_TOKEN: compose-secret\n      BIG_SECRET: >\n        block-line-1\n\n        block-line-2\n      SAFE: kept\n    image: nginx:stable\n";
+        let masked = redact_env_values_in_text(stored, &BTreeSet::new());
+        assert!(!masked.contains("compose-secret"), "{masked}");
+        let restored = restore_env_values_in_text(stored, &masked);
+        assert!(restored.reentry_required.is_empty());
+        assert_eq!(restored.text, stored);
+    }
+
+    #[test]
+    fn restore_keeps_values_the_caller_changed() {
+        let stored = "API_TOKEN=real-secret\nHOST=example.com\n";
+        let edited = "API_TOKEN=user-changed-value\nHOST=example.com\n";
+        let restored = restore_env_values_in_text(stored, edited);
+        assert!(restored.reentry_required.is_empty());
+        assert_eq!(restored.text, edited);
+    }
+
+    #[test]
+    fn restore_keeps_markers_with_no_stored_key() {
+        let masked = "NEW_KEY=[REDACTED]\n";
+        let restored = restore_env_values_in_text("OTHER=1\n", masked);
+        assert!(restored.reentry_required.is_empty());
+        assert_eq!(restored.text, masked);
+    }
+
+    #[test]
+    fn restore_brings_back_an_empty_value_key() {
+        let stored = "MY_SECRET:\nSIBLING: x\n";
+        let masked = redact_env_values_in_text(stored, &BTreeSet::new());
+        let restored = restore_env_values_in_text(stored, &masked);
+        assert!(restored.reentry_required.is_empty());
+        assert_eq!(restored.text, stored);
+    }
+
+    // ─── value-based masking ─────────────────────────────────────────────
+    //
+    // Sample values below are shaped like the real thing but are obviously
+    // fake (`demo`, zero runs): this repository is public and nothing here may
+    // look like a working credential.
+
+    #[test]
+    fn value_masking_redacts_url_passwords_but_keeps_the_url() {
+        let cases = [
+            (
+                "postgres://demo_user:demo_pass@db.internal.example:5432/demo_db", // pragma: allowlist secret
+                "postgres://demo_user:[REDACTED]@db.internal.example:5432/demo_db", // pragma: allowlist secret
+            ),
+            (
+                "postgresql://demo_user:demo_pass@db/demo", // pragma: allowlist secret
+                "postgresql://demo_user:[REDACTED]@db/demo", // pragma: allowlist secret
+            ),
+            (
+                "mysql://demo_user:demo_pass@db/demo", // pragma: allowlist secret
+                "mysql://demo_user:[REDACTED]@db/demo", // pragma: allowlist secret
+            ),
+            (
+                "mongodb://demo_user:demo_pass@db/demo", // pragma: allowlist secret
+                "mongodb://demo_user:[REDACTED]@db/demo", // pragma: allowlist secret
+            ),
+            (
+                "mongodb+srv://demo_user:demo_pass@db/demo", // pragma: allowlist secret
+                "mongodb+srv://demo_user:[REDACTED]@db/demo", // pragma: allowlist secret
+            ),
+            (
+                "redis://demo_user:demo_pass@cache/0", // pragma: allowlist secret
+                "redis://demo_user:[REDACTED]@cache/0", // pragma: allowlist secret
+            ),
+            (
+                "rediss://demo_user:demo_pass@cache/0", // pragma: allowlist secret
+                "rediss://demo_user:[REDACTED]@cache/0", // pragma: allowlist secret
+            ),
+            (
+                "amqp://demo_user:demo_pass@mq/%2f",  // pragma: allowlist secret
+                "amqp://demo_user:[REDACTED]@mq/%2f", // pragma: allowlist secret
+            ),
+            (
+                "amqps://demo_user:demo_pass@mq/%2f", // pragma: allowlist secret
+                "amqps://demo_user:[REDACTED]@mq/%2f", // pragma: allowlist secret
+            ),
+            (
+                "https://demo_user:demo_pass@example.com/path?q=1", // pragma: allowlist secret
+                "https://demo_user:[REDACTED]@example.com/path?q=1", // pragma: allowlist secret
+            ),
+            (
+                "http://demo_user:demo_pass@example.com:8080/p", // pragma: allowlist secret
+                "http://demo_user:[REDACTED]@example.com:8080/p", // pragma: allowlist secret
+            ),
+            (
+                "ftp://demo_user:demo_pass@files.example.com/pub", // pragma: allowlist secret
+                "ftp://demo_user:[REDACTED]@files.example.com/pub", // pragma: allowlist secret
+            ),
+            (
+                "smtp://demo_user:demo_pass@mail.example.com:587", // pragma: allowlist secret
+                "smtp://demo_user:[REDACTED]@mail.example.com:587", // pragma: allowlist secret
+            ),
+            (
+                "postgres://:demo_pass@db/demo",
+                "postgres://:[REDACTED]@db/demo",
+            ),
+            (
+                "https://demo_token_value@example.com/api",
+                "https://[REDACTED]@example.com/api",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_secret_values(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn value_masking_redacts_inline_credentials_but_keeps_their_neighbours() {
+        let cases = [
+            (
+                "host=db.demo.example password=demo_pass port=5432",
+                "host=db.demo.example password=[REDACTED] port=5432",
+            ),
+            (
+                "jdbc:postgresql://db.demo.example:5432/demo;password=demo_pass;user=demo_user",
+                "jdbc:postgresql://db.demo.example:5432/demo;password=[REDACTED];user=demo_user",
+            ),
+            (
+                "https://api.demo.example/v1?token=demo_token_value&sig=demo_sig_value&limit=10",
+                "https://api.demo.example/v1?token=[REDACTED]&sig=[REDACTED]&limit=10",
+            ),
+            (
+                "pwd=demo_pass secret=demo_secret_value apikey=demo_key_value api_key=demo_key_value2",
+                "pwd=[REDACTED] secret=[REDACTED] apikey=[REDACTED] api_key=[REDACTED]",
+            ),
+            (
+                "settings.json password=\"demo_pass quoted\" user=demo_user",
+                "settings.json password=[REDACTED] user=demo_user",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_secret_values(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn value_masking_redacts_pem_private_keys_whole() {
+        // The PEM markers are assembled from parts: the repo-wide pre-commit
+        // hook refuses any file containing a literal private-key header, and
+        // a fixture must not blind it.
+        let begin = format!("-----BEGIN {}PRIVATE KEY-----", "RSA ");
+        let end = format!("-----END {}PRIVATE KEY-----", "RSA ");
+        let pem =
+            format!("before\n{begin}\nDEMOBASE64LINEONE==\nDEMOBASE64LINETWO==\n{end}\nafter\n");
+        let out = redact_secret_values(&pem);
+        assert!(!out.contains("DEMOBASE64"), "{out}");
+        assert!(!out.contains("PRIVATE KEY"), "{out}");
+        assert_eq!(out, "before\n[REDACTED]\nafter\n");
+    }
+
+    #[test]
+    fn value_masking_redacts_well_known_token_shapes() {
+        let cases = [
+            "ghp_DEMO00000000000000000000000000000000",
+            "gho_DEMO00000000000000000000000000000000",
+            "github_pat_DEMO_00000000000000000000",
+            "sk_live_DEMO0000000000000000",
+            "sk-DEMO0000000000000000",
+            "rk_live_DEMO0000000000000000",
+            "xoxb-DEMO-00000000000000000",
+            "xoxp-DEMO-00000000000000000",
+            "hvs.DEMO00000000000000000000",
+            "s.DEMO0000000000000000000012",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.dGVzdHNpZ25hdHVyZQ",
+        ];
+        for input in cases {
+            assert_eq!(redact_secret_values(input), "[REDACTED]", "input: {input}");
+        }
+    }
+
+    #[test]
+    fn value_masking_redacts_aws_ids_and_secrets_next_to_them() {
+        // `blob=` is not a credential key name, so only the AWS rules fire:
+        // the id and the 40-character secret beside it.
+        let line = "key_id=AKIADEMO1234DEMO5678 blob=DEMOSECRET0123456789DEMOSECRET0123456789";
+        let out = redact_secret_values(line);
+        assert_eq!(
+            out, "key_id=[REDACTED] blob=[REDACTED]",
+            "both the id and the 40-character secret next to it must go: {out}"
+        );
+    }
+
+    #[test]
+    fn value_masking_keeps_a_40_char_run_that_has_no_aws_id_beside_it() {
+        let line = "checksum=DEMOSECRET0123456789DEMOSECRET0123456789";
+        assert_eq!(redact_secret_values(line), line);
+    }
+
+    #[test]
+    fn value_masking_leaves_plain_urls_and_normal_words_alone() {
+        let cases = [
+            "https://example.com/docs/page",
+            "postgres://db.example.com:5432/app",
+            "database_url=postgres://db.example.com/app",
+            "password rotation policy",
+            "TOKEN_ENDPOINT=https://tokens.example.com/auth", // pragma: allowlist secret
+            "signature=approved",
+            "password_file=/etc/demo/app.conf",
+            "task-queue-001",
+            "The api key lives in the vault",
+        ];
+        for input in cases {
+            assert_eq!(redact_secret_values(input), input, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn restore_env_map_puts_stored_values_back_behind_markers() {
+        let stored = serde_json::json!({
+            "API_TOKEN": "real-secret",
+            "DATABASE_URL": "postgresql://demo_user:demo_pass@db.internal.example:5432/demo", // pragma: allowlist secret
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let incoming = serde_json::json!({
+            "API_TOKEN": "[REDACTED]",
+            "DATABASE_URL": "postgresql://demo_user:[REDACTED]@db.internal.example:5432/other", // pragma: allowlist secret
+            "NEW_SETTING": "user-added",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let (restored, reentry) = restore_env_map_values(&stored, &incoming);
+        assert!(reentry.is_empty());
+        assert_eq!(restored["API_TOKEN"], "real-secret");
+        assert_eq!(
+            restored["DATABASE_URL"],
+            "postgresql://demo_user:demo_pass@db.internal.example:5432/other" // pragma: allowlist secret
+        );
+        assert_eq!(restored["NEW_SETTING"], "user-added");
+    }
+
+    #[test]
+    fn restore_env_map_refuses_a_changed_url_host_and_keeps_the_marker() {
+        let stored = serde_json::json!({
+            "DATABASE_URL": "postgresql://demo_user:demo_pass@db.internal.example:5432/demo", // pragma: allowlist secret
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let incoming = serde_json::json!({
+            "DATABASE_URL": "postgresql://demo_user:[REDACTED]@other.example.com:5432/demo", // pragma: allowlist secret
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let (restored, reentry) = restore_env_map_values(&stored, &incoming);
+        assert_eq!(reentry, vec!["DATABASE_URL".to_string()]);
+        assert_eq!(restored["DATABASE_URL"], incoming["DATABASE_URL"]);
+    }
+
+    #[test]
+    fn restore_env_map_keeps_markers_with_no_stored_key() {
+        let incoming = serde_json::json!({ "NEW_KEY": "[REDACTED]" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let (restored, reentry) = restore_env_map_values(&serde_json::Map::new(), &incoming);
+        assert!(reentry.is_empty());
+        assert_eq!(restored["NEW_KEY"], "[REDACTED]");
+    }
+
+    #[test]
+    fn value_masking_handles_special_characters_in_url_passwords() {
+        // Base64 passwords routinely carry '/', '+', '@', '#', '?' — the
+        // userinfo must not be a character-class match.
+        let cases = [
+            (
+                "postgres://demo_user:ab/cd@db.demo.example/demo", // pragma: allowlist secret
+                "postgres://demo_user:[REDACTED]@db.demo.example/demo", // pragma: allowlist secret
+            ),
+            (
+                "mysql://demo_user:ab+cd@db.demo.example/demo", // pragma: allowlist secret
+                "mysql://demo_user:[REDACTED]@db.demo.example/demo", // pragma: allowlist secret
+            ),
+            (
+                "postgresql://demo_user:p@ss@db.demo.example/demo", // pragma: allowlist secret
+                "postgresql://demo_user:[REDACTED]@db.demo.example/demo", // pragma: allowlist secret
+            ),
+            (
+                "redis://demo_user:ab#cd@cache.demo.example/0", // pragma: allowlist secret
+                "redis://demo_user:[REDACTED]@cache.demo.example/0", // pragma: allowlist secret
+            ),
+            (
+                "amqp://demo_user:ab?cd@mq.demo.example/%2f", // pragma: allowlist secret
+                "amqp://demo_user:[REDACTED]@mq.demo.example/%2f", // pragma: allowlist secret
+            ),
+            (
+                "https://demo_user:demo_pass@demo.example.com/p@th", // pragma: allowlist secret
+                "https://demo_user:[REDACTED]@demo.example.com/p@th", // pragma: allowlist secret
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_secret_values(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn value_masking_leaves_paths_with_at_signs_alone() {
+        let cases = [
+            "https://demo.example.com/@user/profile",
+            "https://demo.example.com/path@segment",
+            "https://demo.example.com/path@segment?q=1",
+        ];
+        for input in cases {
+            assert_eq!(redact_secret_values(input), input, "input: {input}");
+        }
+    }
+
+    // ─── value-level restore ─────────────────────────────────────────────
+
+    #[test]
+    fn restore_round_trips_a_masked_url_value() {
+        let stored =
+            "DATABASE_URL=postgresql://demo_user:demo_pass@db.internal.example:5432/demo\n"; // pragma: allowlist secret
+        let masked = redact_env_values_in_text(stored, &BTreeSet::new());
+        assert!(!masked.contains("demo_pass"), "{masked}");
+        let restored = restore_env_values_in_text(stored, &masked);
+        assert!(restored.reentry_required.is_empty());
+        assert_eq!(restored.text, stored);
+    }
+
+    #[test]
+    fn restore_round_trips_a_url_password_with_special_characters() {
+        let stored = "DATABASE_URL=postgresql://demo_user:ab/cd@db.demo.example/demo\n"; // pragma: allowlist secret
+        let masked = redact_env_values_in_text(stored, &BTreeSet::new());
+        assert!(!masked.contains("ab/cd"), "{masked}");
+        let restored = restore_env_values_in_text(stored, &masked);
+        assert!(restored.reentry_required.is_empty());
+        assert_eq!(restored.text, stored);
+    }
+
+    #[test]
+    fn restore_splices_the_password_into_an_edited_url() {
+        let stored =
+            "DATABASE_URL=postgresql://demo_user:demo_pass@db.internal.example:5432/demo\n"; // pragma: allowlist secret
+        let incoming =
+            "DATABASE_URL=postgresql://demo_user:[REDACTED]@db.internal.example:5432/other\n"; // pragma: allowlist secret
+        let restored = restore_env_values_in_text(stored, incoming);
+        assert!(restored.reentry_required.is_empty());
+        assert_eq!(
+            restored.text,
+            "DATABASE_URL=postgresql://demo_user:demo_pass@db.internal.example:5432/other\n" // pragma: allowlist secret
+        );
+    }
+
+    #[test]
+    fn restore_refuses_an_edited_url_host_and_keeps_the_marker() {
+        let stored =
+            "DATABASE_URL=postgresql://demo_user:demo_pass@db.internal.example:5432/demo\n"; // pragma: allowlist secret
+        let incoming =
+            "DATABASE_URL=postgresql://demo_user:[REDACTED]@other.example.com:5432/demo\n"; // pragma: allowlist secret
+        let restored = restore_env_values_in_text(stored, incoming);
+        assert_eq!(restored.reentry_required, vec!["DATABASE_URL".to_string()]);
+        assert_eq!(restored.text, incoming);
+    }
+
+    #[test]
+    fn restore_refuses_an_edited_url_user() {
+        let stored =
+            "DATABASE_URL=postgresql://demo_user:demo_pass@db.internal.example:5432/demo\n"; // pragma: allowlist secret
+        let incoming =
+            "DATABASE_URL=postgresql://demo_other:[REDACTED]@db.internal.example:5432/demo\n"; // pragma: allowlist secret
+        let restored = restore_env_values_in_text(stored, incoming);
+        assert_eq!(restored.reentry_required, vec!["DATABASE_URL".to_string()]);
+    }
+
+    #[test]
+    fn restore_splices_a_token_userinfo_only_when_the_host_is_unchanged() {
+        let stored = "API_URL=https://demo_token_value@example.com/api\n";
+        let masked = redact_env_values_in_text(stored, &BTreeSet::new());
+        let restored = restore_env_values_in_text(stored, &masked);
+        assert!(restored.reentry_required.is_empty());
+        assert_eq!(restored.text, stored);
+
+        let moved = "API_URL=https://[REDACTED]@other.example.com/api\n";
+        let refused = restore_env_values_in_text(stored, moved);
+        assert_eq!(refused.reentry_required, vec!["API_URL".to_string()]);
     }
 
     // config_contract must survive value-stripping

@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT provider_server_id, server_id, provider_firewall_id,\n                  deployment_hash, deleting_at\n           FROM clone_server_map\n           WHERE provider_server_id = $1\n           LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provider_server_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "server_id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider_firewall_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "deployment_hash",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "deleting_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "426eda4e335dc0c139fb53f4a7f9490a16762d32c73f97f45db958576497368a"
+}

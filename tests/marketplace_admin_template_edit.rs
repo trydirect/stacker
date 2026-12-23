@@ -217,3 +217,88 @@ async fn admin_can_edit_a_draft_template_too() {
     assert_eq!("Draft Corrected", stored.name);
     assert_eq!("draft", stored.status);
 }
+
+async fn stored_required_plan(pool: &sqlx::PgPool, id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT required_plan_name FROM stack_template WHERE id = $1::uuid")
+        .bind(uuid::Uuid::parse_str(id).expect("template id should be a uuid"))
+        .fetch_one(pool)
+        .await
+        .expect("Failed to fetch required_plan_name")
+}
+
+#[tokio::test]
+async fn admin_edit_can_set_required_plan_name() {
+    let app = app().await;
+    let template_id = insert_template(&app.db_pool, "admin-edit-required-plan", "approved").await;
+
+    let response = reqwest::Client::new()
+        .put(format!(
+            "{}/api/admin/templates/{}",
+            app.address, template_id
+        ))
+        .header("Authorization", format!("Bearer {}", create_admin_jwt()))
+        .json(&json!({"required_plan_name": "professional"}))
+        .send()
+        .await
+        .expect("Failed to send admin edit request");
+
+    assert_eq!(StatusCode::OK, response.status());
+    assert_eq!(
+        Some("professional".to_string()),
+        stored_required_plan(&app.db_pool, &template_id).await
+    );
+}
+
+#[tokio::test]
+async fn the_author_cannot_set_required_plan_name() {
+    // Same write path as the admin route, but the author's value is ignored:
+    // the plan a buyer needs is not the author's to choose.
+    let app = app().await;
+    let template_id = insert_template(&app.db_pool, "author-edit-required-plan", "draft").await;
+
+    let response = reqwest::Client::new()
+        .put(format!("{}/api/templates/{}", app.address, template_id))
+        .header("Authorization", format!("Bearer {}", common::USER_A_TOKEN))
+        .json(&json!({"name": "Author Rename", "required_plan_name": "enterprise"}))
+        .send()
+        .await
+        .expect("Failed to send creator edit request");
+
+    assert_eq!(StatusCode::OK, response.status());
+    let stored = fetch_template(&app.db_pool, &template_id).await;
+    assert_eq!("Author Rename", stored.name);
+    assert_eq!(None, stored_required_plan(&app.db_pool, &template_id).await);
+}
+
+#[tokio::test]
+async fn markup_in_short_description_is_rejected_for_author_and_admin() {
+    let app = app().await;
+    let template_id = insert_template(&app.db_pool, "short-description-markup", "draft").await;
+    let payload = json!({"short_description": "<script>alert(1)</script>"});
+    let client = reqwest::Client::new();
+
+    let author = client
+        .put(format!("{}/api/templates/{}", app.address, template_id))
+        .header("Authorization", ["Bearer", common::USER_A_TOKEN].join(" "))
+        .json(&payload)
+        .send()
+        .await
+        .expect("Failed to send creator edit request");
+    assert_eq!(StatusCode::BAD_REQUEST, author.status());
+
+    let admin_token = create_admin_jwt();
+    let admin = client
+        .put(format!(
+            "{}/api/admin/templates/{}",
+            app.address, template_id
+        ))
+        .header("Authorization", ["Bearer", admin_token.as_str()].join(" "))
+        .json(&payload)
+        .send()
+        .await
+        .expect("Failed to send admin edit request");
+    assert_eq!(StatusCode::BAD_REQUEST, admin.status());
+
+    let stored = fetch_template(&app.db_pool, &template_id).await;
+    assert_eq!(Some("original short".to_string()), stored.short_description);
+}

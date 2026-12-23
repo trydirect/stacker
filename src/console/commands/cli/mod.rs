@@ -17,6 +17,7 @@ pub mod marketplace;
 pub mod monitor;
 pub mod notify;
 pub mod pipe;
+pub mod preview;
 pub mod proxy;
 pub mod pull;
 pub mod resolve;
