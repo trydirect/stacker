@@ -105,9 +105,12 @@ async fn ensure_deployment_allowed(
     user: &models::User,
 ) -> Result<(), PlanLimitError> {
     let Some(token) = user.access_token.as_deref() else {
+        if settings.plan_limits_enforce {
+            return Err(PlanLimitError::MissingUserToken);
+        }
         tracing::warn!(
             user_id = %user.id,
-            "plan limits not checked: the caller carries no user token"
+            "plan limit check unavailable: trusted internal caller has no user token; deployment allowed in log-only mode"
         );
         return Ok(());
     };
@@ -187,6 +190,17 @@ pub async fn ensure_customer_deployment_allowed(
     ensure_deployment_allowed(pg_pool, settings, user).await
 }
 
+/// Trusted GitHub webhook redeploys have a verified service event and owner
+/// ID, but no User Service session token. Allow them only in log-only mode;
+/// enforcement mode fails closed because the owner's plan cannot be read.
+pub async fn ensure_webhook_deployment_allowed(
+    pg_pool: &sqlx::PgPool,
+    settings: &Settings,
+    user: &models::User,
+) -> Result<(), PlanLimitError> {
+    ensure_deployment_allowed(pg_pool, settings, user).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +246,30 @@ mod tests {
             .expect("lazy pool");
         let result = ensure_customer_deployment_allowed(&pool, &Settings::default(), &user).await;
         assert!(matches!(result, Err(PlanLimitError::MissingUserToken)));
+    }
+
+    #[tokio::test]
+    async fn trusted_webhook_without_token_is_refused_when_enforcement_is_on() {
+        let user = models::User {
+            id: "webhook-owner".to_string(),
+            first_name: String::new(),
+            last_name: String::new(),
+            email: String::new(),
+            role: "group_user".to_string(),
+            email_confirmed: true,
+            mfa_verified: false,
+            access_token: None,
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/nowhere")
+            .expect("lazy pool");
+        let mut settings = Settings::default();
+        settings.plan_limits_enforce = true;
+
+        assert!(matches!(
+            ensure_webhook_deployment_allowed(&pool, &settings, &user).await,
+            Err(PlanLimitError::MissingUserToken)
+        ));
     }
 
     #[test]
