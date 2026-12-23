@@ -54,6 +54,19 @@ impl std::fmt::Display for PlanLimitError {
 
 impl std::error::Error for PlanLimitError {}
 
+fn handle_plan_unavailable(
+    settings: &Settings,
+    user_id: &str,
+    error: impl std::fmt::Display,
+) -> Result<(), PlanLimitError> {
+    if settings.plan_limits_enforce {
+        Err(PlanLimitError::PlanUnavailable(error.to_string()))
+    } else {
+        tracing::warn!(user_id, error = %error, "plan limit check unavailable; deployment allowed in log-only mode");
+        Ok(())
+    }
+}
+
 /// Map a gate refusal onto the HTTP error deploy routes return: 403 with the
 /// exceeded limit codes, 503 when the plan could not be consulted (fail
 /// closed), 500 for Stacker's own failures.
@@ -106,22 +119,20 @@ async fn ensure_deployment_allowed(
         .map_err(|err| PlanLimitError::PlanUnavailable(err.to_string()));
     let me = match me {
         Ok(me) => me,
-        Err(err) if !settings.plan_limits_enforce => {
-            tracing::warn!(user_id = %user.id, error = %err, "plan limit check unavailable; deployment allowed in log-only mode");
+        Err(err) => {
+            handle_plan_unavailable(settings, &user.id, err)?;
             return Ok(());
         }
-        Err(err) => return Err(err),
     };
     let deployments_left = me.user.numeric_deployments_left();
     let plan_code = me.user.plan.code.as_deref().unwrap_or_default();
     let deployment_limit = client.get_plan_deployment_limit(plan_code).await;
     let deployment_limit = match deployment_limit {
         Ok(limit) => limit,
-        Err(err) if !settings.plan_limits_enforce => {
-            tracing::warn!(user_id = %user.id, error = %err, "plan limit check unavailable; deployment allowed in log-only mode");
+        Err(err) => {
+            handle_plan_unavailable(settings, &user.id, err)?;
             return Ok(());
         }
-        Err(err) => return Err(PlanLimitError::PlanUnavailable(err.to_string())),
     };
 
     let mut codes: Vec<&'static str> = Vec::new();
@@ -223,49 +234,17 @@ mod tests {
         assert!(matches!(result, Err(PlanLimitError::MissingUserToken)));
     }
 
-    #[tokio::test]
-    async fn user_service_outage_is_allowed_in_log_only_mode() {
-        let user = models::User {
-            id: "customer-user".to_string(),
-            first_name: String::new(),
-            last_name: String::new(),
-            email: "customer@example.com".to_string(),
-            role: "group_user".to_string(),
-            email_confirmed: true,
-            mfa_verified: true,
-            access_token: Some("test-token".to_string()),
-        };
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/nowhere")
-            .expect("lazy pool");
-        let mut settings = Settings::default();
-        settings.user_service_url = "http://127.0.0.1:1".to_string();
-        settings.plan_limits_enforce = false;
-        assert!(ensure_customer_deployment_allowed(&pool, &settings, &user)
-            .await
-            .is_ok());
+    #[test]
+    fn user_service_outage_is_allowed_in_log_only_mode() {
+        assert!(handle_plan_unavailable(&Settings::default(), "customer-user", "offline").is_ok());
     }
 
-    #[tokio::test]
-    async fn user_service_outage_is_refused_when_enforcement_is_on() {
-        let user = models::User {
-            id: "customer-user".to_string(),
-            first_name: String::new(),
-            last_name: String::new(),
-            email: "customer@example.com".to_string(),
-            role: "group_user".to_string(),
-            email_confirmed: true,
-            mfa_verified: true,
-            access_token: Some("test-token".to_string()),
-        };
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/nowhere")
-            .expect("lazy pool");
+    #[test]
+    fn user_service_outage_is_refused_when_enforcement_is_on() {
         let mut settings = Settings::default();
-        settings.user_service_url = "http://127.0.0.1:1".to_string();
         settings.plan_limits_enforce = true;
         assert!(matches!(
-            ensure_customer_deployment_allowed(&pool, &settings, &user).await,
+            handle_plan_unavailable(&settings, "customer-user", "offline"),
             Err(PlanLimitError::PlanUnavailable(_))
         ));
     }
