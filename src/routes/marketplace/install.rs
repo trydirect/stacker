@@ -870,6 +870,12 @@ async fn install_stack_template(
     install_service: &Arc<dyn InstallServiceConnector>,
     vault_client: &VaultClient,
 ) -> Result<InstallTemplateResponse> {
+    // Plan numeric limits (plan-numeric-limits contract): refuse before any
+    // project/deployment row is created.
+    services::plan_limits::ensure_customer_deployment_allowed(pg_pool, settings, user)
+        .await
+        .map_err(services::plan_limits::map_plan_limit_error)?;
+
     services::validate_marketplace_template_access(user_service, user, &template)
         .await
         .map_err(map_access_error)?;
@@ -1175,6 +1181,12 @@ async fn install_catalog_application(
     install_service: &Arc<dyn InstallServiceConnector>,
     vault_client: &VaultClient,
 ) -> Result<InstallTemplateResponse> {
+    // Plan numeric limits (plan-numeric-limits contract): refuse before any
+    // project/deployment row is created.
+    services::plan_limits::ensure_customer_deployment_allowed(pg_pool, settings, user)
+        .await
+        .map_err(services::plan_limits::map_plan_limit_error)?;
+
     ensure_catalog_application_has_deploy_context(slug, request)?;
 
     let token = user.access_token.as_deref().ok_or_else(|| {
