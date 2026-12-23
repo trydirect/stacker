@@ -136,7 +136,12 @@ impl McpWebSocket {
 
     /// Handle tools/list method
     async fn handle_tools_list(&self, req: JsonRpcRequest) -> JsonRpcResponse {
-        let tools = self.registry.list_tools();
+        // Advertise only the tools the caller's role may call: the full
+        // surface would disclose admin-only tools (stacker#492).
+        let tools = self
+            .registry
+            .list_tools_for_role(&self.user.role, self.casbin_service.clone())
+            .await;
 
         tracing::debug!("Listing {} available tools", tools.len());
 

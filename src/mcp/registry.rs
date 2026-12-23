@@ -1,14 +1,14 @@
 use crate::configuration::Settings;
 use crate::models;
 use actix_casbin_auth::{
-    casbin::{CoreApi, Error as CasbinError},
+    casbin::{CoreApi, Error as CasbinError, RbacApi},
     CasbinService,
 };
 use actix_web::web;
 use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::protocol::{Tool, ToolContent};
@@ -504,6 +504,40 @@ impl ToolRegistry {
     /// List all available tools
     pub fn list_tools(&self) -> Vec<Tool> {
         self.handlers.values().map(|h| h.schema()).collect()
+    }
+
+    /// List the tools a role may call: the set [`Self::authorize_call`] would
+    /// let through. MFA is a call-time condition and is not reflected here.
+    ///
+    /// Built from the role's implicit permissions (`g` closure plus its own
+    /// rules) in one pass instead of one `enforce` per tool: a full `enforce`
+    /// costs ~100-180ms on this policy (measured), so per-tool enforcement
+    /// stalled `tools/list` for ~15s. A policy written as a pattern (e.g.
+    /// `/mcp/tools/*`) enforces but is not listed here — the fail-closed
+    /// direction, since every call is still authorized by `authorize_call`.
+    pub async fn list_tools_for_role(
+        &self,
+        role: &str,
+        mut casbin_service: CasbinService,
+    ) -> Vec<Tool> {
+        let enforcer = casbin_service.get_enforcer();
+        let lock = enforcer.read().await;
+        let granted: HashSet<String> = lock
+            .get_implicit_permissions_for_user(role, None)
+            .into_iter()
+            .filter(|perm| perm.len() >= 3 && perm[2] == MCP_TOOL_ACTION)
+            .filter_map(|perm| {
+                perm[1]
+                    .strip_prefix("/mcp/tools/")
+                    .map(|name| name.to_string())
+            })
+            .collect();
+        drop(lock);
+        self.handlers
+            .iter()
+            .filter(|(name, _)| granted.contains(name.as_str()))
+            .map(|(_, handler)| handler.schema())
+            .collect()
     }
 
     /// Check if a tool exists
