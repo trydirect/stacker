@@ -872,7 +872,7 @@ async fn install_stack_template(
 ) -> Result<InstallTemplateResponse> {
     // Plan numeric limits (plan-numeric-limits contract): refuse before any
     // project/deployment row is created.
-    services::plan_limits::ensure_deployment_allowed(pg_pool, settings, user)
+    services::plan_limits::ensure_customer_deployment_allowed(pg_pool, settings, user)
         .await
         .map_err(services::plan_limits::map_plan_limit_error)?;
 
@@ -1183,7 +1183,7 @@ async fn install_catalog_application(
 ) -> Result<InstallTemplateResponse> {
     // Plan numeric limits (plan-numeric-limits contract): refuse before any
     // project/deployment row is created.
-    services::plan_limits::ensure_deployment_allowed(pg_pool, settings, user)
+    services::plan_limits::ensure_customer_deployment_allowed(pg_pool, settings, user)
         .await
         .map_err(services::plan_limits::map_plan_limit_error)?;
 

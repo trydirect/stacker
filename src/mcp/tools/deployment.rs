@@ -758,7 +758,7 @@ impl ToolHandler for StartDeploymentTool {
 
         // Plan numeric limits (plan-numeric-limits contract): refuse before
         // the deployment row is created.
-        crate::services::plan_limits::ensure_deployment_allowed(
+        crate::services::plan_limits::ensure_customer_deployment_allowed(
             &context.pg_pool,
             context.settings.get_ref(),
             context.user.as_ref(),

@@ -27,9 +27,10 @@ pub enum PlanLimitError {
     /// The plan's deployment budget is used up; carries the exceeded limit
     /// codes (see the constants above).
     LimitExceeded { codes: Vec<&'static str> },
-    /// The User Service could not be consulted. Refuse closed - an outage
-    /// must not open minting to everyone (same as require_team_plan).
+    /// The User Service could not be consulted while enforcement is on.
     PlanUnavailable(String),
+    /// A customer deployment route did not receive a user token to check.
+    MissingUserToken,
     /// Stacker's own bookkeeping failed while counting consumption.
     Internal(String),
 }
@@ -43,6 +44,7 @@ impl std::fmt::Display for PlanLimitError {
             Self::PlanUnavailable(reason) => {
                 write!(f, "plan_check_unavailable: {}", reason)
             }
+            Self::MissingUserToken => write!(f, "plan_check_unavailable: user token required"),
             Self::Internal(reason) => {
                 write!(f, "plan check failed: {}", reason)
             }
@@ -68,6 +70,9 @@ pub fn map_plan_limit_error(err: PlanLimitError) -> actix_web::Error {
                     .to_string(),
             )
         }
+        PlanLimitError::MissingUserToken => {
+            JsonResponse::<()>::build().unauthorized("user token required for plan check")
+        }
         PlanLimitError::Internal(reason) => {
             tracing::error!("Plan limit check failed: {}", reason);
             JsonResponse::<()>::build().internal_server_error("Internal Server Error")
@@ -79,9 +84,9 @@ pub fn map_plan_limit_error(err: PlanLimitError) -> actix_web::Error {
 /// 0 or less, or the user's live deployment rows have reached
 /// `deployment_limit`. Call before creating deployment/server rows.
 ///
-/// A caller without a user token (agent/JWT/internal paths) cannot be
-/// checked; those skip with a warning.
-pub async fn ensure_deployment_allowed(
+/// Internal callers without a user token cannot be checked and skip with a
+/// warning. Customer-facing routes must use `ensure_customer_deployment_allowed`.
+async fn ensure_deployment_allowed(
     pg_pool: &sqlx::PgPool,
     settings: &Settings,
     user: &models::User,
@@ -98,13 +103,26 @@ pub async fn ensure_deployment_allowed(
     let me = client
         .get_me_plan_response(token)
         .await
-        .map_err(|err| PlanLimitError::PlanUnavailable(err.to_string()))?;
+        .map_err(|err| PlanLimitError::PlanUnavailable(err.to_string()));
+    let me = match me {
+        Ok(me) => me,
+        Err(err) if !settings.plan_limits_enforce => {
+            tracing::warn!(user_id = %user.id, error = %err, "plan limit check unavailable; deployment allowed in log-only mode");
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     let deployments_left = me.user.numeric_deployments_left();
     let plan_code = me.user.plan.code.as_deref().unwrap_or_default();
-    let deployment_limit = client
-        .get_plan_deployment_limit(plan_code)
-        .await
-        .map_err(|err| PlanLimitError::PlanUnavailable(err.to_string()))?;
+    let deployment_limit = client.get_plan_deployment_limit(plan_code).await;
+    let deployment_limit = match deployment_limit {
+        Ok(limit) => limit,
+        Err(err) if !settings.plan_limits_enforce => {
+            tracing::warn!(user_id = %user.id, error = %err, "plan limit check unavailable; deployment allowed in log-only mode");
+            return Ok(());
+        }
+        Err(err) => return Err(PlanLimitError::PlanUnavailable(err.to_string())),
+    };
 
     let mut codes: Vec<&'static str> = Vec::new();
     if let Some(left) = deployments_left {
@@ -112,10 +130,16 @@ pub async fn ensure_deployment_allowed(
             codes.push(DEPLOYMENTS_LEFT);
         }
     }
-    if let Some(max) = deployment_limit {
-        let used = db::deployment::count_by_user(pg_pool, &user.id)
-            .await
-            .map_err(PlanLimitError::Internal)?;
+    let deployment_count = if deployment_limit.is_some() {
+        Some(
+            db::deployment::count_by_user(pg_pool, &user.id)
+                .await
+                .map_err(PlanLimitError::Internal)?,
+        )
+    } else {
+        None
+    };
+    if let (Some(max), Some(used)) = (deployment_limit, deployment_count) {
         if used >= max {
             codes.push(DEPLOYMENT_LIMIT);
         }
@@ -123,9 +147,33 @@ pub async fn ensure_deployment_allowed(
 
     if codes.is_empty() {
         Ok(())
+    } else if !settings.plan_limits_enforce {
+        tracing::warn!(
+            user_id = %user.id,
+            limits = ?codes,
+            deployments_left = ?deployments_left,
+            deployment_count = ?deployment_count,
+            deployment_limit = ?deployment_limit,
+            "plan limit would be exceeded; deployment allowed in log-only mode"
+        );
+        Ok(())
     } else {
         Err(PlanLimitError::LimitExceeded { codes })
     }
+}
+
+/// Customer-facing deployment routes must have a user token so the plan check
+/// cannot silently be skipped when a service credential authenticates the
+/// request. Internal agent registration uses its separate trusted path.
+pub async fn ensure_customer_deployment_allowed(
+    pg_pool: &sqlx::PgPool,
+    settings: &Settings,
+    user: &models::User,
+) -> Result<(), PlanLimitError> {
+    if user.access_token.is_none() {
+        return Err(PlanLimitError::MissingUserToken);
+    }
+    ensure_deployment_allowed(pg_pool, settings, user).await
 }
 
 #[cfg(test)]
@@ -154,5 +202,71 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn customer_deployment_requires_a_user_token() {
+        let user = models::User {
+            id: "customer-user".to_string(),
+            first_name: String::new(),
+            last_name: String::new(),
+            email: "customer@example.com".to_string(),
+            role: "group_user".to_string(),
+            email_confirmed: true,
+            mfa_verified: true,
+            access_token: None,
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/nowhere")
+            .expect("lazy pool");
+        let result = ensure_customer_deployment_allowed(&pool, &Settings::default(), &user).await;
+        assert!(matches!(result, Err(PlanLimitError::MissingUserToken)));
+    }
+
+    #[tokio::test]
+    async fn user_service_outage_is_allowed_in_log_only_mode() {
+        let user = models::User {
+            id: "customer-user".to_string(),
+            first_name: String::new(),
+            last_name: String::new(),
+            email: "customer@example.com".to_string(),
+            role: "group_user".to_string(),
+            email_confirmed: true,
+            mfa_verified: true,
+            access_token: Some("test-token".to_string()),
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/nowhere")
+            .expect("lazy pool");
+        let mut settings = Settings::default();
+        settings.user_service_url = "http://127.0.0.1:1".to_string();
+        settings.plan_limits_enforce = false;
+        assert!(ensure_customer_deployment_allowed(&pool, &settings, &user)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn user_service_outage_is_refused_when_enforcement_is_on() {
+        let user = models::User {
+            id: "customer-user".to_string(),
+            first_name: String::new(),
+            last_name: String::new(),
+            email: "customer@example.com".to_string(),
+            role: "group_user".to_string(),
+            email_confirmed: true,
+            mfa_verified: true,
+            access_token: Some("test-token".to_string()),
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/nowhere")
+            .expect("lazy pool");
+        let mut settings = Settings::default();
+        settings.user_service_url = "http://127.0.0.1:1".to_string();
+        settings.plan_limits_enforce = true;
+        assert!(matches!(
+            ensure_customer_deployment_allowed(&pool, &settings, &user).await,
+            Err(PlanLimitError::PlanUnavailable(_))
+        ));
     }
 }

@@ -1739,7 +1739,7 @@ pub(crate) async fn deploy_project(
 
     // Plan numeric limits (plan-numeric-limits contract): refuse before any
     // deployment/server row is created.
-    services::ensure_deployment_allowed(pg_pool, settings, user)
+    services::ensure_customer_deployment_allowed(pg_pool, settings, user)
         .await
         .map_err(services::map_plan_limit_error)?;
 
@@ -2117,7 +2117,7 @@ pub async fn saved_item(
     // Plan numeric limits (plan-numeric-limits contract): refuse before any
     // deployment/server row is created (this path creates its own server
     // record and calls execute_deployment directly).
-    services::ensure_deployment_allowed(pg_pool.get_ref(), sets.get_ref(), user.as_ref())
+    services::ensure_customer_deployment_allowed(pg_pool.get_ref(), sets.get_ref(), user.as_ref())
         .await
         .map_err(services::map_plan_limit_error)?;
 

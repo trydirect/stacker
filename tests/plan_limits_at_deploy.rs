@@ -210,6 +210,10 @@ struct App {
 
 impl App {
     async fn spawn(fixture: PlanFixture) -> Option<App> {
+        Self::spawn_with_enforcement(fixture, true).await
+    }
+
+    async fn spawn_with_enforcement(fixture: PlanFixture, enforce: bool) -> Option<App> {
         let fixture = Arc::new(fixture);
 
         let auth = MockServer::start().await;
@@ -291,6 +295,7 @@ impl App {
         }
         configuration.auth_url = format!("{}/me", auth.uri());
         configuration.user_service_url = user_service.uri();
+        configuration.plan_limits_enforce = enforce;
         configuration.vault.address = vault.uri();
         configuration.vault.token = "test-vault-token".to_string();
         configuration.vault.api_prefix = "v1".to_string();
@@ -460,6 +465,36 @@ async fn free_plan_user_with_zero_deployments_left_is_refused_at_deploy() {
         0,
         "a refused deploy must leave no server row"
     );
+}
+
+/// Log-only rollout mode reports an exceeded plan limit but lets the deploy
+/// continue through its normal validation path.
+#[tokio::test]
+async fn zero_deployments_left_is_allowed_when_plan_limit_enforcement_is_off() {
+    let Some(app) = App::spawn_with_enforcement(exhausted_free_plan(), false).await else {
+        return;
+    };
+    let project_id = app.project().await;
+
+    let response = app
+        .client
+        .post(format!("{}/project/{}/deploy", app.address, project_id))
+        .bearer_auth(FREE_TOKEN)
+        .json(&json!({"cloud_id": 1, "server_type": "missing-type"}))
+        .send()
+        .await
+        .expect("deploy request");
+    let body = response.text().await.expect("response body");
+
+    assert!(
+        !body.contains("limit_exceeded"),
+        "log-only mode must not return a plan limit refusal, got: {body}"
+    );
+    assert!(
+        body.contains("server type") || body.contains("server_type") || body.contains("provider"),
+        "request must continue to later deploy validation, got: {body}"
+    );
+    assert_eq!(app.deployment_count().await, 0);
 }
 
 /// `deployments_left: 0` - and three `deploy_app` commands with fresh
@@ -800,6 +835,47 @@ async fn mcp_start_deployment_is_refused_with_zero_deployments_left() {
         0,
         "a refused start_deployment must leave no deployment row"
     );
+}
+
+/// A customer-facing MCP start must not skip the plan check when the
+/// authenticated user has no proxied user-service token.
+#[tokio::test]
+async fn mcp_start_deployment_without_user_token_is_refused() {
+    let Some(app) = App::spawn(unlimited_plan()).await else {
+        return;
+    };
+    let project_id = app.project().await;
+    let settings = stacker::configuration::Settings {
+        user_service_url: app.user_service_url.clone(),
+        plan_limits_enforce: true,
+        ..Default::default()
+    };
+    let context = stacker::mcp::ToolContext {
+        user: Arc::new(stacker::models::User {
+            id: FREE_ID.to_string(),
+            first_name: "Customer".to_string(),
+            last_name: "Without Token".to_string(),
+            email: FREE_EMAIL.to_string(),
+            role: "group_user".to_string(),
+            email_confirmed: true,
+            mfa_verified: true,
+            access_token: None,
+        }),
+        pg_pool: app.pool.clone(),
+        settings: actix_web::web::Data::new(settings),
+    };
+    let registry = stacker::mcp::ToolRegistry::new();
+    let handler = registry.get("start_deployment").expect("tool registered");
+
+    let result = handler
+        .execute(json!({ "project_id": project_id }), &context)
+        .await;
+    let err = result.expect_err("missing user token must stop this customer action");
+    assert!(
+        err.contains("user token required"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(app.deployment_count().await, 0);
 }
 
 /// The marketplace install entry points

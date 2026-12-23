@@ -305,7 +305,7 @@ pub async fn clone_server(
     // Plan numeric limits (plan-numeric-limits contract): refuse before any
     // project/deployment/server row is created (after the local admin/bake
     // checks above, which create nothing and must keep answering first).
-    if let Err(err) = crate::services::plan_limits::ensure_deployment_allowed(
+    if let Err(err) = crate::services::plan_limits::ensure_customer_deployment_allowed(
         pg_pool.get_ref(),
         settings.get_ref(),
         user.as_ref(),

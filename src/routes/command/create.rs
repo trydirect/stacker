@@ -143,7 +143,7 @@ pub async fn create_handler(
 
                         // Plan numeric limits (plan-numeric-limits contract):
                         // refuse before the project/deployment rows are minted.
-                        crate::services::plan_limits::ensure_deployment_allowed(
+                        crate::services::plan_limits::ensure_customer_deployment_allowed(
                             pg_pool.get_ref(),
                             settings.get_ref(),
                             user.as_ref(),
