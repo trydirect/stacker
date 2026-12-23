@@ -12,6 +12,7 @@ pub mod metrics_token;
 pub mod mq_manager;
 pub mod project;
 pub mod redact;
+pub mod registry_access;
 pub mod security_validator;
 pub mod ssh_client;
 pub mod vault;

@@ -67,7 +67,10 @@ async fn put_user_registry_auth(address: &str, username: &str) -> reqwest::Respo
         .put(format!("{address}/api/v1/registry-auth"))
         .header("Authorization", format!("Bearer {}", common::USER_A_TOKEN))
         .json(&json!({
-            "registry": "ghcr.io",
+            // A closed loopback port: the access probe cannot reach it, so
+            // the credential is stored with `access: "unreachable"` and the
+            // storage/fallback tests stay hermetic (no live registry).
+            "registry": "http://127.0.0.1:9",
             "username": username,
             "password": USER_PASSWORD,
         }))
@@ -111,6 +114,7 @@ async fn create_deploy_app_command(
 
 #[tokio::test]
 async fn test_registry_auth_round_trip_is_metadata_only() {
+    let _vault = common::lock_vault_mock().await;
     let Some(app) = app().await else {
         return;
     };
@@ -119,7 +123,7 @@ async fn test_registry_auth_round_trip_is_metadata_only() {
     assert_eq!(put.status().as_u16(), 200);
     let body: serde_json::Value = put.json().await.expect("put body");
     assert_eq!(body["item"]["username"], "registry-user");
-    assert_eq!(body["item"]["registry"], "ghcr.io");
+    assert_eq!(body["item"]["registry"], "http://127.0.0.1:9");
     assert!(
         !body.to_string().contains(USER_PASSWORD) && !body.to_string().contains("password"),
         "the response must be metadata only, got: {body}"
@@ -142,6 +146,7 @@ async fn test_registry_auth_round_trip_is_metadata_only() {
 
 #[tokio::test]
 async fn test_deploy_app_picks_up_the_user_registry_auth() {
+    let _vault = common::lock_vault_mock().await;
     let Some(app) = app().await else {
         return;
     };
@@ -159,6 +164,7 @@ async fn test_deploy_app_picks_up_the_user_registry_auth() {
 
 #[tokio::test]
 async fn test_deployment_registry_auth_overrides_the_user_one() {
+    let _vault = common::lock_vault_mock().await;
     let Some(app) = app().await else {
         return;
     };
@@ -176,6 +182,7 @@ async fn test_deployment_registry_auth_overrides_the_user_one() {
 
 #[tokio::test]
 async fn test_command_registry_auth_wins_over_the_stored_ones() {
+    let _vault = common::lock_vault_mock().await;
     let Some(app) = app().await else {
         return;
     };

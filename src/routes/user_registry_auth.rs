@@ -54,6 +54,21 @@ pub async fn upsert(
     };
 
     let vault = build_vault(settings.get_ref())?;
+
+    // Refuse a credential the registry explicitly rejects - the error must
+    // not wait for a deploy. An unreachable registry is kept and marked:
+    // a client's own registry may not be visible from the platform.
+    let access = crate::helpers::registry_access::check_registry_access(
+        &auth.registry,
+        &auth.username,
+        &auth.password,
+    )
+    .await;
+    if access == crate::helpers::registry_access::RegistryAccess::Failed {
+        return Err(JsonResponse::<()>::build()
+            .bad_request("registry access check failed: the registry rejected these credentials"));
+    }
+
     let stored = serde_json::to_string(&auth)
         .map_err(|error| JsonResponse::internal_server_error(error.to_string()))?;
     vault
@@ -61,7 +76,9 @@ pub async fn upsert(
         .await
         .map_err(|error| JsonResponse::internal_server_error(error.to_string()))?;
 
-    Ok(JsonResponse::build().set_item(metadata(&auth)).ok("OK"))
+    let mut response_item = metadata(&auth);
+    response_item["access"] = json!(access.as_str());
+    Ok(JsonResponse::build().set_item(response_item).ok("OK"))
 }
 
 #[tracing::instrument(name = "Get user registry auth", skip_all)]
