@@ -480,7 +480,11 @@ async fn zero_deployments_left_is_allowed_when_plan_limit_enforcement_is_off() {
         .client
         .post(format!("{}/project/{}/deploy", app.address, project_id))
         .bearer_auth(FREE_TOKEN)
-        .json(&json!({"cloud_id": 1, "server_type": "missing-type"}))
+        .json(&json!({
+            "stack": {},
+            "server": {"region": "fsn1", "server": "cx22", "os": "ubuntu-24.04"},
+            "cloud": {"provider": "htz"},
+        }))
         .send()
         .await
         .expect("deploy request");
@@ -803,6 +807,9 @@ async fn mcp_start_deployment_is_refused_with_zero_deployments_left() {
 
     let settings = stacker::configuration::Settings {
         user_service_url: app.user_service_url.clone(),
+        // The tool must see the same enforcement as the spawned app
+        // (App::spawn enforces; Settings::default() is log-only).
+        plan_limits_enforce: true,
         ..Default::default()
     };
     let context = stacker::mcp::ToolContext {
