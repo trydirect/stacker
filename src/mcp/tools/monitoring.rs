@@ -1195,6 +1195,17 @@ impl ToolHandler for GetDockerComposeYamlTool {
             .clone()
             .unwrap_or_else(|| "_compose".to_string());
 
+        // This tool serves compose and nothing else; service keys carry
+        // credentials and raw secret bodies.
+        if crate::project_app::is_secret_config_key(&app_name)
+            || (app_name.starts_with('_') && app_name != "_compose")
+        {
+            return Err(format!(
+                "config key '{}' is a service key and cannot be read",
+                app_name
+            ));
+        }
+
         match vault.fetch_app_config(&deployment_hash, &app_name).await {
             Ok(config) => {
                 let result = json!({
