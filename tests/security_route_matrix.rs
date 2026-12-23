@@ -335,6 +335,12 @@ const ROUTES: &[(&str, &str, Kind, &str)] = &[
         "internal service key; deployment owner checked",
     ),
     (
+        "POST",
+        "/api/internal/deploy-app",
+        Token,
+        "internal service key; deployment owner checked",
+    ),
+    (
         "GET",
         "/api/internal/build-release/{command_id}",
         Token,

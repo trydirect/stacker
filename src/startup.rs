@@ -354,6 +354,10 @@ pub async fn run(
                             .service(crate::routes::internal_build_release::state),
                     )
                     .service(
+                        web::scope("/internal/deploy-app")
+                            .service(crate::routes::internal_deploy::enqueue),
+                    )
+                    .service(
                         web::scope("/agreement")
                             .service(crate::routes::agreement::user_add_handler)
                             .service(crate::routes::agreement::get_by_name_handler)
