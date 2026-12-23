@@ -656,6 +656,7 @@ async fn maybe_deploy_installed_project(
         user_service,
         install_service,
         vault_client,
+        false,
     )
     .await?;
 

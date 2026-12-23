@@ -1734,14 +1734,21 @@ pub(crate) async fn deploy_project(
     user_service: &Arc<dyn UserServiceConnector>,
     install_service: &Arc<dyn InstallServiceConnector>,
     vault_client: &VaultClient,
+    trusted_webhook: bool,
 ) -> Result<(i32, i32)> {
     form.cloud.provider = form.cloud.provider.trim().to_string();
 
     // Plan numeric limits (plan-numeric-limits contract): refuse before any
     // deployment/server row is created.
-    services::ensure_customer_deployment_allowed(pg_pool, settings, user)
-        .await
-        .map_err(services::map_plan_limit_error)?;
+    if trusted_webhook {
+        services::ensure_webhook_deployment_allowed(pg_pool, settings, user)
+            .await
+            .map_err(services::map_plan_limit_error)?;
+    } else {
+        services::ensure_customer_deployment_allowed(pg_pool, settings, user)
+            .await
+            .map_err(services::map_plan_limit_error)?;
+    }
 
     if !form.validate().is_ok() {
         let errors = form.validate().unwrap_err().to_string();
@@ -2061,6 +2068,7 @@ pub async fn item(
         user_service.get_ref(),
         install_service.get_ref(),
         vault_client.get_ref(),
+        false,
     )
     .await?;
 

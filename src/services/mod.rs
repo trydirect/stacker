@@ -86,7 +86,10 @@ pub use payout_provider::{
     init_payout_provider, MockPayoutProvider, PayoutOnboardingCompletion, PayoutOnboardingLink,
     PayoutProvider, PayoutProviderError, PayoutWebhookUpdate, StripeConnectPayoutProvider,
 };
-pub use plan_limits::{ensure_customer_deployment_allowed, map_plan_limit_error, PlanLimitError};
+pub use plan_limits::{
+    ensure_customer_deployment_allowed, ensure_webhook_deployment_allowed, map_plan_limit_error,
+    PlanLimitError,
+};
 pub use project_app_service::{ProjectAppError, ProjectAppService, SyncSummary};
 pub use typed_error::{
     ApiTypedError, TypedErrorCode, TypedErrorEnvelope, TypedRemediationClass,
