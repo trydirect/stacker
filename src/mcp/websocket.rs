@@ -358,6 +358,30 @@ pub async fn mcp_websocket(
     settings: web::Data<Settings>,
     casbin_service: web::Data<CasbinService>,
 ) -> Result<HttpResponse, Error> {
+    // Cross-site WebSocket hijacking guard (CWE-1385): a browser sets `Origin`
+    // from the page and `Host` from this URL and can override neither, so a
+    // foreign web origin riding the caller's access_token cookie into an MCP
+    // session always presents an `Origin` that is not ours. A malformed value
+    // folds to "" and is refused below.
+    let origin = req
+        .headers()
+        .get("origin")
+        .map(|v| v.to_str().unwrap_or(""));
+    let host = req.headers().get("host").and_then(|v| v.to_str().ok());
+    if !crate::helpers::cors::ws_origin_allowed(
+        origin,
+        host,
+        req.connection_info().scheme(),
+        &crate::helpers::cors::ws_allowed_origins_from_env(),
+    ) {
+        tracing::warn!(
+            origin = ?origin,
+            host = ?host,
+            "Rejected MCP WebSocket handshake: origin not allowed"
+        );
+        return Ok(HttpResponse::Forbidden().finish());
+    }
+
     tracing::info!(
         "New MCP WebSocket connection request from user: {}",
         user.id

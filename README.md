@@ -449,6 +449,19 @@ comma-separated list (`https://example.com,https://app.example.com`) to send
 CORS headers only to those origins; other origins, including `null`, get none
 and the browser blocks their cross-origin reads. Same-origin and non-browser
 clients are not affected.
+
+### WebSocket (/mcp) origin policy
+
+The `/mcp` WebSocket handshake refuses any `Origin` that does not name the
+request host, closing cross-site WebSocket hijacking of the caller's session
+cookie (CWE-1385). An `http` origin only matches an `http` endpoint, so a
+cleartext page on the same host cannot ride the cookie into a TLS endpoint.
+Same-host UI connections and handshakes without an `Origin` (non-browser MCP
+clients: CLI, MCP SDKs) are unaffected. If the UI is served from another host
+than the endpoint, list its origins in `MCP_ALLOWED_ORIGINS`
+(comma-separated `https://host[:port]`, like `CORS_ALLOWED_ORIGINS`, which is
+honoured too). Refusals are logged with the offending `Origin` and `Host`.
+
 ### Health and metrics endpoints
 
 - `GET /health_check` - public; returns only `{"status": "healthy|degraded|unhealthy"}`
