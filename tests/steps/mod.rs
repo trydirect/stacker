@@ -21,6 +21,7 @@ pub mod notification;
 pub mod pipe;
 pub mod project;
 pub mod prometheus;
+pub mod registry_auth;
 pub mod resilience;
 pub mod service_keys;
 pub mod streaming;

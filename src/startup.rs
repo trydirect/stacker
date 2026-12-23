@@ -477,6 +477,11 @@ pub async fn run(
                             .service(routes::command::cancel_handler),
                     )
                     .service(
+                        web::scope("/v1/registry-auth")
+                            .service(routes::user_registry_auth::upsert)
+                            .service(routes::user_registry_auth::item),
+                    )
+                    .service(
                         web::scope("/v1/pipes")
                             .service(routes::pipe::create_template_handler)
                             .service(routes::pipe::create_instance_handler)

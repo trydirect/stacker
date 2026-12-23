@@ -471,6 +471,18 @@ const ROUTES: &[(&str, &str, Kind, &str)] = &[
         "",
     ),
     (
+        "PUT",
+        "/api/v1/registry-auth",
+        Own,
+        "the caller's own registry credential",
+    ),
+    (
+        "GET",
+        "/api/v1/registry-auth",
+        Own,
+        "the caller's own registry credential",
+    ),
+    (
         "GET",
         "/api/v1/agent/deployments/{deployment_hash}",
         Sweep,
