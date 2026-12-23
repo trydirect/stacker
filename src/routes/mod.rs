@@ -32,6 +32,7 @@ pub(crate) mod notification;
 pub use project::*;
 
 pub(crate) mod pipe;
+pub(crate) mod user_registry_auth;
 
 pub use agreement::*;
 pub use deployment::{

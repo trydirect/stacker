@@ -1,0 +1,88 @@
+//! User-level registry credentials: `PUT/GET /api/v1/registry-auth`.
+//!
+//! One credential per user, stored in Vault (`user_registry_auth_path`);
+//! values live only in Vault and are never returned - both endpoints answer
+//! metadata only (`registry`, `username`). `deploy_app` commands that carry
+//! no `registry_auth` of their own pick the credential up
+//! (`routes/command/create.rs`), unless the deployment overrides it with a
+//! stored `_registry_auth`.
+
+use actix_web::{get, put, web, Responder, Result};
+use serde_json::json;
+use std::sync::Arc;
+
+use crate::configuration::Settings;
+use crate::forms::status_panel::RegistryAuthCommandRequest;
+use crate::helpers::JsonResponse;
+use crate::models;
+use crate::services::VaultService;
+
+fn build_vault(settings: &Settings) -> std::result::Result<VaultService, actix_web::Error> {
+    VaultService::from_settings(&settings.vault)
+        .map_err(|error| JsonResponse::internal_server_error(error.to_string()))
+}
+
+/// Metadata only - the password stays in Vault.
+fn metadata(auth: &RegistryAuthCommandRequest) -> serde_json::Value {
+    json!({
+        "registry": auth.registry,
+        "username": auth.username,
+    })
+}
+
+#[tracing::instrument(name = "Upsert user registry auth", skip_all)]
+#[put("")]
+pub async fn upsert(
+    user: web::ReqData<Arc<models::User>>,
+    body: web::Json<RegistryAuthCommandRequest>,
+    settings: web::Data<Settings>,
+) -> Result<impl Responder> {
+    let username = body.username.trim().to_string();
+    let password = body.password.trim().to_string();
+    if username.is_empty() || password.is_empty() {
+        return Err(JsonResponse::<()>::build().bad_request("username and password are required"));
+    }
+    let registry = body.registry.trim();
+    let auth = RegistryAuthCommandRequest {
+        registry: if registry.is_empty() {
+            "docker.io".to_string()
+        } else {
+            registry.to_string()
+        },
+        username,
+        password,
+    };
+
+    let vault = build_vault(settings.get_ref())?;
+    let stored = serde_json::to_string(&auth)
+        .map_err(|error| JsonResponse::internal_server_error(error.to_string()))?;
+    vault
+        .store_secret_value(&vault.user_registry_auth_path(&user.id), &stored)
+        .await
+        .map_err(|error| JsonResponse::internal_server_error(error.to_string()))?;
+
+    Ok(JsonResponse::build().set_item(metadata(&auth)).ok("OK"))
+}
+
+#[tracing::instrument(name = "Get user registry auth", skip_all)]
+#[get("")]
+pub async fn item(
+    user: web::ReqData<Arc<models::User>>,
+    settings: web::Data<Settings>,
+) -> Result<impl Responder> {
+    let vault = build_vault(settings.get_ref())?;
+    match vault
+        .fetch_secret_value(&vault.user_registry_auth_path(&user.id))
+        .await
+    {
+        Ok(stored) => {
+            let auth: RegistryAuthCommandRequest = serde_json::from_str(&stored)
+                .map_err(|error| JsonResponse::internal_server_error(error.to_string()))?;
+            Ok(JsonResponse::build().set_item(metadata(&auth)).ok("OK"))
+        }
+        Err(crate::services::vault_service::VaultError::NotFound(_)) => {
+            Err(JsonResponse::not_found("Registry credentials not found"))
+        }
+        Err(error) => Err(JsonResponse::internal_server_error(error.to_string())),
+    }
+}

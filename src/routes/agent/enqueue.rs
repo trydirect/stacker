@@ -169,6 +169,7 @@ pub async fn enqueue_handler(
             &settings.vault,
             agent_pool.as_ref(),
             project_id,
+            &user.id,
         )
         .await
         .map_err(|error| {

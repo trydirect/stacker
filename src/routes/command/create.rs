@@ -292,6 +292,7 @@ pub async fn create_handler(
             &settings.vault,
             pg_pool.get_ref(),
             deployment_id,
+            &user.id,
         )
         .await
         .map_err(|error| {
@@ -417,6 +418,7 @@ pub(crate) async fn enrich_deploy_app_with_compose(
     vault_settings: &crate::configuration::VaultSettings,
     pg_pool: &PgPool,
     project_id: Option<i32>,
+    user_id: &str,
 ) -> Result<Option<serde_json::Value>, String> {
     let mut params = params.unwrap_or_else(|| json!({}));
 
@@ -464,10 +466,42 @@ pub(crate) async fn enrich_deploy_app_with_compose(
                 }
             },
             Err(crate::services::vault_service::VaultError::NotFound(_)) => {
-                tracing::debug!(
-                    deployment_hash = %deployment_hash,
-                    "No stored registry auth found for deploy_app enrichment"
-                );
+                // No deployment-level override: fall back to the user-level
+                // credential (`PUT /api/v1/registry-auth`).
+                match vault
+                    .fetch_secret_value(&vault.user_registry_auth_path(user_id))
+                    .await
+                {
+                    Ok(stored) => {
+                        match serde_json::from_str::<
+                            crate::forms::status_panel::RegistryAuthCommandRequest,
+                        >(&stored)
+                        {
+                            Ok(registry_auth) => {
+                                tracing::info!(
+                                    deployment_hash = %deployment_hash,
+                                    "Enriched deploy_app command with the user's registry auth"
+                                );
+                                if let Some(obj) = params.as_object_mut() {
+                                    obj.insert("registry_auth".to_string(), json!(registry_auth));
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    deployment_hash = %deployment_hash,
+                                    error = %error,
+                                    "Failed to parse the user's registry auth from Vault"
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            deployment_hash = %deployment_hash,
+                            "No stored registry auth found for deploy_app enrichment"
+                        );
+                    }
+                }
             }
             Err(error) => {
                 tracing::warn!(
