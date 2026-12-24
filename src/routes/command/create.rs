@@ -468,9 +468,13 @@ pub(crate) async fn enrich_deploy_app_with_compose(
                     }
                 }
                 Err(error) => {
+                    // serde_json's message quotes the offending value - the
+                    // credential. Log only the kind and position.
                     tracing::warn!(
                         deployment_hash = %deployment_hash,
-                        error = %error,
+                        category = ?error.classify(),
+                        line = error.line(),
+                        column = error.column(),
                         "Failed to parse stored registry auth from Vault"
                     );
                 }
@@ -497,9 +501,13 @@ pub(crate) async fn enrich_deploy_app_with_compose(
                                 }
                             }
                             Err(error) => {
+                                // The serde message would quote the stored
+                                // credential: log only the kind and position.
                                 tracing::warn!(
                                     deployment_hash = %deployment_hash,
-                                    error = %error,
+                                    category = ?error.classify(),
+                                    line = error.line(),
+                                    column = error.column(),
                                     "Failed to parse the user's registry auth from Vault"
                                 );
                             }
