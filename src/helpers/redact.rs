@@ -225,6 +225,46 @@ pub fn is_env_value_redaction_marker(value: &str) -> bool {
     value == "[REDACTED]" || value == "\"[REDACTED]\""
 }
 
+/// Whether a value arriving on a write path is a redaction placeholder rather
+/// than secret material: the restored-secret marker `[REDACTED]`
+/// ([`is_env_value_redaction_marker`]) or the JSON marker `***REDACTED***`
+/// ([`redact_sensitive_json_values`]). A placeholder round-trips an already
+/// stored secret and must never overwrite it with itself.
+pub fn is_redaction_marker(value: &str) -> bool {
+    is_env_value_redaction_marker(value) || value.trim() == "***REDACTED***"
+}
+
+/// Replace the Stack Builder's `dockerhub_password` values with the
+/// `[REDACTED]` restored-secret marker in place, at any depth. Nulls, empty
+/// strings, redaction markers and bare `${VAR}` references survive — only real
+/// secret material is evicted. Used on every path that persists a project
+/// form (`metadata` / `request_json`) and on `models::Project` serialization,
+/// so the password only ever lives in Vault.
+pub fn redact_dockerhub_password_values(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if key == "dockerhub_password" {
+                    if let Some(text) = val.as_str() {
+                        if !text.is_empty() && !is_redaction_marker(text) && !is_env_reference(text)
+                        {
+                            *val = serde_json::Value::String("[REDACTED]".to_string());
+                        }
+                    }
+                } else {
+                    redact_dockerhub_password_values(val);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_dockerhub_password_values(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Mask secret values in the `content` of every file of a `config_files`-shaped
 /// JSON array (`[{name, content, …}]`), in place. The app editor's save path
 /// mirrors `config_files` into `labels.config_files` (`src/routes/project/app.rs`),
@@ -956,9 +996,10 @@ pub fn strip_yaml_string_for_keys(
 #[cfg(test)]
 mod tests {
     use super::{
-        is_sensitive_env_key, redact_env_values_in_text, redact_secret_values,
-        redact_sensitive_json_values, redact_yaml_string, restore_env_map_values,
-        restore_env_values_in_text, strip_json_values_for_keys, strip_yaml_string_for_keys,
+        is_redaction_marker, is_sensitive_env_key, redact_dockerhub_password_values,
+        redact_env_values_in_text, redact_secret_values, redact_sensitive_json_values,
+        redact_yaml_string, restore_env_map_values, restore_env_values_in_text,
+        strip_json_values_for_keys, strip_yaml_string_for_keys,
     };
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -1772,5 +1813,61 @@ services:
             "{out}"
         );
         assert!(!out.contains("author-secret"), "{out}");
+    }
+
+    // dockerhub_password eviction (R6)
+
+    #[test]
+    fn redacts_dockerhub_password_everywhere_but_keeps_the_rest_of_the_form() {
+        let mut v = json!({
+            "custom": {
+                "web": [{
+                    "dockerhub_user": "builder-user",
+                    "dockerhub_image": "ghcr.io/owner/repo:tag",
+                    "dockerhub_password": "hunter2",
+                    "environment": [{"key": "KEEP_ME", "value": "visible"}]
+                }]
+            }
+        });
+        redact_dockerhub_password_values(&mut v);
+        assert_eq!(
+            v["custom"]["web"][0]["dockerhub_password"], "[REDACTED]",
+            "{v}"
+        );
+        assert_eq!(v["custom"]["web"][0]["dockerhub_user"], "builder-user");
+        assert_eq!(
+            v["custom"]["web"][0]["dockerhub_image"],
+            "ghcr.io/owner/repo:tag"
+        );
+        assert_eq!(
+            v["custom"]["web"][0]["environment"][0]["value"], "visible",
+            "only the password slot is evicted"
+        );
+    }
+
+    #[test]
+    fn keeps_empties_markers_and_env_references_behind_the_password_slot() {
+        let mut v = json!({
+            "a": { "dockerhub_password": "" },
+            "b": { "dockerhub_password": null },
+            "c": { "dockerhub_password": "[REDACTED]" },
+            "d": { "dockerhub_password": "***REDACTED***" },
+            "e": { "dockerhub_password": "${DOCKERHUB_PASSWORD}" }
+        });
+        redact_dockerhub_password_values(&mut v);
+        assert_eq!(v["a"]["dockerhub_password"], "");
+        assert_eq!(v["b"]["dockerhub_password"], serde_json::Value::Null);
+        assert_eq!(v["c"]["dockerhub_password"], "[REDACTED]");
+        assert_eq!(v["d"]["dockerhub_password"], "***REDACTED***");
+        assert_eq!(v["e"]["dockerhub_password"], "${DOCKERHUB_PASSWORD}");
+    }
+
+    #[test]
+    fn redaction_markers_cover_both_codebase_markers() {
+        assert!(is_redaction_marker("[REDACTED]"));
+        assert!(is_redaction_marker("\"[REDACTED]\""));
+        assert!(is_redaction_marker("***REDACTED***"));
+        assert!(!is_redaction_marker("hunter2"));
+        assert!(!is_redaction_marker(""));
     }
 }

@@ -147,7 +147,7 @@ pub fn sanitize_project_name(name: &str) -> String {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct Project {
     pub id: i32,         // id - is a unique identifier for the app project
     pub stack_id: Uuid,  // external project ID
@@ -167,6 +167,36 @@ pub struct Project {
     /// Read and set through db::project; kept out of API bodies.
     #[serde(skip)]
     pub members_server_access: bool,
+}
+
+/// The two free-form blobs carry user input; the `dockerhub_password` value
+/// must never leave the process (its value lives in Vault) - masked on every
+/// serialization, whichever route or writer produced the row.
+impl Serialize for Project {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut metadata = self.metadata.clone();
+        let mut request_json = self.request_json.clone();
+        crate::helpers::redact::redact_dockerhub_password_values(&mut metadata);
+        crate::helpers::redact::redact_dockerhub_password_values(&mut request_json);
+
+        let mut state = serializer.serialize_struct("Project", 13)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("stack_id", &self.stack_id)?;
+        state.serialize_field("user_id", &self.user_id)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("metadata", &metadata)?;
+        state.serialize_field("request_json", &request_json)?;
+        state.serialize_field("created_at", &self.created_at)?;
+        state.serialize_field("updated_at", &self.updated_at)?;
+        state.serialize_field("source_template_id", &self.source_template_id)?;
+        state.serialize_field("template_version", &self.template_version)?;
+        state.serialize_field("is_protected", &self.is_protected)?;
+        state.serialize_field("deletion_scheduled_at", &self.deletion_scheduled_at)?;
+        state.serialize_field("deletion_warning_sent_at", &self.deletion_warning_sent_at)?;
+        state.end()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]

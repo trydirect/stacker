@@ -89,6 +89,42 @@ impl DockerImage {
     pub async fn is_active(&self) -> Result<bool, String> {
         DockerHub::try_from(self)?.is_active().await
     }
+
+    /// The registry this image's credential belongs to.
+    ///
+    /// The authoritative reference is [`Display`] (`dockerhub_image` wins over
+    /// `dockerhub_user`/`dockerhub_name`); its first path component is the
+    /// registry host when it carries a dot, a port or is `localhost` and there
+    /// are more components — exactly the container reference grammar — so
+    /// `ghcr.io/owner/repo` belongs to `ghcr.io` while `trydirect/postgres`
+    /// belongs to `docker.io`. A loopback mirror maps to the
+    /// `http://host:port` endpoint form
+    /// [`crate::helpers::registry_access::registry_api_base`] accepts for
+    /// loopback mirrors and tests.
+    pub fn registry(&self) -> String {
+        let image = self.to_string();
+        let image = image.trim();
+        let image = image
+            .strip_prefix("https://")
+            .or_else(|| image.strip_prefix("http://"))
+            .unwrap_or(image);
+        let without_digest = image.split('@').next().unwrap_or(image);
+        let mut parts = without_digest.split('/');
+        let first = parts.next().unwrap_or("");
+        let names_a_host = parts.next().is_some()
+            && (first.contains('.') || first.contains(':') || first == "localhost");
+        if !names_a_host || first.is_empty() {
+            return "docker.io".to_string();
+        }
+        let loopback = first == "127.0.0.1"
+            || first.starts_with("127.0.0.1:")
+            || first == "localhost"
+            || first.starts_with("localhost:");
+        if loopback {
+            return format!("http://{first}");
+        }
+        first.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -296,5 +332,69 @@ mod tests {
         let img: DockerImage = serde_json::from_str(json).unwrap();
         assert_eq!(img.dockerhub_tag.as_deref(), Some("15-alpine"));
         assert_eq!(format!("{}", img), "postgres:15-alpine");
+    }
+
+    fn image_with(user: Option<&str>, name: Option<&str>, image: Option<&str>) -> DockerImage {
+        DockerImage {
+            dockerhub_user: user.map(str::to_string),
+            dockerhub_name: name.map(str::to_string),
+            dockerhub_image: image.map(str::to_string),
+            dockerhub_password: None,
+            dockerhub_tag: None,
+        }
+    }
+
+    #[test]
+    fn test_registry_defaults_to_docker_io_for_the_classic_builder_fields() {
+        assert_eq!(
+            image_with(Some("trydirect"), Some("postgres"), None).registry(),
+            "docker.io"
+        );
+        assert_eq!(
+            image_with(None, Some("postgres"), None).registry(),
+            "docker.io"
+        );
+        assert_eq!(
+            image_with(None, None, Some("mailu/admin:2024.06")).registry(),
+            "docker.io"
+        );
+    }
+
+    #[test]
+    fn test_registry_follows_the_image_reference_host() {
+        assert_eq!(
+            image_with(None, None, Some("ghcr.io/owner/repo:tag")).registry(),
+            "ghcr.io"
+        );
+        assert_eq!(
+            image_with(None, None, Some("myregistry.example:5000/team/app")).registry(),
+            "myregistry.example:5000"
+        );
+    }
+
+    #[test]
+    fn test_registry_maps_loopback_mirrors_to_plain_http_endpoints() {
+        assert_eq!(
+            image_with(None, None, Some("127.0.0.1:5000/team/app:1.0")).registry(),
+            "http://127.0.0.1:5000"
+        );
+        assert_eq!(
+            image_with(None, Some("app"), None).registry(),
+            "docker.io",
+            "a lone name is not a host"
+        );
+    }
+
+    #[test]
+    fn test_registry_ignores_tag_and_digest_noise() {
+        assert_eq!(
+            image_with(None, None, Some("nginx:1.27")).registry(),
+            "docker.io",
+            "the colon of a tag is not a host port"
+        );
+        assert_eq!(
+            image_with(None, None, Some("ghcr.io/owner/repo@sha256:abc")).registry(),
+            "ghcr.io"
+        );
     }
 }
