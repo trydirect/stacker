@@ -1,0 +1,74 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "plan-numeric-limits",
+  "description": "The plan's numeric deploy budget as the User Service reports it, and how Stacker consumes it at deploy time. Stacker's part of the contract; no User Service change is required.",
+  "_notes": [
+    "Source 1 - the ready counter: GET /oauth_server/api/me (and the auth /me, the same payload) carries user.deployments_left - the User Service's own deploy counter for the current period (limit minus used). A number >= 1 means budget is left; 0 (or less) means the plan's deploy budget is used up; null means the plan has no deployment counter (unlimited).",
+    "Source 2 - the limit value: GET /plans/info is the public plan catalog; every entry carries entitlements.deployment_limit for its plan code. null means unlimited. Stacker compares this limit against its own count of the user's deployment rows.",
+    "Stacker's consumption: SELECT COUNT(*) FROM deployment WHERE user_id = ? AND deleted = false - the same 'live rows' semantics as db::deployment::fetch_by_user.",
+    "A deploy that would create deployment/server rows is refused when deployments_left <= 0, or when the local count has reached entitlements.deployment_limit. The refusal message names the exceeded limit code(s): 'limit_exceeded: deployments_left', 'limit_exceeded: deployment_limit'.",
+    "Requests without a user token (agent/JWT/internal paths) cannot consult the plan; those skip the check with a warning. When the User Service cannot be consulted at all the deploy is refused with 503 plan_check_unavailable (fail closed).",
+    "OUT OF SCOPE - no data source exists today: 'apps per deployment' and 'storage' are advertised in an MCP tool description but appear nowhere in the plan payload (plan.includes is display copy: codes like deploys-20, provider-1, seats-5 - see the PLAN_DISPLAY_OVERRIDES wording), so Stacker cannot enforce them. TODO: enforce once the User Service reports them numerically.",
+    "plan.supported_stacks is not a limit: it maps a billing period to a plan id.",
+    "The plan counter is maintained by the User Service's own installation flow; Stacker does not increment it (a deploy only checks). Rollback adds a deployment row (it counts as consumption) but is not itself gated: it provisions no new resources."
+  ],
+  "version": "v1",
+  "me_payload": {
+    "_notes": "GET /oauth_server/api/me - the fields the contract reads. deployments_left is a JSON number or null; the surrounding object is the User Service's regular /me payload.",
+    "user": {
+      "email": "free@example.com",
+      "deployments_left": 0,
+      "plan": {
+        "code": "plan-free-periodically",
+        "name": "Free",
+        "active": true
+      }
+    }
+  },
+  "plans_info_payload": {
+    "_notes": "GET /plans/info - the plan catalog. Each period bucket (month, year, free) lists plan entries; the contract reads code and entitlements.deployment_limit only.",
+    "success": true,
+    "plans": {
+      "month": [],
+      "year": [],
+      "free": [
+        {
+          "code": "plan-free-periodically",
+          "name": "Free",
+          "entitlements": {
+            "stack_builder_access": true,
+            "ai_assistant_access": true,
+            "max_cloud_providers": 1,
+            "deployment_limit": 3
+          }
+        }
+      ]
+    }
+  },
+  "consumption": {
+    "deployments": {
+      "sql": "SELECT COUNT(*) FROM deployment WHERE user_id = $1 AND deleted = false",
+      "_notes": "Stacker's local rows for the user. Compared against entitlements.deployment_limit."
+    }
+  },
+  "enforcement": {
+    "deployments_left": {
+      "type": ["integer", "null"],
+      "refuse_when": "<= 0",
+      "null_means": "unlimited - the plan has no deployment counter"
+    },
+    "deployment_limit": {
+      "type": ["integer", "null"],
+      "refuse_when": "local deployment count >= deployment_limit",
+      "null_means": "unlimited"
+    },
+    "error_message": "limit_exceeded: <code>[, <code>]",
+    "unavailable": "503 plan_check_unavailable (fail closed)",
+    "no_user_token": "skip the check with a warning (agent/JWT/internal callers)"
+  },
+  "out_of_scope": {
+    "_notes": "Advertised somewhere but with no numeric data source in the plan payload; not enforced. TODO once the User Service reports them.",
+    "apps_per_deployment": null,
+    "storage": null
+  }
+}

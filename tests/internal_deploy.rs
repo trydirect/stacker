@@ -1,0 +1,263 @@
+//! Internal production deploy (`POST /api/internal/deploy-app`): queue a
+//! `deploy_app` for the user's production deployment with the image named
+//! by their registry credential and the release SHA (R4 of
+//! `previews/docs/PLAN-registry-credentials.md`). The credential itself
+//! never leaves the platform: the image name is composed here from the
+//! stored credential metadata, and `registry_auth` rides the command the
+//! same way it does for any `deploy_app`.
+
+mod common;
+
+use serde_json::json;
+use tokio::sync::OnceCell;
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const REGISTRY_PASSWORD: &str = "deploy-registry-marker";
+
+#[allow(dead_code)]
+static APP: OnceCell<common::TestAppWithVault> = OnceCell::const_new();
+
+async fn app() -> Option<&'static common::TestAppWithVault> {
+    let app = common::get_or_init_vault_app(&APP).await?;
+    static WIRING: OnceCell<()> = OnceCell::const_new();
+    WIRING
+        .get_or_init(|| async {
+            common::mount_vault_kv_mock(&app.vault_server).await;
+            std::env::set_var("VAULT_ADDRESS", app.vault_server.uri());
+            std::env::set_var("VAULT_TOKEN", "test-vault-token");
+            std::env::set_var("VAULT_CONFIG_PATH_PREFIX", "agent");
+        })
+        .await;
+    Some(app)
+}
+
+async fn insert_agent(pool: &sqlx::PgPool, deployment_hash: &str, status: &str) {
+    sqlx::query(
+        "INSERT INTO agents (deployment_hash, capabilities, status, last_heartbeat, created_at, updated_at)
+         VALUES ($1, '[]'::jsonb, $2, NOW(), NOW(), NOW())",
+    )
+    .bind(deployment_hash)
+    .bind(status)
+    .execute(pool)
+    .await
+    .expect("insert agent");
+}
+
+async fn seed_registry_credential(user_id: &str) {
+    let settings = {
+        let mut configuration =
+            stacker::configuration::get_configuration().expect("Failed to get configuration");
+        let app = APP.get().expect("app not spawned");
+        configuration.vault.address = app.vault_server.uri();
+        configuration.vault.token = "test-vault-token".to_string();
+        configuration.vault.api_prefix = "v1".to_string();
+        configuration.vault.agent_path_prefix = "agent".to_string();
+        configuration
+    };
+    let vault = stacker::services::VaultService::from_settings(&settings.vault).expect("vault");
+    vault
+        .store_secret_value(
+            &vault.user_registry_auth_path(user_id),
+            &json!({
+                "registry": "ghcr.io",
+                "username": "builder-user",
+                "password": REGISTRY_PASSWORD,
+            })
+            .to_string(),
+        )
+        .await
+        .expect("store registry credential");
+}
+
+async fn deployment(pool: &sqlx::PgPool, user: &str, hash: &str, agent_status: Option<&str>) {
+    let project = common::create_test_project(pool, user).await;
+    common::create_test_deployment(pool, user, project, hash).await;
+    if let Some(status) = agent_status {
+        insert_agent(pool, hash, status).await;
+    }
+}
+
+fn body(user: &str, hash: &str) -> serde_json::Value {
+    json!({
+        "user_id": user,
+        "deployment_hash": hash,
+        "app_code": "web",
+        "repo": "payments",
+        "sha": SHA,
+    })
+}
+
+async fn post(
+    address: &str,
+    body: &serde_json::Value,
+    key: Option<&str>,
+) -> (u16, serde_json::Value) {
+    let mut req = reqwest::Client::new()
+        .post(format!("{address}/api/internal/deploy-app"))
+        .json(body);
+    if let Some(key) = key {
+        req = req.header("x-internal-key", key);
+    }
+    let resp = req.send().await.expect("request");
+    let status = resp.status().as_u16();
+    (status, resp.json().await.unwrap_or(serde_json::Value::Null))
+}
+
+async fn command_count(pool: &sqlx::PgPool, hash: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE deployment_hash = $1")
+        .bind(hash)
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+fn key() -> Option<&'static str> {
+    Some(common::TEST_INTERNAL_KEY)
+}
+
+#[tokio::test]
+async fn without_the_internal_key_it_is_refused_and_nothing_is_queued() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    deployment(&app.db_pool, common::USER_A_ID, "dp-nokey", Some("online")).await;
+    for k in [None, Some("wrong-key")] {
+        let (status, _) = post(&app.address, &body(common::USER_A_ID, "dp-nokey"), k).await;
+        assert_eq!(status, 401, "{k:?}");
+    }
+    assert_eq!(command_count(&app.db_pool, "dp-nokey").await, 0);
+}
+
+#[tokio::test]
+async fn another_users_deployment_is_not_found_and_nothing_is_queued() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    deployment(&app.db_pool, "someone-else", "dp-foreign", Some("online")).await;
+    let (status, _) = post(&app.address, &body(common::USER_A_ID, "dp-foreign"), key()).await;
+    assert_eq!(status, 404);
+    assert_eq!(command_count(&app.db_pool, "dp-foreign").await, 0);
+}
+
+#[tokio::test]
+async fn an_offline_agent_is_a_conflict() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    deployment(
+        &app.db_pool,
+        common::USER_A_ID,
+        "dp-offline",
+        Some("offline"),
+    )
+    .await;
+    let (status, resp) = post(&app.address, &body(common::USER_A_ID, "dp-offline"), key()).await;
+    assert_eq!(status, 409, "{resp}");
+    assert_eq!(resp["error"], "agent_offline", "{resp}");
+    assert_eq!(command_count(&app.db_pool, "dp-offline").await, 0);
+}
+
+#[tokio::test]
+async fn without_a_registry_credential_the_deploy_is_refused() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    deployment(&app.db_pool, common::USER_A_ID, "dp-nocred", Some("online")).await;
+    let (status, resp) = post(&app.address, &body(common::USER_A_ID, "dp-nocred"), key()).await;
+    assert_eq!(status, 409, "{resp}");
+    assert!(
+        resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("registry"),
+        "{resp}"
+    );
+    assert_eq!(command_count(&app.db_pool, "dp-nocred").await, 0);
+}
+
+#[tokio::test]
+async fn the_deploy_carries_the_image_from_the_credential_and_the_release_sha() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    deployment(&app.db_pool, common::USER_A_ID, "dp-ok", Some("online")).await;
+    seed_registry_credential(common::USER_A_ID).await;
+
+    let (status, resp) = post(&app.address, &body(common::USER_A_ID, "dp-ok"), key()).await;
+    assert_eq!(status, 201, "{resp}");
+    assert!(!resp.to_string().contains(REGISTRY_PASSWORD), "{resp}");
+    let command_id = resp["command_id"].as_str().expect("command_id").to_string();
+
+    let (kind, created_by, params): (String, String, serde_json::Value) =
+        sqlx::query_as("SELECT type, created_by, parameters FROM commands WHERE command_id = $1")
+            .bind(&command_id)
+            .fetch_one(&app.db_pool)
+            .await
+            .expect("command row");
+    assert_eq!(
+        (kind.as_str(), created_by.as_str()),
+        ("deploy_app", common::USER_A_ID)
+    );
+    assert_eq!(params["app_code"], "web");
+    assert_eq!(
+        params["image"],
+        format!("ghcr.io/builder-user/payments:{SHA}"),
+        "{params}"
+    );
+    // registry_auth rides the command the same way as for any deploy_app -
+    // the agent logs in with it before pulling.
+    assert_eq!(
+        params["registry_auth"]["username"], "builder-user",
+        "{params}"
+    );
+    assert_eq!(
+        params["registry_auth"]["password"], REGISTRY_PASSWORD,
+        "{params}"
+    );
+
+    let queued: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM command_queue WHERE command_id = $1")
+            .bind(&command_id)
+            .fetch_one(&app.db_pool)
+            .await
+            .expect("queue");
+    assert_eq!(queued, 1);
+}
+
+#[tokio::test]
+async fn invalid_requests_are_refused_before_anything_is_queued() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    deployment(&app.db_pool, common::USER_A_ID, "dp-bad", Some("online")).await;
+    seed_registry_credential(common::USER_A_ID).await;
+
+    let cases: Vec<(serde_json::Value, &str)> = vec![
+        (json!("main"), "sha"),
+        (json!("0123456789ABCDEF0123456789ABCDEF01234567"), "sha"),
+        (json!("../etc"), "repo"),
+        (json!(""), "repo"),
+        (json!("../x"), "app_code"),
+        (json!(""), "user_id"),
+    ];
+    for (value, field) in cases {
+        let mut request = body(common::USER_A_ID, "dp-bad");
+        request[field] = value.clone();
+        let (status, resp) = post(&app.address, &request, key()).await;
+        assert_eq!(status, 400, "{field}={value}: {resp}");
+        assert!(!resp.to_string().contains(REGISTRY_PASSWORD), "{resp}");
+    }
+    assert_eq!(command_count(&app.db_pool, "dp-bad").await, 0);
+}

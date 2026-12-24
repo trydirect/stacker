@@ -40,6 +40,9 @@ pub struct Settings {
     /// the new gate. See migration `20260718130000`
     #[serde(default = "Settings::default_per_install_billing_enabled")]
     pub per_install_billing_enabled: bool,
+    /// When false, numeric plan limits are logged but do not stop deploys.
+    #[serde(default)]
+    pub plan_limits_enforce: bool,
 }
 
 impl std::fmt::Debug for Settings {
@@ -72,6 +75,7 @@ impl std::fmt::Debug for Settings {
             .field("deployment", &self.deployment)
             .field("marketplace_assets", &self.marketplace_assets)
             .field("payouts", &self.payouts)
+            .field("plan_limits_enforce", &self.plan_limits_enforce)
             .finish()
     }
 }
@@ -98,6 +102,7 @@ impl Default for Settings {
             marketplace_assets: MarketplaceAssetSettings::default(),
             payouts: PayoutSettings::default(),
             per_install_billing_enabled: Self::default_per_install_billing_enabled(),
+            plan_limits_enforce: false,
         }
     }
 }
@@ -703,12 +708,21 @@ fn settings_from(settings: config::Config) -> Result<Settings, config::ConfigErr
         config.per_install_billing_enabled = parse_bool_env(&enabled);
     }
 
+    if let Ok(enabled) = std::env::var("PLAN_LIMITS_ENFORCE") {
+        config.plan_limits_enforce = parse_bool_env(&enabled);
+    }
+
     Ok(config)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_limits_enforcement_defaults_to_log_only() {
+        assert!(!Settings::default().plan_limits_enforce);
+    }
 
     #[test]
     fn test_parse_bool_env_true_values() {

@@ -196,6 +196,26 @@ pub async fn fetch_by_user(
     })
 }
 
+/// Count the user's live deployment records: the plan-limit consumption
+/// (plan-numeric-limits contract), the same `deleted = false` semantics as
+/// [`fetch_by_user`].
+pub async fn count_by_user(pool: &PgPool, user_id: &str) -> Result<i64, String> {
+    let query_span = tracing::info_span!("Counting user deployments");
+    sqlx::query_scalar!(
+        r#"
+        SELECT COUNT(*) as "count!" FROM deployment WHERE user_id = $1 AND deleted = false
+        "#,
+        user_id
+    )
+    .fetch_one(pool)
+    .instrument(query_span)
+    .await
+    .map_err(|err| {
+        tracing::error!("Failed to count deployments: {:?}", err);
+        format!("Failed to count deployments: {}", err)
+    })
+}
+
 pub async fn fetch_by_user_and_project(
     pool: &PgPool,
     user_id: &str,

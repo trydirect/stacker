@@ -7,7 +7,6 @@ use crate::mcp;
 use crate::middleware;
 use crate::routes;
 use crate::services::InMemoryHandoffStore;
-use actix_cors::Cors;
 use actix_web::middleware::Compress;
 use actix_web::{dev::Server, error, http, web, App, HttpServer};
 use sqlx::{Pool, Postgres};
@@ -204,22 +203,14 @@ pub async fn run(
         }
     };
 
+    let cors_allowed_origins = crate::helpers::cors::allowed_origins_from_env();
+    if !cors_allowed_origins.is_empty() {
+        tracing::info!("CORS restricted to: {}", cors_allowed_origins.join(", "));
+    }
+
     let server = HttpServer::new(move || {
         App::new()
-            .wrap(
-                Cors::default()
-                    .allow_any_origin()
-                    .allow_any_method()
-                    .allowed_headers(vec![
-                        http::header::AUTHORIZATION,
-                        http::header::CONTENT_TYPE,
-                        http::header::ACCEPT,
-                        http::header::ORIGIN,
-                        http::header::HeaderName::from_static("x-requested-with"),
-                    ])
-                    .expose_any_header()
-                    .max_age(3600),
-            )
+            .wrap(crate::helpers::cors::cors(&cors_allowed_origins))
             .wrap(TracingLogger::default())
             .wrap(authorization.clone())
             .wrap(middleware::authentication::Manager::new())
@@ -358,6 +349,15 @@ pub async fn run(
                             .service(crate::routes::internal_projects::by_git_repo),
                     )
                     .service(
+                        web::scope("/internal/build-release")
+                            .service(crate::routes::internal_build_release::enqueue)
+                            .service(crate::routes::internal_build_release::state),
+                    )
+                    .service(
+                        web::scope("/internal/deploy-app")
+                            .service(crate::routes::internal_deploy::enqueue),
+                    )
+                    .service(
                         web::scope("/agreement")
                             .service(crate::routes::agreement::user_add_handler)
                             .service(crate::routes::agreement::get_by_name_handler)
@@ -479,6 +479,11 @@ pub async fn run(
                             .service(routes::command::list_handler)
                             .service(routes::command::get_handler)
                             .service(routes::command::cancel_handler),
+                    )
+                    .service(
+                        web::scope("/v1/registry-auth")
+                            .service(routes::user_registry_auth::upsert)
+                            .service(routes::user_registry_auth::item),
                     )
                     .service(
                         web::scope("/v1/pipes")

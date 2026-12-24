@@ -470,6 +470,28 @@ pub fn validate_listing_descriptions(
         .map_or(Ok(()), Err)
 }
 
+/// `short_description` is plain text: storefronts print it as-is, so markup
+/// in it is never intended and can become live HTML. Refuses HTML tag syntax -
+/// `<` followed by a letter, `/`, `!` or `?`, which is what starts a tag,
+/// end tag, comment or declaration in an HTML parser. A `<` used as text
+/// (`< 5 min`, `a <-> b`) is accepted.
+pub fn validate_plain_text_short_description(
+    short_description: Option<&str>,
+) -> Result<(), DescriptionRuleViolation> {
+    let has_markup = short_description.is_some_and(|text| {
+        text.as_bytes().windows(2).any(|pair| {
+            pair[0] == b'<' && (pair[1].is_ascii_alphabetic() || b"/!?".contains(&pair[1]))
+        })
+    });
+    if has_markup {
+        return Err(DescriptionRuleViolation {
+            field: "short_description",
+            message: "short_description must be plain text: HTML tags are not allowed".to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_description(
     field: &'static str,
     value: Option<&str>,
@@ -692,5 +714,38 @@ mod tests {
         assert_eq!(2, violations.len());
         assert_eq!("short_description", violations[0].field);
         assert_eq!("long_description", violations[1].field);
+    }
+
+    #[test]
+    fn short_description_rejects_html_tags() {
+        for value in [
+            "<img src=x onerror=alert(1)>",
+            "Nice app <script>alert(1)</script>",
+            "closing </p> tag",
+            "comment <!-- x -->",
+            "declaration <?xml?>",
+            "<B>bold</B>",
+        ] {
+            let violation = super::validate_plain_text_short_description(Some(value))
+                .expect_err(&format!("markup accepted: {value}"));
+            assert_eq!("short_description", violation.field);
+        }
+    }
+
+    #[test]
+    fn short_description_accepts_plain_text() {
+        for value in [
+            "A self-hosted wiki with full-text search",
+            "Deploys in < 5 minutes",
+            "Sync Redis <-> Postgres",
+            "a<1 and b>2 & c",
+            "",
+        ] {
+            assert_eq!(
+                Ok(()),
+                super::validate_plain_text_short_description(Some(value))
+            );
+        }
+        assert_eq!(Ok(()), super::validate_plain_text_short_description(None));
     }
 }
