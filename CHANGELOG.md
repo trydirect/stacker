@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [0.3.13] — 2026-12-18
+## [0.3.13] — 2026-12-24
 
 ### Security - secret values no longer leave through read surfaces (#473, #475)
 
@@ -65,6 +65,82 @@ All notable changes to this project will be documented in this file.
   exists. Several matches return the candidates and never create one.
 - Only projects the user owns are considered. The route fails closed when
   the internal key is not configured.
+
+### Upgrade notes - new environment variables and migrations
+
+- All new variables are optional; unset keeps the previous behaviour.
+  - `METRICS_TOKEN` (#478): when set, `/metrics` and `/health_check/metrics`
+    require `Authorization: Bearer <token>`. Give the scraper the token
+    first, then set the variable.
+  - `CORS_ALLOWED_ORIGINS` (#481): comma-separated `scheme://host[:port]`.
+    When set, only the listed origins get CORS headers.
+  - `PLAN_LIMITS_ENFORCE` (#490, #495): default `false` (log-only).
+- Migrations (Casbin rules only): `20261222140000_casbin_internal_build_release`,
+  `20261223093658_casbin_user_registry_auth`,
+  `20261223121919_casbin_internal_deploy_app`.
+
+### Security - pentest follow-ups (#478, #479, #480, #481, #486, #488, #497)
+
+- `/metrics` and `/health_check/metrics` can require a bearer token
+  (`METRICS_TOKEN`, constant-time compare) (#478).
+- Template authors can no longer set `required_plan_name` on create, update
+  or resubmit; the field is ignored there and only admins set it (#479).
+- Template `short_description` must be plain text: a value with HTML tag
+  syntax is refused with `400`, never rewritten. Stored rows are not
+  changed (#480).
+- Optional CORS origin allowlist (`CORS_ALLOWED_ORIGINS`) (#481).
+- MCP `get_vault_config` and `get_docker_compose_yaml` refuse service keys
+  (`_registry_auth`, `*_env`, `*_configs`, any `_`-prefixed key) before any
+  lookup, so registry passwords and rendered env bodies no longer reach the
+  tool output (#486).
+- The MCP WebSocket handshake refuses a foreign `Origin` with `403` before
+  the upgrade (cross-site WebSocket hijacking) (#488).
+- MCP `tools/list` shows only the tools the caller's role may call (#497).
+
+### Added - plan limits at deploy, log-only by default (#490, #495, #496)
+
+- Deploy paths evaluate the user's plan limits: project deploy, saved
+  deploy, command auto-create, clone, marketplace install and MCP
+  `start_deployment`. These customer paths now require a user token.
+- `PLAN_LIMITS_ENFORCE=false` (default): an exceeded limit or an unavailable
+  user service is logged and the deploy continues. `true`: an exceeded limit
+  returns `403`, an unavailable user service `503`.
+- Verified GitHub webhook redeploys have their own entry point: allowed and
+  logged in log-only mode, refused when enforcement is on (#495).
+- Known limit: the limit check and the deployment insert are not atomic; two
+  concurrent deploys at the last free slot can both pass.
+
+### Added - user registry credentials (#487, #491, #499, #500)
+
+- `PUT/GET /api/v1/registry-auth`: one registry credential per user, stored
+  in Vault only. Both answer metadata (`registry`, `username`), never the
+  password (#487).
+- `deploy_app` uses it as a fallback: the command's own `registry_auth`,
+  then the deployment's stored credential, then the user's (#487).
+- Saving probes the registry the way a pull authenticates: a credential the
+  registry rejects is refused and stored nowhere, an unreachable registry is
+  stored and marked `access: unreachable` (#491).
+- The Stack Builder Docker Hub fields of an image feed the same credential;
+  the registry is derived from the image reference (`docker.io`, `ghcr.io`,
+  ...). `dockerhub_password` is no longer stored in project metadata, and
+  the project read API masks it, also in rows written earlier (#499).
+- Internal errors on these paths answer a generic `500`; the detail goes to
+  the server log only (#500).
+
+### Added - internal endpoints for production releases (#483, #484, #485, #498)
+
+- `POST /api/internal/build-release` and
+  `GET /api/internal/build-release/{command_id}?user_id=` (service key):
+  queue the agent's `build_release` command on a user's deployment and read
+  its state. The request is validated before anything is stored; users
+  cannot queue `build_release` through the public enqueue route; the
+  repository token is removed from the stored command once the agent
+  reports (#483).
+- The build env carries the service secrets of every enabled app of the
+  project; server-scoped secrets are never used (#484, #485).
+- `POST /api/internal/deploy-app` (service key): queues `deploy_app` on the
+  owner's production deployment with the image named by the user's registry
+  credential and the release SHA (#498).
 
 ### Tests
 
