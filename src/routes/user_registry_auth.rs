@@ -15,7 +15,7 @@ use crate::configuration::Settings;
 use crate::forms::status_panel::RegistryAuthCommandRequest;
 use crate::helpers::JsonResponse;
 use crate::models;
-use crate::services::VaultService;
+use crate::services::{registry_auth, VaultService};
 
 fn build_vault(settings: &Settings) -> std::result::Result<VaultService, actix_web::Error> {
     VaultService::from_settings(&settings.vault)
@@ -43,41 +43,18 @@ pub async fn upsert(
         return Err(JsonResponse::<()>::build().bad_request("username and password are required"));
     }
     let registry = body.registry.trim();
-    let auth = RegistryAuthCommandRequest {
-        registry: if registry.is_empty() {
-            "docker.io".to_string()
-        } else {
-            registry.to_string()
-        },
-        username,
-        password,
-    };
 
     let vault = build_vault(settings.get_ref())?;
 
-    // Refuse a credential the registry explicitly rejects - the error must
-    // not wait for a deploy. An unreachable registry is kept and marked:
-    // a client's own registry may not be visible from the platform.
-    let access = crate::helpers::registry_access::check_registry_access(
-        &auth.registry,
-        &auth.username,
-        &auth.password,
-    )
-    .await;
-    if access == crate::helpers::registry_access::RegistryAccess::Failed {
-        return Err(JsonResponse::<()>::build()
-            .bad_request("registry access check failed: the registry rejected these credentials"));
-    }
+    // Probe + store share the path with the Stack Builder's dockerhub_*
+    // fields (`services::registry_auth`): a rejected credential is refused,
+    // an unreachable registry is kept and marked, values live only in Vault.
+    let stored =
+        registry_auth::store_user_credential(&vault, &user.id, registry, &username, &password)
+            .await?;
 
-    let stored = serde_json::to_string(&auth)
-        .map_err(|error| JsonResponse::internal_server_error(error.to_string()))?;
-    vault
-        .store_secret_value(&vault.user_registry_auth_path(&user.id), &stored)
-        .await
-        .map_err(|error| JsonResponse::internal_server_error(error.to_string()))?;
-
-    let mut response_item = metadata(&auth);
-    response_item["access"] = json!(access.as_str());
+    let mut response_item = metadata(&stored.auth);
+    response_item["access"] = json!(stored.access.as_str());
     Ok(JsonResponse::build().set_item(response_item).ok("OK"))
 }
 
