@@ -18,6 +18,12 @@ use crate::helpers::registry_access::{check_registry_access, RegistryAccess};
 use crate::helpers::JsonResponse;
 use crate::services::vault_service::{VaultError, VaultService};
 
+/// The 500 message for a credential that could not be stored. Generic on
+/// purpose: Vault error text can carry Vault paths, addresses and upstream
+/// response bodies, so the detail is logged at the failure site (never the
+/// credential) and only this text reaches the client.
+pub const SAVE_FAILED: &str = "registry credentials could not be saved";
+
 /// Where a credential write failed. Carries no secret material.
 #[derive(Debug)]
 pub enum StoreCredentialError {
@@ -26,7 +32,9 @@ pub enum StoreCredentialError {
     Invalid(String),
     /// The registry answered and rejected the credential.
     Rejected,
-    /// Vault could not hold the credential.
+    /// Vault could not hold the credential. The detail is for the server
+    /// log only (logged where the error arises); the client gets
+    /// [`SAVE_FAILED`].
     Vault(String),
 }
 
@@ -39,7 +47,7 @@ impl From<StoreCredentialError> for ActixError {
             StoreCredentialError::Rejected => JsonResponse::<()>::build().bad_request(
                 "registry access check failed: the registry rejected these credentials",
             ),
-            StoreCredentialError::Vault(message) => JsonResponse::internal_server_error(message),
+            StoreCredentialError::Vault(_) => JsonResponse::internal_server_error(SAVE_FAILED),
         }
     }
 }
@@ -84,12 +92,20 @@ pub async fn store_user_credential(
         return Err(StoreCredentialError::Rejected);
     }
 
-    let stored = serde_json::to_string(&auth)
-        .map_err(|error| StoreCredentialError::Vault(error.to_string()))?;
+    let stored = serde_json::to_string(&auth).map_err(|error| {
+        tracing::error!(
+            category = ?error.classify(),
+            "registry-auth: credential serialization failed"
+        );
+        StoreCredentialError::Vault("credential serialization failed".to_string())
+    })?;
     vault
         .store_secret_value(&vault.user_registry_auth_path(user_id), &stored)
         .await
-        .map_err(|error| StoreCredentialError::Vault(error.to_string()))?;
+        .map_err(|error| {
+            tracing::error!(error = %error, "registry-auth: vault store failed");
+            StoreCredentialError::Vault(error.to_string())
+        })?;
 
     Ok(StoredCredential { auth, access })
 }
@@ -182,8 +198,10 @@ pub async fn feed_dockerhub_credentials(
     if credentials.is_empty() {
         return Ok(());
     }
-    let vault = VaultService::from_settings(&settings.vault)
-        .map_err(|error| StoreCredentialError::Vault(error.to_string()))?;
+    let vault = VaultService::from_settings(&settings.vault).map_err(|error| {
+        tracing::error!(error = %error, "registry-auth: vault init failed");
+        StoreCredentialError::Vault(error.to_string())
+    })?;
     for credential in credentials {
         let stored = store_user_credential(
             &vault,
@@ -251,10 +269,7 @@ pub async fn restore_marker_credentials(
 
 /// Restore one image's password behind its placeholder; returns whether the
 /// stored credential matched the image's registry and username.
-fn restore_marker_credential(
-    stored: &RegistryAuthCommandRequest,
-    image: &mut DockerImage,
-) -> bool {
+fn restore_marker_credential(stored: &RegistryAuthCommandRequest, image: &mut DockerImage) -> bool {
     let is_marker = image
         .dockerhub_password
         .as_deref()
