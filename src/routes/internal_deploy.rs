@@ -151,7 +151,14 @@ pub async fn enqueue(
         Ok(stored) => match serde_json::from_str::<RegistryAuthCommandRequest>(&stored) {
             Ok(auth) => auth,
             Err(err) => {
-                tracing::error!(error = %err, "deploy-app: registry credential unparsable");
+                // The serde message would quote the stored credential: log
+                // only the kind and position of the failure.
+                tracing::error!(
+                    category = ?err.classify(),
+                    line = err.line(),
+                    column = err.column(),
+                    "deploy-app: registry credential unparsable"
+                );
                 return Ok(HttpResponse::InternalServerError()
                     .json(json!({ "error": "the registry credential could not be read" })));
             }
