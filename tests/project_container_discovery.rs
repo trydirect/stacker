@@ -17,11 +17,10 @@ async fn app() -> &'static common::TwoUserTestApp {
 }
 
 #[tokio::test]
-#[ignore = "temporarily disabled: suggested_code assertion mismatch (api vs device-api), unrelated pre-existing bug, tracked separately"]
 async fn discovery_prefers_active_agent_hash_over_latest_deployment_row() {
-    let Some(app) = common::spawn_app_two_users().await else {
-        return;
-    };
+    let app = common::spawn_app_two_users()
+        .await
+        .expect("database not available: this test needs the test Postgres");
 
     let project_id = common::create_test_project(&app.db_pool, common::USER_A_ID).await;
 
@@ -54,7 +53,14 @@ async fn discovery_prefers_active_agent_hash_over_latest_deployment_row() {
             {
                 "name": "project-device-api-1",
                 "image": "optimum/syncopia-device-api",
-                "status": "running"
+                "status": "running",
+                // A Compose name alone (`project-device-api-1`) does not carry
+                // the app code — the name heuristic yields `api` by design.
+                // Stacker-deployed containers carry the code in this label,
+                // which discovery reads first.
+                "labels": {
+                    "my.stacker.service": "device-api"
+                }
             }
         ]
     }));

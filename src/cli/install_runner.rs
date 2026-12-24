@@ -4637,18 +4637,48 @@ services:
         assert_eq!(ports, vec!["8100", "8101", "8102", "7130"]);
     }
 
+    /// First port of `len` consecutive ports that are free right now on
+    /// 0.0.0.0, searched below the Linux ephemeral range (32768-60999) so the
+    /// kernel does not hand them out to outgoing connections meanwhile.
+    /// Panics when no such range exists: a test must not pass on a skipped
+    /// precondition.
+    fn free_contiguous_port_range_below_ephemeral(len: u16) -> u16 {
+        const LOW: u16 = 20000;
+        const HIGH: u16 = 32768;
+        // Start at a per-process offset so parallel test processes using
+        // this helper do not all probe the same ports first.
+        let span = (HIGH - LOW) / len;
+        let start_slot = (std::process::id() % u32::from(span)) as u16;
+        for i in 0..span {
+            let first = LOW + ((start_slot + i) % span) * len;
+            let all_free = (first..first + len)
+                .all(|port| std::net::TcpListener::bind(("0.0.0.0", port)).is_ok());
+            if all_free {
+                return first;
+            }
+        }
+        panic!("no {len} consecutive free TCP ports in {LOW}..{HIGH} on this host");
+    }
+
     #[test]
     fn test_check_local_host_port_conflicts_range_spec_no_false_positive() {
         use std::io::Write;
         // A range spec on FREE ports must not be reported as a conflict —
         // this is the exact druid repro (BUGS.md §5).
+        //
+        // The range is probed at test time and taken below 32768: a fixed high
+        // range (59110-59115) sits inside the Linux ephemeral port range
+        // (32768-60999), where any outgoing connection on the machine can
+        // hold one of the ports, and that is then — correctly — reported.
+        let first = free_contiguous_port_range_below_ephemeral(6);
+        let last = first + 5;
         let mut tmp = tempfile::NamedTempFile::new().unwrap();
         write!(
             tmp,
-            "services:\n  web:\n    image: nginx\n    ports:\n      - \"59110-59115:8100-8105\"\n"
+            "services:\n  web:\n    image: nginx\n    ports:\n      - \"{first}-{last}:8100-8105\"\n"
         )
         .unwrap();
-        // None of 59110..59115 is bound by this test; MockExecutor returns
+        // None of first..=last is bound by this test; MockExecutor returns
         // empty `docker compose ps` output (no own containers).
         let executor = MockExecutor::success_with_stdout("");
         let conflicts = check_local_host_port_conflicts(tmp.path(), "myproject", &executor);
