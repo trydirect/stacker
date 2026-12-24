@@ -31,6 +31,7 @@ pub mod project_app_service;
 pub mod project_cleanup_notifier;
 mod rating;
 pub mod redeploy;
+pub mod registry_auth;
 pub mod resilience_engine;
 pub mod sandbox;
 pub mod sandbox_lifecycle;

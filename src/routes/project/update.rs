@@ -1,9 +1,12 @@
+use crate::configuration::Settings;
 use crate::db;
 use crate::forms::project::{DockerImageReadResult, ProjectForm};
+use crate::helpers::redact::redact_dockerhub_password_values;
 use crate::helpers::JsonResponse;
 use crate::models;
 use crate::project_app;
 use crate::routes::project::access::{self, Need};
+use crate::services;
 use actix_web::{put, web, Responder, Result};
 use serde_json::Value;
 use serde_valid::Validate;
@@ -17,6 +20,7 @@ pub async fn item(
     web::Json(request_json): web::Json<serde_json::Value>,
     user: web::ReqData<Arc<models::User>>,
     pg_pool: web::Data<PgPool>,
+    settings: web::Data<Settings>,
 ) -> Result<impl Responder> {
     let id = path.0;
     let mut project = db::project::fetch(pg_pool.get_ref(), id)
@@ -46,7 +50,17 @@ pub async fn item(
 
     let project_name = form.custom.custom_stack_code.clone();
 
-    match form.is_readable_docker_image().await {
+    // R6: a `[REDACTED]` placeholder is not a password - the stored user
+    // registry credential goes back behind it for the image check only.
+    let mut form_for_check = form.clone();
+    services::registry_auth::restore_marker_credentials(
+        settings.get_ref(),
+        &user.id,
+        &mut form_for_check,
+    )
+    .await;
+
+    match form_for_check.is_readable_docker_image().await {
         Ok(result) => {
             if false == result.readable {
                 return Err(JsonResponse::<DockerImageReadResult>::build()
@@ -59,9 +73,17 @@ pub async fn item(
         }
     }
 
-    let metadata: Value = serde_json::to_value::<ProjectForm>(form.clone())
+    // R6: the same fields feed the user-level registry credential (R2); a
+    // credential the registry rejects refuses the save.
+    services::registry_auth::feed_dockerhub_credentials(settings.get_ref(), &user.id, &form)
+        .await?;
+
+    let mut metadata: Value = serde_json::to_value::<ProjectForm>(form.clone())
         .or(serde_json::to_value::<ProjectForm>(ProjectForm::default()))
         .unwrap();
+    let mut request_json = request_json;
+    redact_dockerhub_password_values(&mut metadata);
+    redact_dockerhub_password_values(&mut request_json);
 
     project.name = project_name;
     project.metadata = metadata;
