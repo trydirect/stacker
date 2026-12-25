@@ -479,6 +479,18 @@ pub async fn cancel(pool: &PgPool, command_id: &str) -> Result<Command, String> 
     .execute(&mut *tx)
     .await;
 
+    // A cancelled command never runs: its secrets have no further use.
+    let deployment_hash = sqlx::query_scalar!(
+        "SELECT deployment_hash FROM commands WHERE command_id = $1",
+        command_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|err| format!("Failed to cancel command: {}", err))?;
+    if let Some(deployment_hash) = deployment_hash {
+        scrub_secret_parameters(&mut *tx, command_id, &deployment_hash).await?;
+    }
+
     // Update status to cancelled
     let command = sqlx::query_as!(
         Command,
@@ -508,9 +520,95 @@ pub async fn cancel(pool: &PgPool, command_id: &str) -> Result<Command, String> 
     Ok(command)
 }
 
-/// Remove the repository token from a finished `build_release` command: it
-/// is only needed until the agent ran the build, and must not stay in the
-/// command record after that. Other command types are left alone.
+/// Parameter keys that carry secrets the agent needs only to run the command:
+/// a repository token (`build_release`), the deployment's runtime env
+/// (`build_release`, `deploy_app`) and a registry credential (`deploy_app`).
+/// None of them may stay in the stored command once it reached a final state.
+pub const SECRET_PARAMETER_KEYS: [&str; 3] = ["git_token", "env_vars", "registry_auth"];
+
+/// Remove [`SECRET_PARAMETER_KEYS`] from the stored parameters of one command
+/// of `deployment_hash`. Called on every transition to a final state: the
+/// agent's report (whatever its outcome), a cancel, and the stale-command
+/// sweep. Idempotent; the rest of the record stays. Takes a pool or a
+/// transaction.
+#[tracing::instrument(name = "Scrub command secret parameters", skip(executor))]
+pub async fn scrub_secret_parameters<'e, E>(
+    executor: E,
+    command_id: &str,
+    deployment_hash: &str,
+) -> Result<(), String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query!(
+        r#"
+        UPDATE commands
+        SET parameters = parameters - $3::text[]
+        WHERE command_id = $1 AND deployment_hash = $2 AND parameters ?| $3::text[]
+        "#,
+        command_id,
+        deployment_hash,
+        &SECRET_PARAMETER_KEYS.map(String::from)[..],
+    )
+    .execute(executor)
+    .await
+    .map(|_| ())
+    .map_err(|err| format!("Failed to scrub command secret parameters: {}", err))
+}
+
+/// Fail `build_release` and `deploy_app` commands that stayed `queued` or
+/// `sent` for longer than `stale_after_minutes` (the agent went away, or never
+/// picked them up) and scrub their secrets. Returns the failed command ids.
+#[tracing::instrument(name = "Expire stale release commands", skip(pool))]
+pub async fn expire_stale_release_commands(
+    pool: &PgPool,
+    stale_after_minutes: i32,
+) -> Result<Vec<String>, String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|err| format!("Failed to start transaction: {}", err))?;
+
+    let expired = sqlx::query!(
+        r#"
+        UPDATE commands
+        SET status = 'failed',
+            error = jsonb_build_object(
+                'message', 'expired: no result from the agent in time',
+                'previous_status', status
+            ),
+            updated_at = NOW()
+        WHERE type IN ('build_release', 'deploy_app')
+          AND status IN ('queued', 'sent')
+          AND updated_at < NOW() - make_interval(mins => $1)
+        RETURNING command_id, deployment_hash
+        "#,
+        stale_after_minutes,
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|err| format!("Failed to expire stale commands: {}", err))?;
+
+    for row in &expired {
+        sqlx::query!(
+            "DELETE FROM command_queue WHERE command_id = $1",
+            row.command_id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| format!("Failed to dequeue expired command: {}", err))?;
+        scrub_secret_parameters(&mut *tx, &row.command_id, &row.deployment_hash).await?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|err| format!("Failed to commit transaction: {}", err))?;
+    Ok(expired.into_iter().map(|row| row.command_id).collect())
+}
+
+/// Remove the repository token from a finished `build_release` command.
+/// Superseded by [`scrub_secret_parameters`], which every final state calls
+/// and which also removes the runtime env and registry credential.
 #[tracing::instrument(name = "Scrub build_release token", skip(pool))]
 pub async fn scrub_finished_build_release_token(
     pool: &PgPool,

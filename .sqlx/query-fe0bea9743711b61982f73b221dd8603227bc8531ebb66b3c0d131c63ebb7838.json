@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE commands\n        SET status = 'failed',\n            error = jsonb_build_object(\n                'message', 'expired: no result from the agent in time',\n                'previous_status', status\n            ),\n            updated_at = NOW()\n        WHERE type IN ('build_release', 'deploy_app')\n          AND status IN ('queued', 'sent')\n          AND updated_at < NOW() - make_interval(mins => $1)\n        RETURNING command_id, deployment_hash\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "command_id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "deployment_hash",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "fe0bea9743711b61982f73b221dd8603227bc8531ebb66b3c0d131c63ebb7838"
+}

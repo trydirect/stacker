@@ -95,6 +95,19 @@ pub async fn report_handler(
     // Update agent heartbeat
     let _ = db::agent::update_heartbeat(agent_pool.as_ref(), agent.id, "online").await;
 
+    // A report is the agent's last word on a command: whatever happens to the
+    // report below (accepted, or refused as invalid), the command's secrets
+    // are no longer needed. Scoped to the agent's own deployment.
+    if let Err(err) = db::command::scrub_secret_parameters(
+        agent_pool.get_ref().inner(),
+        &payload.command_id,
+        &agent.deployment_hash,
+    )
+    .await
+    {
+        tracing::error!(command_id = %payload.command_id, error = %err, "failed to scrub command secrets");
+    }
+
     // Parse status to CommandStatus enum
     let has_errors = payload
         .errors
@@ -203,19 +216,6 @@ pub async fn report_handler(
 
             // Remove from queue if still there (shouldn't be, but cleanup)
             let _ = db::command::remove_from_queue(agent_pool.as_ref(), &payload.command_id).await;
-
-            // build_release carries a repository token: drop it from the
-            // stored command as soon as the agent reported back.
-            if command.r#type == "build_release" {
-                if let Err(err) = db::command::scrub_finished_build_release_token(
-                    agent_pool.as_ref(),
-                    &payload.command_id,
-                )
-                .await
-                {
-                    tracing::error!(command_id = %payload.command_id, error = %err, "failed to scrub build_release token");
-                }
-            }
 
             // Record where the stack's compose actually lives, as the agent
             // found it, so deployment state stops guessing the path.

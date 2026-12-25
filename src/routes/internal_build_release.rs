@@ -16,8 +16,9 @@
 //!   error or a response echoes the token;
 //! - runtime env is the project's service secrets, as for a full deploy;
 //!   never from the caller;
-//! - the token is removed from the stored command once the agent reported
-//!   back (`db::command::scrub_finished_build_release_token`).
+//! - the token and the env are removed from the stored command once it
+//!   reached a final state: the agent's report, a cancel, or the stale
+//!   command sweep (`db::command::scrub_secret_parameters`).
 
 use actix_web::{get, post, web, HttpRequest, HttpResponse, Result};
 use serde::Deserialize;
