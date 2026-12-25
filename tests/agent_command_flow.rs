@@ -856,12 +856,21 @@ async fn test_agent_heartbeat() {
 
 /// Test command priority ordering
 #[tokio::test]
-#[ignore] // Requires auth setup
 async fn test_command_priority_ordering() {
     let app = app().await;
     let client = reqwest::Client::new();
 
     let deployment_hash = format!("test_priority_{}", uuid::Uuid::new_v4());
+
+    // `POST /api/v1/commands` is only open to group_user/group_admin and
+    // checks that the caller owns the deployment, so the deployment row must
+    // exist and belong to the mock-auth user ("test_user_id").
+    create_test_deployment(
+        &app,
+        &format!("test_project_{}", deployment_hash),
+        &deployment_hash,
+    )
+    .await;
 
     // Register agent
     let register_payload = json!({
@@ -887,25 +896,40 @@ async fn test_command_priority_ordering() {
         .as_str()
         .unwrap();
 
-    // Create commands with different priorities (requires auth - will fail without it)
-    for (priority, cmd_type) in &[
-        ("low", "backup"),
-        ("critical", "restart"),
-        ("normal", "logs"),
+    // Create commands with different priorities, authenticated as the
+    // deployment owner (mock auth maps any Bearer token to "test_user_id").
+    // `restart` and `logs` are validated status-panel commands and require
+    // an `app_code`.
+    for (priority, cmd_type, parameters) in &[
+        ("low", "backup", json!({})),
+        ("critical", "restart", json!({"app_code": "web"})),
+        ("normal", "logs", json!({"app_code": "web"})),
     ] {
         let cmd_payload = json!({
             "deployment_hash": deployment_hash,
                 "command_type": cmd_type,
             "priority": priority,
-            "parameters": {}
+            "parameters": parameters
         });
 
-        client
+        let response = client
             .post(format!("{}/api/v1/commands", app.address))
+            .header("Authorization", "Bearer test_token")
             .json(&cmd_payload)
             .send()
             .await
             .expect("Failed to create command");
+
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        assert!(
+            status.is_success(),
+            "creating {} priority command '{}' failed: {} {}",
+            priority,
+            cmd_type,
+            status,
+            body
+        );
     }
 
     // Agent should receive critical command first

@@ -19,7 +19,41 @@ async fn app() -> common::TestApp {
         .expect("Failed to start test app")
 }
 
-const DOCKER_PASSWORD: &str = "**********";
+/// Docker Hub credentials for the tests that need a real login.
+///
+/// Read from `TEST_DOCKERHUB_USERNAME` / `TEST_DOCKERHUB_TOKEN` (the test
+/// counterparts of the `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` the Docker Hub
+/// connector reads). The username is also the namespace of the private repo
+/// checked, `TEST_DOCKERHUB_PRIVATE_REPO` (default `nginx-waf`).
+///
+/// Missing credentials fail the test: these tests are `#[ignore]`d, so
+/// whoever runs them asked for a real Docker Hub check, and passing without
+/// one would report a check that never happened.
+struct DockerHubTestCreds {
+    username: String,
+    token: String,
+    private_repo: String,
+}
+
+fn dockerhub_test_creds() -> DockerHubTestCreds {
+    fn required(name: &str) -> String {
+        match std::env::var(name) {
+            Ok(value) if !value.trim().is_empty() => value,
+            _ => panic!(
+                "{name} is not set: set TEST_DOCKERHUB_USERNAME and TEST_DOCKERHUB_TOKEN \
+                 (a Docker Hub user and an access token or password) to run this test"
+            ),
+        }
+    }
+    DockerHubTestCreds {
+        username: required("TEST_DOCKERHUB_USERNAME"),
+        token: required("TEST_DOCKERHUB_TOKEN"),
+        private_repo: std::env::var("TEST_DOCKERHUB_PRIVATE_REPO")
+            .ok()
+            .filter(|repo| !repo.trim().is_empty())
+            .unwrap_or_else(|| "nginx-waf".to_string()),
+    }
+}
 //  Unit Test
 
 // #[test]
@@ -69,35 +103,34 @@ const DOCKER_PASSWORD: &str = "**********";
 #[tokio::test]
 #[ignore = "requires real DockerHub credentials (DOCKER_PASSWORD); run manually with --include-ignored"]
 async fn test_docker_hub_successful_login() {
-    if common::spawn_app().await.is_none() {
-        return;
-    } // server
-      // let username = env::var("TEST_DOCKER_USERNAME")
-      //     .expect("username environment variable is not set");
-      //
-      // let password= env::var("TEST_DOCKER_PASSWORD")
-      //     .expect("password environment variable is not set");
+    // Neither test needs the API server or its database: they only talk to
+    // Docker Hub, so they no longer spawn the app (whose absence used to make
+    // them return early as passed).
+    let creds = dockerhub_test_creds();
     let di = DockerImage {
-        dockerhub_user: Some(String::from("trydirect")),
-        dockerhub_name: Some(String::from("nginx-waf")),
+        dockerhub_user: Some(creds.username),
+        dockerhub_name: Some(creds.private_repo),
         dockerhub_image: None,
-        dockerhub_password: Some(String::from(DOCKER_PASSWORD)),
+        dockerhub_password: Some(creds.token),
         dockerhub_tag: None,
     };
-    assert!(di.is_active().await.unwrap());
+    let hub = stacker::helpers::DockerHub::try_from(&di).expect("valid Docker Hub image");
+    let token = hub.login().await.expect("Docker Hub login should succeed");
+    assert!(
+        !token.is_empty(),
+        "Docker Hub login returned an empty token"
+    );
 }
 
 #[tokio::test]
 #[ignore = "requires real DockerHub credentials (DOCKER_PASSWORD); run manually with --include-ignored"]
 async fn test_docker_private_exists() {
-    if common::spawn_app().await.is_none() {
-        return;
-    } // server
+    let creds = dockerhub_test_creds();
     let di = DockerImage {
-        dockerhub_user: Some(String::from("trydirect")),
-        dockerhub_name: Some(String::from("nginx-waf")),
+        dockerhub_user: Some(creds.username),
+        dockerhub_name: Some(creds.private_repo),
         dockerhub_image: None,
-        dockerhub_password: Some(String::from(DOCKER_PASSWORD)),
+        dockerhub_password: Some(creds.token),
         dockerhub_tag: None,
     };
     assert!(di.is_active().await.unwrap());
