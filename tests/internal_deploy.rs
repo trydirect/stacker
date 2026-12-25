@@ -262,6 +262,35 @@ async fn invalid_requests_are_refused_before_anything_is_queued() {
     assert_eq!(command_count(&app.db_pool, "dp-bad").await, 0);
 }
 
+#[tokio::test]
+async fn a_repository_name_with_capitals_gives_a_lowercase_image() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    deployment(&app.db_pool, common::USER_A_ID, "dp-case", Some("online")).await;
+    seed_registry_credential(common::USER_A_ID).await;
+
+    let mut request = body(common::USER_A_ID, "dp-case");
+    request["repo"] = json!("MyShop");
+    let (status, resp) = post(&app.address, &request, key()).await;
+    assert_eq!(status, 201, "{resp}");
+    let command_id = resp["command_id"].as_str().expect("command_id").to_string();
+
+    let params: serde_json::Value =
+        sqlx::query_scalar("SELECT parameters FROM commands WHERE command_id = $1")
+            .bind(&command_id)
+            .fetch_one(&app.db_pool)
+            .await
+            .expect("command row");
+    assert_eq!(
+        params["image"],
+        format!("ghcr.io/builder-user/myshop:{SHA}"),
+        "{params}"
+    );
+}
+
 // --- GET /api/internal/deploy-app/{command_id}?user_id= (deploy_app state) ---
 
 async fn get_state(
