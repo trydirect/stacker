@@ -92,6 +92,25 @@ pub fn validate(body: &DeployBody) -> std::result::Result<(), &'static str> {
     Ok(())
 }
 
+/// The image a client's CI pushes for `repo` at `sha`:
+/// `{registry}/{username}/{repo}:{sha}` (previews
+/// `docs/GITHUB-ACTION-IMAGE-PUSH.md`).
+///
+/// Docker repository path components must be lowercase (`docker pull
+/// ghcr.io/Acme/shop` is "invalid reference format: repository name must be
+/// lowercase"), while a GitHub repository or user name may carry capitals:
+/// the namespace and the repository are lowercased. The registry host is
+/// kept as it is (a host name is case-insensitive and Docker accepts it).
+pub fn image_reference(registry: &str, username: &str, repo: &str, sha: &str) -> String {
+    format!(
+        "{}/{}/{}:{}",
+        registry.trim_end_matches('/'),
+        username.to_ascii_lowercase(),
+        repo.to_ascii_lowercase(),
+        sha
+    )
+}
+
 #[tracing::instrument(name = "Internal deploy-app enqueue", skip_all)]
 #[post("")]
 pub async fn enqueue(
@@ -181,13 +200,7 @@ pub async fn enqueue(
         }
     };
 
-    let image = format!(
-        "{}/{}/{}:{}",
-        auth.registry.trim_end_matches('/'),
-        auth.username,
-        body.repo,
-        body.sha
-    );
+    let image = image_reference(&auth.registry, &auth.username, &body.repo, &body.sha);
     let requested = Some(json!({
         "app_code": body.app_code,
         "image": image,
@@ -268,6 +281,24 @@ pub async fn state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_image_namespace_and_repository_are_lowercase() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            image_reference("ghcr.io", "builder-user", "MyShop", sha),
+            format!("ghcr.io/builder-user/myshop:{sha}")
+        );
+        assert_eq!(
+            image_reference("ghcr.io/", "Acme-Org", "Shop.Web_API", sha),
+            format!("ghcr.io/acme-org/shop.web_api:{sha}")
+        );
+        // the registry host is kept as it is
+        assert_eq!(
+            image_reference("Registry.Example.com:5000", "u", "r", sha),
+            format!("Registry.Example.com:5000/u/r:{sha}")
+        );
+    }
 
     #[test]
     fn validation_names_the_offending_field_without_values() {
