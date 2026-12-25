@@ -190,20 +190,19 @@ async fn test_persist_deploy_event_with_cloud_provider() {
 #[tokio::test]
 #[ignore = "pending marketplace metrics implementation"]
 async fn test_event_occurred_at_timestamp_auto_set() {
-    let app = match common::spawn_app().await {
-        Some(app) => app,
-        None => {
-            eprintln!("Skipping test: database not available");
-            return;
-        }
-    };
+    let app = common::spawn_app()
+        .await
+        .expect("database not available: this test needs the test Postgres");
 
     let template_id = Uuid::new_v4();
     let creator_user_id = "vendor-alice";
 
     create_test_template(&app.db_pool, template_id, creator_user_id).await;
 
-    let before_insert = Utc::now();
+    // `occurred_at` defaults to the database's NOW(), so the bounds must come
+    // from the same clock: the host clock and the Postgres container clock
+    // can differ by a few milliseconds, which made a host-clock bound flaky.
+    let before_insert = db_clock_now(&app.db_pool).await;
 
     let result = stacker::db::marketplace::insert_view_event(
         &app.db_pool,
@@ -215,7 +214,7 @@ async fn test_event_occurred_at_timestamp_auto_set() {
 
     assert!(result.is_ok(), "Should insert event");
 
-    let after_insert = Utc::now();
+    let after_insert = db_clock_now(&app.db_pool).await;
 
     let event = sqlx::query(
         r#"
@@ -236,8 +235,19 @@ async fn test_event_occurred_at_timestamp_auto_set() {
 
     assert!(
         occurred_at >= before_insert && occurred_at <= after_insert,
-        "occurred_at should be automatically set to current timestamp"
+        "occurred_at should be automatically set to current timestamp: \
+         {occurred_at} not within [{before_insert}, {after_insert}] (database clock)"
     );
+}
+
+/// The database server's wall clock. `clock_timestamp()` is the real current
+/// time, not the transaction start time `NOW()` returns, so two calls around
+/// a statement bracket the `NOW()` that statement's own transaction sees.
+async fn db_clock_now(pool: &PgPool) -> DateTime<Utc> {
+    sqlx::query_scalar::<_, DateTime<Utc>>("SELECT clock_timestamp()")
+        .fetch_one(pool)
+        .await
+        .expect("Should read the database clock")
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

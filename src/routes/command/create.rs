@@ -141,6 +141,16 @@ pub async fn create_handler(
                             &req.deployment_hash
                         );
 
+                        // Plan numeric limits (plan-numeric-limits contract):
+                        // refuse before the project/deployment rows are minted.
+                        crate::services::plan_limits::ensure_customer_deployment_allowed(
+                            pg_pool.get_ref(),
+                            settings.get_ref(),
+                            user.as_ref(),
+                        )
+                        .await
+                        .map_err(crate::services::plan_limits::map_plan_limit_error)?;
+
                         // Get app_code to use as project name
                         let app_code_for_name = req
                             .parameters
@@ -458,9 +468,13 @@ pub(crate) async fn enrich_deploy_app_with_compose(
                     }
                 }
                 Err(error) => {
+                    // serde_json's message quotes the offending value - the
+                    // credential. Log only the kind and position.
                     tracing::warn!(
                         deployment_hash = %deployment_hash,
-                        error = %error,
+                        category = ?error.classify(),
+                        line = error.line(),
+                        column = error.column(),
                         "Failed to parse stored registry auth from Vault"
                     );
                 }
@@ -487,9 +501,13 @@ pub(crate) async fn enrich_deploy_app_with_compose(
                                 }
                             }
                             Err(error) => {
+                                // The serde message would quote the stored
+                                // credential: log only the kind and position.
                                 tracing::warn!(
                                     deployment_hash = %deployment_hash,
-                                    error = %error,
+                                    category = ?error.classify(),
+                                    line = error.line(),
+                                    column = error.column(),
                                     "Failed to parse the user's registry auth from Vault"
                                 );
                             }

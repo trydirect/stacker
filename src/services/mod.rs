@@ -25,11 +25,13 @@ pub mod marketplace_access;
 pub mod marketplace_assets;
 pub mod notification;
 pub mod payout_provider;
+pub mod plan_limits;
 pub mod project;
 pub mod project_app_service;
 pub mod project_cleanup_notifier;
 mod rating;
 pub mod redeploy;
+pub mod registry_auth;
 pub mod resilience_engine;
 pub mod sandbox;
 pub mod sandbox_lifecycle;
@@ -84,6 +86,10 @@ pub use marketplace_assets::{
 pub use payout_provider::{
     init_payout_provider, MockPayoutProvider, PayoutOnboardingCompletion, PayoutOnboardingLink,
     PayoutProvider, PayoutProviderError, PayoutWebhookUpdate, StripeConnectPayoutProvider,
+};
+pub use plan_limits::{
+    ensure_customer_deployment_allowed, ensure_webhook_deployment_allowed, map_plan_limit_error,
+    PlanLimitError,
 };
 pub use project_app_service::{ProjectAppError, ProjectAppService, SyncSummary};
 pub use typed_error::{

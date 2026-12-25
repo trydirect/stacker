@@ -113,6 +113,7 @@ pub async fn redeploy_saved_project(
         user_service,
         install_service,
         vault_client,
+        true,
     )
     .await
     {

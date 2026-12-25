@@ -66,6 +66,15 @@ pub struct User {
     pub roles: Vec<String>,
 }
 
+impl User {
+    /// `deployments_left` typed: the User Service's ready deploy counter
+    /// (plan-numeric-limits contract, tests/contracts/plan-numeric-limits.contract.json).
+    /// A number or numeric string; null/absent is "no deployment counter".
+    pub fn deployments_left_count(&self) -> Option<i64> {
+        crate::connectors::user_service::plan::deployments_left_count(Some(&self.deployments_left))
+    }
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Token {

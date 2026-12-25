@@ -4,11 +4,14 @@
 //! creating a deployment, contacting a target server, or invoking the Install
 //! Service. Runtime files are still uploaded by the normal deploy flow.
 
+use crate::configuration::Settings;
 use crate::db;
+use crate::helpers::redact::redact_dockerhub_password_values;
 use crate::helpers::JsonResponse;
 use crate::models;
 use crate::project_app;
 use crate::routes::project::access::{self, Need};
+use crate::services;
 use actix_web::{put, web, Responder, Result};
 use serde_json::Value;
 use serde_valid::Validate;
@@ -152,6 +155,7 @@ pub async fn item(
     web::Json(request_json): web::Json<Value>,
     user: web::ReqData<Arc<models::User>>,
     pg_pool: web::Data<PgPool>,
+    settings: web::Data<Settings>,
 ) -> Result<impl Responder> {
     let id = path.0;
     let mut project = db::project::fetch(pg_pool.get_ref(), id)
@@ -185,7 +189,17 @@ pub async fn item(
     form.validate()
         .map_err(|err| JsonResponse::bad_request(err.to_string()))?;
 
-    match form.is_readable_docker_image().await {
+    // R6: a `[REDACTED]` placeholder is not a password - the stored user
+    // registry credential goes back behind it for the image check only.
+    let mut form_for_check = form.clone();
+    services::registry_auth::restore_marker_credentials(
+        settings.get_ref(),
+        &user.id,
+        &mut form_for_check,
+    )
+    .await;
+
+    match form_for_check.is_readable_docker_image().await {
         Ok(result) if result.readable => {}
         Ok(result) => {
             return Err(
@@ -197,10 +211,18 @@ pub async fn item(
         Err(error) => return Err(JsonResponse::bad_request(error)),
     }
 
+    // R6: the dockerhub_* fields feed the user-level registry credential
+    // (R2); a credential the registry rejects refuses the save.
+    services::registry_auth::feed_dockerhub_credentials(settings.get_ref(), &user.id, &form)
+        .await?;
+
     project.name = form.custom.custom_stack_code.clone();
-    project.metadata = serde_json::to_value(&form).map_err(|err| {
+    let mut metadata = serde_json::to_value(&form).map_err(|err| {
         JsonResponse::<models::Project>::build().internal_server_error(err.to_string())
     })?;
+    redact_dockerhub_password_values(&mut metadata);
+    redact_dockerhub_password_values(&mut request_json);
+    project.metadata = metadata;
     project.request_json = request_json;
 
     let project = db::project::update(pg_pool.get_ref(), project)
