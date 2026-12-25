@@ -1,7 +1,13 @@
-//! Internal production deploy (`POST /api/internal/deploy-app`): queue a
-//! `deploy_app` on a user's production deployment with the image named by
-//! their registry credential and the release SHA (R4 of the registry
-//! credentials plan; the image-name contract is the client CI template).
+//! Internal production deploy endpoints, for a trusted service holding the
+//! shared service key (`x-internal-key`):
+//!
+//! - `POST /api/internal/deploy-app`: queue a `deploy_app` on a user's
+//!   production deployment with the image named by their registry
+//!   credential and the release SHA (R4 of the registry credentials plan;
+//!   the image-name contract is the client CI template);
+//! - `GET /api/internal/deploy-app/{command_id}?user_id=`: its state, with
+//!   the same rules as the build-release state
+//!   (`internal_build_release::owned_command_state`).
 //!
 //! The credential and its metadata never leave the platform: the image
 //! name is composed here from the stored credential, and `registry_auth`
@@ -15,7 +21,7 @@
 //!   error or a response echoes the credential;
 //! - the registry credential is the user's own (`PUT /api/v1/registry-auth`).
 
-use actix_web::{post, web, HttpRequest, HttpResponse, Result};
+use actix_web::{get, post, web, HttpRequest, HttpResponse, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -239,6 +245,24 @@ pub async fn enqueue(
         "deploy-app queued"
     );
     Ok(HttpResponse::Created().json(json!({ "command_id": saved.command_id })))
+}
+
+#[tracing::instrument(name = "Internal deploy-app state", skip_all)]
+#[get("/{command_id}")]
+pub async fn state(
+    req: HttpRequest,
+    path: web::Path<String>,
+    query: web::Query<crate::routes::internal_build_release::StateQuery>,
+    agent_pool: web::Data<AgentPgPool>,
+) -> Result<HttpResponse> {
+    crate::routes::internal_build_release::owned_command_state(
+        &req,
+        &path,
+        &query.user_id,
+        "deploy_app",
+        &agent_pool,
+    )
+    .await
 }
 
 #[cfg(test)]

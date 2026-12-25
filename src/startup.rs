@@ -359,7 +359,8 @@ pub async fn run(
                     )
                     .service(
                         web::scope("/internal/deploy-app")
-                            .service(crate::routes::internal_deploy::enqueue),
+                            .service(crate::routes::internal_deploy::enqueue)
+                            .service(crate::routes::internal_deploy::state),
                     )
                     .service(
                         web::scope("/agreement")

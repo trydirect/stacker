@@ -261,3 +261,166 @@ async fn invalid_requests_are_refused_before_anything_is_queued() {
     }
     assert_eq!(command_count(&app.db_pool, "dp-bad").await, 0);
 }
+
+// --- GET /api/internal/deploy-app/{command_id}?user_id= (deploy_app state) ---
+
+async fn get_state(
+    address: &str,
+    command_id: &str,
+    user: &str,
+    key: Option<&str>,
+) -> (u16, serde_json::Value) {
+    let mut req = reqwest::Client::new()
+        .get(format!("{address}/api/internal/deploy-app/{command_id}"))
+        .query(&[("user_id", user)]);
+    if let Some(key) = key {
+        req = req.header("x-internal-key", key);
+    }
+    let resp = req.send().await.expect("request");
+    let status = resp.status().as_u16();
+    (status, resp.json().await.unwrap_or(serde_json::Value::Null))
+}
+
+/// Queue a deploy_app through the POST and return its command id.
+async fn queued_deploy(app: &common::TestAppWithVault, hash: &str) -> String {
+    deployment(&app.db_pool, common::USER_A_ID, hash, Some("online")).await;
+    seed_registry_credential(common::USER_A_ID).await;
+    let (status, resp) = post(&app.address, &body(common::USER_A_ID, hash), key()).await;
+    assert_eq!(status, 201, "{resp}");
+    resp["command_id"].as_str().expect("command_id").to_string()
+}
+
+#[tokio::test]
+async fn the_deploy_state_is_read_by_the_owner() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    let command_id = queued_deploy(app, "dp-state-owner").await;
+
+    let (status, state) = get_state(&app.address, &command_id, common::USER_A_ID, key()).await;
+    assert_eq!(status, 200, "{state}");
+    assert_eq!(state["command_id"], command_id.as_str(), "{state}");
+    assert_eq!(state["status"], "queued", "{state}");
+    let fields: std::collections::BTreeSet<&str> = state
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        fields,
+        ["command_id", "error", "result", "status", "updated_at"]
+            .into_iter()
+            .collect(),
+        "the same shape as the build-release state: {state}"
+    );
+}
+
+#[tokio::test]
+async fn another_users_deploy_state_is_not_found() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    let command_id = queued_deploy(app, "dp-state-other").await;
+
+    for user in ["someone-else", ""] {
+        let (status, resp) = get_state(&app.address, &command_id, user, key()).await;
+        assert_eq!(status, 404, "user={user:?}: {resp}");
+    }
+    let (status, _) = get_state(&app.address, "cmd_does_not_exist", common::USER_A_ID, key()).await;
+    assert_eq!(status, 404, "an unknown id is the same 404");
+}
+
+#[tokio::test]
+async fn a_build_release_command_is_not_found_through_the_deploy_state() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    deployment(
+        &app.db_pool,
+        common::USER_A_ID,
+        "dp-state-kind",
+        Some("online"),
+    )
+    .await;
+    let command = stacker::models::Command::new(
+        "cmd_dp_state_build_release".to_string(),
+        "dp-state-kind".to_string(),
+        "build_release".to_string(),
+        common::USER_A_ID.to_string(),
+    )
+    .with_parameters(json!({ "app_code": "web" }));
+    stacker::db::command::insert(&app.db_pool, &command)
+        .await
+        .expect("insert build_release");
+
+    let (status, resp) = get_state(
+        &app.address,
+        "cmd_dp_state_build_release",
+        common::USER_A_ID,
+        key(),
+    )
+    .await;
+    assert_eq!(status, 404, "{resp}");
+}
+
+#[tokio::test]
+async fn without_the_internal_key_the_deploy_state_is_refused() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    let command_id = queued_deploy(app, "dp-state-nokey").await;
+
+    for k in [None, Some("wrong-key")] {
+        let (status, resp) = get_state(&app.address, &command_id, common::USER_A_ID, k).await;
+        assert_eq!(status, 401, "{k:?}: {resp}");
+        assert!(!resp.to_string().contains(REGISTRY_PASSWORD), "{resp}");
+    }
+}
+
+#[tokio::test]
+async fn the_deploy_state_never_shows_the_registry_credential() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    let command_id = queued_deploy(app, "dp-state-secret").await;
+
+    // The stored parameters carry the credential (see the POST test); an
+    // agent report could echo it in result/error. None of it may come back.
+    sqlx::query(
+        "UPDATE commands SET status = 'failed', result = $2, error = $3 WHERE command_id = $1",
+    )
+    .bind(&command_id)
+    .bind(json!({
+        "type": "deploy_app",
+        "app_code": "web",
+        "status": "failed",
+        "registry_auth": { "username": "builder-user", "password": REGISTRY_PASSWORD },
+        "env_vars": { "DATABASE_URL": REGISTRY_PASSWORD },
+    }))
+    .bind(json!({
+        "code": "pull_warning",
+        // pragma: allowlist secret (a test marker inside a URL, not a credential)
+        "message": format!("pull https://builder-user:{REGISTRY_PASSWORD}@ghcr.io/v2/ failed"), // pragma: allowlist secret
+    }))
+    .execute(&app.db_pool)
+    .await
+    .expect("agent report");
+
+    let (status, state) = get_state(&app.address, &command_id, common::USER_A_ID, key()).await;
+    assert_eq!(status, 200, "{state}");
+    assert_eq!(state["status"], "failed", "{state}");
+    assert_eq!(state["result"]["app_code"], "web", "{state}");
+    assert!(state.get("parameters").is_none(), "{state}");
+    assert!(!state.to_string().contains(REGISTRY_PASSWORD), "{state}");
+}
