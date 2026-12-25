@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security - command secrets are removed in every final state
+
+- `git_token`, `env_vars` and `registry_auth` are removed from the stored
+  command parameters on every transition to a final state: the agent's report
+  (accepted, or refused as invalid), a cancel, and a new stale-command sweep.
+  Before, only `git_token` of a `build_release` was removed, and only after an
+  accepted report; the runtime env and the registry credential stayed forever.
+- New background sweep (every 5 minutes): `build_release` and `deploy_app`
+  commands still `queued` or `sent` 180 minutes after their last status change
+  are marked `failed` (`error.message` = `expired: no result from the agent in
+  time`), leave the queue and lose their secrets.
+
 ## [0.3.13] — 2026-12-24
 
 ### Security - secret values no longer leave through read surfaces (#473, #475)

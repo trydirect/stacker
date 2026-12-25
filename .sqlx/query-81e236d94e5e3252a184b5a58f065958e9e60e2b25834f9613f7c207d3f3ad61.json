@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE commands\n        SET parameters = parameters - $3::text[]\n        WHERE command_id = $1 AND deployment_hash = $2 AND parameters ?| $3::text[]\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "81e236d94e5e3252a184b5a58f065958e9e60e2b25834f9613f7c207d3f3ad61"
+}

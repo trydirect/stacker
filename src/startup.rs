@@ -150,6 +150,10 @@ pub async fn run(
     // WS-S S1: reap sandboxes past their lifetime / inactivity timeout.
     crate::services::sandbox_lifecycle::spawn(api_pool.get_ref().clone());
 
+    // Fails release commands (build_release, deploy_app) the agent never
+    // answered and removes the secrets they carry from the stored command.
+    crate::services::command_sweeper::spawn(api_pool.get_ref().clone());
+
     let payout_provider = crate::services::init_payout_provider(&settings.payouts)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()))?;
     let payout_provider = web::Data::new(payout_provider);
