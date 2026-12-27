@@ -6,6 +6,12 @@
 //! no `registry_auth` of their own pick the credential up
 //! (`routes/command/create.rs`), unless the deployment overrides it with a
 //! stored `_registry_auth`.
+//!
+//! `GET /api/v1/registry-auth/image?repository=&tag=` checks that the
+//! user's CI pushed an image: the manifest of `<repository>:<tag>` in the
+//! registry of the stored credential, authenticated with it. The registry
+//! host is never taken from the request, so the credential only ever goes
+//! to the registry it was saved for.
 
 use actix_web::{get, put, web, Responder, Result};
 use serde_json::json;
@@ -108,6 +114,133 @@ pub async fn item(
         Err(error) => {
             tracing::error!(error = %error, "registry-auth: vault fetch failed");
             Err(JsonResponse::internal_server_error(READ_FAILED))
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct ImageQuery {
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub tag: String,
+}
+
+/// A repository path a registry takes: lowercase components of letters,
+/// digits and `.`, `_`, `-`, joined by `/`; no empty or dot-only component.
+pub fn valid_repository(repository: &str) -> bool {
+    !repository.is_empty()
+        && repository.len() <= 255
+        && repository.split('/').all(|part| {
+            !part.is_empty()
+                && part.chars().any(|c| c.is_ascii_alphanumeric())
+                && part.chars().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+                })
+        })
+}
+
+/// A tag as Docker takes it: `[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}`.
+pub fn valid_tag(tag: &str) -> bool {
+    let mut chars = tag.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() || first == '_' => {}
+        _ => return false,
+    }
+    tag.len() <= 128 && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+#[tracing::instrument(name = "Check a pushed image", skip_all)]
+#[get("/image")]
+pub async fn image(
+    user: web::ReqData<Arc<models::User>>,
+    query: web::Query<ImageQuery>,
+    settings: web::Data<Settings>,
+) -> Result<impl Responder> {
+    let repository = query.repository.trim();
+    let tag = query.tag.trim();
+    if !valid_repository(repository) {
+        return Err(JsonResponse::<()>::build()
+            .bad_request("repository must be a lowercase registry path, e.g. acme/shop"));
+    }
+    if !valid_tag(tag) {
+        return Err(JsonResponse::<()>::build().bad_request("tag is not a valid image tag"));
+    }
+    let vault = build_vault(settings.get_ref(), READ_FAILED)?;
+    let auth = match vault
+        .fetch_secret_value(&vault.user_registry_auth_path(&user.id))
+        .await
+    {
+        Ok(stored) => {
+            serde_json::from_str::<RegistryAuthCommandRequest>(&stored).map_err(|error| {
+                tracing::error!(
+                    category = ?error.classify(),
+                    line = error.line(),
+                    column = error.column(),
+                    "registry-auth: stored credential unparsable"
+                );
+                JsonResponse::internal_server_error(READ_FAILED)
+            })?
+        }
+        Err(crate::services::vault_service::VaultError::NotFound(_)) => {
+            return Err(JsonResponse::not_found("Registry credentials not found"));
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "registry-auth: vault fetch failed");
+            return Err(JsonResponse::internal_server_error(READ_FAILED));
+        }
+    };
+    let found = crate::helpers::registry_access::check_image_tag(
+        &auth.registry,
+        &auth.username,
+        &auth.password,
+        repository,
+        tag,
+    )
+    .await;
+    Ok(JsonResponse::build()
+        .set_item(json!({
+            "image": format!("{}/{}:{}", auth.registry.trim_end_matches('/'), repository, tag),
+            "tag": found.as_str(),
+        }))
+        .ok("OK"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{valid_repository, valid_tag};
+
+    #[test]
+    fn only_a_lowercase_registry_path_is_a_repository() {
+        for ok in [
+            "acme/shop",
+            "trydirect/demo-nodejs",
+            "a/b.c_d-e",
+            "library/node",
+        ] {
+            assert!(valid_repository(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "Acme/shop",
+            "acme//shop",
+            "../etc",
+            "acme/..",
+            "acme/shop:tag",
+            "http://x/y",
+            "acme/shop?x",
+            "a b/c",
+        ] {
+            assert!(!valid_repository(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_docker_tag_is_a_tag() {
+        assert!(valid_tag("a7c15c565fc4314344bd7056550a5b50d08e2d34"));
+        assert!(valid_tag("v1.2.3-rc_1"));
+        for bad in ["", ".hidden", "-x", "a/b", "a:b", &"a".repeat(129)] {
+            assert!(!valid_tag(bad), "{bad}");
         }
     }
 }

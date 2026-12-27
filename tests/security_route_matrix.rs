@@ -496,6 +496,12 @@ const ROUTES: &[(&str, &str, Kind, &str)] = &[
     ),
     (
         "GET",
+        "/api/v1/registry-auth/image",
+        Own,
+        "a manifest check with the caller's own registry credential, sent only to its saved registry",
+    ),
+    (
+        "GET",
         "/api/v1/agent/deployments/{deployment_hash}",
         Sweep,
         "",

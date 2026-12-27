@@ -453,3 +453,148 @@ async fn the_deploy_state_never_shows_the_registry_credential() {
     assert!(state.get("parameters").is_none(), "{state}");
     assert!(!state.to_string().contains(REGISTRY_PASSWORD), "{state}");
 }
+
+// --- the image must be in the registry --------------------------------------
+
+/// A registry with the standard Bearer challenge whose manifest of
+/// `builder-user/payments:SHA` answers `manifest_status`.
+async fn registry_with_manifest(manifest_status: u16) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let registry = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .respond_with(
+            ResponseTemplate::new(401).insert_header(
+                "WWW-Authenticate",
+                format!(
+                    "Bearer realm=\"{}/token\",service=\"test-registry\"",
+                    registry.uri()
+                )
+                .as_str(),
+            ),
+        )
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .and(query_param(
+            "scope",
+            "repository:builder-user/payments:pull",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "token": "pull-token" })))
+        .mount(&registry)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/v2/builder-user/payments/manifests/{SHA}")))
+        .respond_with(ResponseTemplate::new(manifest_status))
+        .mount(&registry)
+        .await;
+    registry
+}
+
+/// The user's credential for the mock registry at `registry`.
+async fn seed_registry_credential_for(user_id: &str, registry: &str) {
+    let settings = {
+        let mut configuration =
+            stacker::configuration::get_configuration().expect("Failed to get configuration");
+        let app = APP.get().expect("app not spawned");
+        configuration.vault.address = app.vault_server.uri();
+        configuration.vault.token = "test-vault-token".to_string();
+        configuration.vault.api_prefix = "v1".to_string();
+        configuration.vault.agent_path_prefix = "agent".to_string();
+        configuration
+    };
+    let vault = stacker::services::VaultService::from_settings(&settings.vault).expect("vault");
+    vault
+        .store_secret_value(
+            &vault.user_registry_auth_path(user_id),
+            &json!({
+                "registry": registry,
+                "username": "builder-user",
+                "password": REGISTRY_PASSWORD,
+            })
+            .to_string(),
+        )
+        .await
+        .expect("store registry credential");
+}
+
+#[tokio::test]
+async fn an_image_the_ci_has_not_pushed_is_refused_with_its_name() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    let registry = registry_with_manifest(404).await;
+    deployment(&app.db_pool, common::USER_A_ID, "dp-nopush", Some("online")).await;
+    seed_registry_credential_for(common::USER_A_ID, &registry.uri()).await;
+
+    let (status, resp) = post(&app.address, &body(common::USER_A_ID, "dp-nopush"), key()).await;
+    assert_eq!(status, 409, "{resp}");
+    assert_eq!(resp["error"], "image not found", "{resp}");
+    assert_eq!(
+        resp["image"],
+        format!("{}/builder-user/payments:{SHA}", registry.uri()),
+        "{resp}"
+    );
+    assert!(!resp.to_string().contains(REGISTRY_PASSWORD), "{resp}");
+    assert_eq!(command_count(&app.db_pool, "dp-nopush").await, 0);
+}
+
+#[tokio::test]
+async fn an_image_the_credential_cannot_pull_is_refused() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    // Docker Hub's answer for a repository never pushed.
+    let registry = registry_with_manifest(401).await;
+    deployment(&app.db_pool, common::USER_A_ID, "dp-nopull", Some("online")).await;
+    seed_registry_credential_for(common::USER_A_ID, &registry.uri()).await;
+
+    let (status, resp) = post(&app.address, &body(common::USER_A_ID, "dp-nopull"), key()).await;
+    assert_eq!(status, 409, "{resp}");
+    assert_eq!(resp["error"], "image not found", "{resp}");
+    assert_eq!(command_count(&app.db_pool, "dp-nopull").await, 0);
+}
+
+#[tokio::test]
+async fn a_pushed_image_is_queued() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    let registry = registry_with_manifest(200).await;
+    deployment(&app.db_pool, common::USER_A_ID, "dp-pushed", Some("online")).await;
+    seed_registry_credential_for(common::USER_A_ID, &registry.uri()).await;
+
+    let (status, resp) = post(&app.address, &body(common::USER_A_ID, "dp-pushed"), key()).await;
+    assert_eq!(status, 201, "{resp}");
+    assert_eq!(command_count(&app.db_pool, "dp-pushed").await, 1);
+}
+
+#[tokio::test]
+async fn an_unreachable_registry_does_not_block_the_deploy() {
+    let Some(app) = app().await else {
+        return;
+    };
+    common::set_test_internal_key();
+    let _vault = common::lock_vault_mock().await;
+    // Nothing listens on this port: the check proves nothing.
+    deployment(
+        &app.db_pool,
+        common::USER_A_ID,
+        "dp-unreach",
+        Some("online"),
+    )
+    .await;
+    seed_registry_credential_for(common::USER_A_ID, "http://127.0.0.1:9").await;
+
+    let (status, resp) = post(&app.address, &body(common::USER_A_ID, "dp-unreach"), key()).await;
+    assert_eq!(status, 201, "{resp}");
+    assert_eq!(command_count(&app.db_pool, "dp-unreach").await, 1);
+}

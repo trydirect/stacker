@@ -488,7 +488,8 @@ pub async fn run(
                     .service(
                         web::scope("/v1/registry-auth")
                             .service(routes::user_registry_auth::upsert)
-                            .service(routes::user_registry_auth::item),
+                            .service(routes::user_registry_auth::item)
+                            .service(routes::user_registry_auth::image),
                     )
                     .service(
                         web::scope("/v1/pipes")
