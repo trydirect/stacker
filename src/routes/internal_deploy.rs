@@ -19,7 +19,10 @@
 //! - the deployment must belong to `user_id`, and its agent must be online;
 //! - the request is validated before anything is stored; nothing in an
 //!   error or a response echoes the credential;
-//! - the registry credential is the user's own (`PUT /api/v1/registry-auth`).
+//! - the registry credential is the user's own (`PUT /api/v1/registry-auth`);
+//! - the image must be in the registry: a tag the registry says this
+//!   credential cannot pull is a `409 image not found` naming the image (an
+//!   unreachable registry is not checked).
 
 use actix_web::{get, post, web, HttpRequest, HttpResponse, Result};
 use serde::Deserialize;
@@ -201,6 +204,29 @@ pub async fn enqueue(
     };
 
     let image = image_reference(&auth.registry, &auth.username, &body.repo, &body.sha);
+    // The client's CI may not have pushed this SHA yet (or ever): refuse
+    // here, with the image named, instead of a failed pull on the server.
+    // A registry the platform cannot see never blocks the deploy.
+    let repository = format!(
+        "{}/{}",
+        auth.username.to_ascii_lowercase(),
+        body.repo.to_ascii_lowercase()
+    );
+    let found = crate::helpers::registry_access::check_image_tag(
+        &auth.registry,
+        &auth.username,
+        &auth.password,
+        &repository,
+        &body.sha,
+    )
+    .await;
+    if found == crate::helpers::registry_access::ImageTag::Missing {
+        tracing::info!(image = %image, "deploy-app: the image is not in the registry");
+        return Ok(HttpResponse::Conflict().json(json!({
+            "error": "image not found",
+            "image": image,
+        })));
+    }
     let requested = Some(json!({
         "app_code": body.app_code,
         "image": image,
