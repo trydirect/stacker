@@ -2,7 +2,7 @@ use crate::db;
 use crate::helpers::{JsonResponse, VaultClient};
 use crate::models;
 use actix_web::{delete, get, post, web, Responder, Result};
-use futures::future::join_all;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -529,6 +529,10 @@ pub struct ValidateResponse {
     /// Public key stored in Vault (shown only on auth failure for debugging)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault_public_key: Option<String>,
+    /// Other server records of this user with the same IP: they reach the
+    /// same machine, so deploying to any of them deploys there (batch only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shares_ip_with: Vec<i32>,
 }
 
 /// Validate SSH connection for a server
@@ -689,6 +693,7 @@ pub async fn validate_key(
         os_version: check_result.os_version,
         memory_total_mb: check_result.memory_total_mb,
         memory_available_mb: check_result.memory_available_mb,
+        shares_ip_with: Vec::new(),
     };
 
     let ok_message = if valid {
@@ -715,7 +720,11 @@ pub struct BatchValidateResponse {
 /// POST /server/ssh-key/validate-all
 ///
 /// Instead of N sequential requests from the frontend, this validates
-/// all servers in a single request with parallel SSH connections.
+/// all servers in a single request, at most [`VALIDATE_ALL_CONCURRENCY`] SSH
+/// checks (each with its Vault reads and a 30 s timeout) at a time: an
+/// unbounded fan-out over a user's dozens of server records opened that many
+/// sockets at once on every Server step load. Records sharing an IP are
+/// marked (`shares_ip_with`).
 #[tracing::instrument(name = "Validate SSH for all servers.", skip_all)]
 #[post("/ssh-key/validate-all")]
 pub async fn validate_all(
@@ -849,11 +858,18 @@ pub async fn validate_all(
                 os_version: check_result.os_version,
                 memory_total_mb: check_result.memory_total_mb,
                 memory_available_mb: check_result.memory_available_mb,
+                shares_ip_with: Vec::new(),
             }
         });
     }
 
-    let results: Vec<ValidateResponse> = join_all(futures).await;
+    let mut results: Vec<ValidateResponse> = bounded(futures, VALIDATE_ALL_CONCURRENCY).await;
+    let shared = shared_ips(servers.iter().map(|s| (s.id, s.srv_ip.as_deref())));
+    for result in &mut results {
+        if let Some(others) = shared.get(&result.server_id) {
+            result.shares_ip_with = others.clone();
+        }
+    }
 
     let valid_count = results.iter().filter(|r| r.valid).count();
 
@@ -908,9 +924,102 @@ pub async fn delete_key(
         .ok("SSH key deleted successfully"))
 }
 
+/// How many SSH checks `validate-all` runs at once.
+pub const VALIDATE_ALL_CONCURRENCY: usize = 8;
+
+/// Run `futures` at most `limit` at a time; results in input order.
+pub async fn bounded<F, T>(futures: Vec<F>, limit: usize) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    futures::stream::iter(futures)
+        .buffered(limit.max(1))
+        .collect()
+        .await
+}
+
+/// For each record whose (trimmed, non-empty) IP another record also has:
+/// the ids of those other records, ascending.
+pub fn shared_ips<'a>(
+    servers: impl Iterator<Item = (i32, Option<&'a str>)>,
+) -> std::collections::HashMap<i32, Vec<i32>> {
+    let mut by_ip: std::collections::HashMap<&str, Vec<i32>> = Default::default();
+    for (id, ip) in servers {
+        if let Some(ip) = ip.map(str::trim).filter(|ip| !ip.is_empty()) {
+            by_ip.entry(ip).or_default().push(id);
+        }
+    }
+    let mut shared = std::collections::HashMap::new();
+    for ids in by_ip.values().filter(|ids| ids.len() > 1) {
+        for id in ids {
+            let mut others: Vec<i32> = ids.iter().copied().filter(|other| other != id).collect();
+            others.sort_unstable();
+            shared.insert(*id, others);
+        }
+    }
+    shared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn validate_all_runs_at_most_the_limit_of_checks_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let futures: Vec<_> = (0..30)
+            .map(|n| {
+                let (running, peak) = (running.clone(), peak.clone());
+                async move {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    n
+                }
+            })
+            .collect();
+        let results = bounded(futures, VALIDATE_ALL_CONCURRENCY).await;
+        assert_eq!(results, (0..30).collect::<Vec<_>>(), "input order");
+        assert_eq!(peak.load(Ordering::SeqCst), VALIDATE_ALL_CONCURRENCY);
+    }
+
+    #[test]
+    fn records_with_the_same_ip_name_each_other() {
+        let shared = shared_ips(
+            [
+                (1, Some("188.245.97.117")),
+                (2, Some("188.245.97.117 ")),
+                (3, Some("188.245.97.117")),
+                (4, Some("91.99.11.98")),
+                (5, None),
+                (6, Some("")),
+                (7, Some("")),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(shared.get(&1), Some(&vec![2, 3]));
+        assert_eq!(shared.get(&2), Some(&vec![1, 3]));
+        assert_eq!(shared.get(&3), Some(&vec![1, 2]));
+        assert_eq!(shared.get(&4), None, "a unique IP");
+        assert_eq!(shared.get(&5), None, "no IP");
+        assert_eq!(shared.get(&6), None, "an empty IP is not shared");
+        assert_eq!(shared.len(), 3);
+    }
+
+    #[test]
+    fn a_response_without_shared_ips_has_no_field() {
+        let json = serde_json::to_value(ValidateResponse::default()).unwrap();
+        assert!(json.get("shares_ip_with").is_none(), "{json}");
+        let json = serde_json::to_value(ValidateResponse {
+            shares_ip_with: vec![7],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(json["shares_ip_with"], serde_json::json!([7]));
+    }
 
     #[test]
     fn retries_a_connection_timeout_while_the_vm_boots() {
