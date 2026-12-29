@@ -304,6 +304,23 @@ pub async fn mark_run_failed(pool: &PgPool, id: i32, error: &str) -> Result<(), 
     .map_err(|e| format!("Failed to mark backup run failed: {}", e))
 }
 
+/// Mark a run restored: its archive was streamed back into the target. The
+/// archive, size and checksum stay as they are.
+pub async fn mark_run_restored(pool: &PgPool, id: i32) -> Result<(), String> {
+    sqlx::query(
+        r#"
+        UPDATE backup_run
+        SET status = 'restored', error = NULL
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(|e| format!("Failed to mark backup run restored: {}", e))
+}
+
 /// Mark runs pruned by retention (they are deleted from storage by the
 /// connector; this keeps the row as an audit trail).
 pub async fn mark_runs_pruned(pool: &PgPool, ids: &[i32]) -> Result<(), String> {

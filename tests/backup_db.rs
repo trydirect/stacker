@@ -125,3 +125,59 @@ async fn backup_destination_job_and_run_lifecycle() {
         .unwrap()
         .is_none());
 }
+
+/// A restore marks the run `restored` and keeps its archive (size, checksum,
+/// file id), so the same run can be restored again and still counts as
+/// finished for retention.
+#[tokio::test]
+async fn a_restored_run_keeps_its_archive() {
+    let Some(app) = common::spawn_app().await else {
+        return;
+    };
+    let pool = &app.db_pool;
+    let project_id = common::create_test_project(pool, common::USER_A_ID).await;
+    let dest = db::backup::insert_destination(
+        pool,
+        common::USER_A_ID,
+        "primary",
+        "https://backup.example",
+        "backup/primary",
+    )
+    .await
+    .expect("insert destination");
+    let job = db::backup::insert_job(
+        pool,
+        common::USER_A_ID,
+        project_id,
+        dest.id,
+        "nightly",
+        "postgres",
+        "shop-postgres-1",
+        Some("shop"),
+        "0 3 * * *",
+        7,
+        4,
+    )
+    .await
+    .expect("insert job");
+    let run = db::backup::insert_run(pool, job.id, project_id)
+        .await
+        .expect("insert run");
+    db::backup::mark_run_uploaded(pool, run.id, 1024, "abc123", "f-1")
+        .await
+        .expect("uploaded");
+
+    db::backup::mark_run_restored(pool, run.id)
+        .await
+        .expect("restored");
+
+    let r = db::backup::fetch_run(pool, run.id).await.unwrap().unwrap();
+    assert_eq!(r.status, "restored");
+    assert_eq!(r.size_bytes, Some(1024));
+    assert_eq!(r.checksum.as_deref(), Some("abc123"));
+    assert_eq!(r.remote_file_id.as_deref(), Some("f-1"));
+    assert!(r.error.is_none());
+    let finished = db::backup::list_finished_runs(pool, job.id).await.unwrap();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].id, run.id);
+}

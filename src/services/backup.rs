@@ -109,11 +109,84 @@ pub fn dump_command_params(run_id: i32, plan: &DumpPlan) -> Value {
     })
 }
 
-/// `backup` agent command payload for a restore.
-pub fn restore_command_params(plan: &RestorePlan) -> Value {
+/// `backup` agent command payload for a restore. `run_id` is the run whose
+/// archive is restored, so the agent's report can be matched back to it.
+pub fn restore_command_params(run_id: i32, plan: &RestorePlan) -> Value {
     json!({
         "action": "restore",
+        "run_id": run_id,
         "plan": plan,
+    })
+}
+
+/// What an agent's report of a `backup` command means for its `backup_run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupReport {
+    /// A dump finished: the run now has a stored archive.
+    Dumped {
+        run_id: i32,
+        size_bytes: i64,
+        checksum: String,
+        remote_file_id: String,
+    },
+    /// A dump failed: the run has no archive.
+    DumpFailed { run_id: i32, error: String },
+    /// A restore of the run's archive finished.
+    Restored { run_id: i32 },
+    /// A restore failed. The run's archive is still there and still valid,
+    /// so the run itself is left as it is.
+    RestoreFailed { run_id: i32, error: String },
+}
+
+/// Read a `backup` command report. `None` when the command carries no
+/// `run_id` (nothing to update).
+pub fn backup_report(
+    parameters: Option<&Value>,
+    success: bool,
+    result: Option<&Value>,
+) -> Option<BackupReport> {
+    let params = parameters?;
+    let run_id = i32::try_from(params.get("run_id")?.as_i64()?).ok()?;
+    let is_restore = params.get("action").and_then(|v| v.as_str()) == Some("restore");
+    let error = || {
+        result
+            .and_then(|r| r.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(if is_restore {
+                "restore failed"
+            } else {
+                "backup failed"
+            })
+            .to_string()
+    };
+    Some(match (is_restore, success) {
+        (true, true) => BackupReport::Restored { run_id },
+        (true, false) => BackupReport::RestoreFailed {
+            run_id,
+            error: error(),
+        },
+        (false, true) => {
+            let str_field = |k: &str| {
+                result
+                    .and_then(|r| r.get(k))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            BackupReport::Dumped {
+                run_id,
+                size_bytes: result
+                    .and_then(|r| r.get("size_bytes"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                checksum: str_field("checksum"),
+                remote_file_id: str_field("remote_file_id"),
+            }
+        }
+        (false, false) => BackupReport::DumpFailed {
+            run_id,
+            error: error(),
+        },
     })
 }
 
@@ -143,13 +216,14 @@ pub async fn enqueue_backup_run(
 pub async fn enqueue_restore(
     pool: &PgPool,
     deployment_id: i32,
+    run_id: i32,
     job: &BackupJob,
     destination: &BackupDestination,
     remote_file_id: &str,
     token_url: &str,
 ) -> Result<String, String> {
     let plan = restore_plan_for(job, destination, remote_file_id, token_url)?;
-    let params = restore_command_params(&plan);
+    let params = restore_command_params(run_id, &plan);
 
     let dispatcher = AgentDispatcher::new(pool);
     dispatcher
@@ -301,5 +375,80 @@ mod tests {
     #[test]
     fn test_unknown_source_is_rejected() {
         assert!(spec_for(&job("oracle", "x", None)).is_err());
+    }
+
+    #[test]
+    fn test_restore_command_params_carry_the_run_id() {
+        let plan = restore_plan_for(
+            &job("postgres", "db", Some("shop")),
+            &destination(),
+            "f-9",
+            "https://auth/token",
+        )
+        .unwrap();
+        let params = restore_command_params(42, &plan);
+        assert_eq!(params["action"], "restore");
+        assert_eq!(params["run_id"], 42);
+    }
+
+    #[test]
+    fn test_backup_report_of_a_finished_restore_is_restored() {
+        let params = json!({"action": "restore", "run_id": 5});
+        assert_eq!(
+            backup_report(Some(&params), true, Some(&json!({}))),
+            Some(BackupReport::Restored { run_id: 5 })
+        );
+    }
+
+    #[test]
+    fn test_backup_report_of_a_failed_restore_keeps_the_error() {
+        let params = json!({"action": "restore", "run_id": 5});
+        assert_eq!(
+            backup_report(
+                Some(&params),
+                false,
+                Some(&json!({"error": "pg_restore: exit 1"}))
+            ),
+            Some(BackupReport::RestoreFailed {
+                run_id: 5,
+                error: "pg_restore: exit 1".to_string()
+            })
+        );
+        assert_eq!(
+            backup_report(Some(&params), false, None),
+            Some(BackupReport::RestoreFailed {
+                run_id: 5,
+                error: "restore failed".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn test_backup_report_of_a_dump_reads_the_stored_archive() {
+        let params = json!({"action": "dump", "run_id": 3});
+        let result = json!({"size_bytes": 2048, "checksum": "c1", "remote_file_id": "f-3"});
+        assert_eq!(
+            backup_report(Some(&params), true, Some(&result)),
+            Some(BackupReport::Dumped {
+                run_id: 3,
+                size_bytes: 2048,
+                checksum: "c1".to_string(),
+                remote_file_id: "f-3".to_string()
+            })
+        );
+        assert_eq!(
+            backup_report(Some(&params), false, None),
+            Some(BackupReport::DumpFailed {
+                run_id: 3,
+                error: "backup failed".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn test_backup_report_without_run_id_is_ignored() {
+        let params = json!({"action": "restore"});
+        assert_eq!(backup_report(Some(&params), true, None), None);
+        assert_eq!(backup_report(None, true, None), None);
     }
 }
