@@ -95,6 +95,7 @@ pub fn user_from_jwt_claims(claims: &JwtClaims) -> models::User {
         first_name: "Service".to_string(),
         last_name: "Account".to_string(),
         mfa_verified: false,
+        suspended: false,
         access_token: None,
     }
 }

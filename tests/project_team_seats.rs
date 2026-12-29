@@ -1491,6 +1491,7 @@ async fn a_member_gets_the_deployment_report_only_with_server_access() {
         role: "group_user".to_string(),
         email_confirmed: true,
         mfa_verified: false,
+        suspended: false,
         access_token: None,
     };
 

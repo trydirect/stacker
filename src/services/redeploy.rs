@@ -141,6 +141,7 @@ pub fn webhook_acting_user(user_id: &str) -> models::User {
         role: "group_user".to_string(),
         email_confirmed: true,
         mfa_verified: false,
+        suspended: false,
         access_token: None,
     }
 }

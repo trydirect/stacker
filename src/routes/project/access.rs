@@ -176,6 +176,7 @@ pub async fn acting_user(
         role: user.role.clone(),
         email_confirmed: true,
         mfa_verified: user.mfa_verified,
+        suspended: user.suspended,
         access_token: user.access_token.clone(),
     })
 }
@@ -253,6 +254,7 @@ mod tests {
             role: "group_user".to_string(),
             email_confirmed: true,
             mfa_verified: false,
+            suspended: false,
             access_token: None,
         };
         assert_eq!(

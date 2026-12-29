@@ -124,6 +124,7 @@ pub async fn try_agent(req: &mut ServiceRequest) -> Result<bool, String> {
         email: format!("agent+{}@system.local", agent.deployment_hash),
         email_confirmed: true,
         mfa_verified: false,
+        suspended: false,
         access_token: None,
     };
 

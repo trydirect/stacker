@@ -494,6 +494,12 @@ impl ToolRegistry {
             return Err("Forbidden: MCP tool call is not allowed by ACL".to_string());
         }
 
+        // Tools that change state are the MFA-gated ones; a suspended account
+        // may still call the read tools.
+        if policy.requires_mfa && user.suspended {
+            return Err("Forbidden: the account is suspended".to_string());
+        }
+
         if policy.requires_mfa && !user.has_verified_mfa() {
             return Err("Two-factor authentication is required for this MCP tool".to_string());
         }
@@ -683,5 +689,78 @@ mod tests {
         let registry = ToolRegistry::new();
 
         assert!(registry.access_policy("unknown_tool").is_none());
+    }
+}
+
+#[cfg(test)]
+mod suspended_tests {
+    use super::*;
+
+    async fn casbin_granting(tools: &[&str]) -> CasbinService {
+        use actix_casbin_auth::casbin::{DefaultModel, MemoryAdapter, MgmtApi};
+
+        let model = DefaultModel::from_file("access_control.conf.dist")
+            .await
+            .expect("casbin model");
+        let service = CasbinService::new(model, MemoryAdapter::default())
+            .await
+            .expect("casbin service");
+        for tool in tools {
+            service
+                .write()
+                .await
+                .add_policy(vec![
+                    "group_user".to_string(),
+                    format!("/mcp/tools/{tool}"),
+                    MCP_TOOL_ACTION.to_string(),
+                ])
+                .await
+                .expect("add policy");
+        }
+        service
+    }
+
+    fn mcp_user(suspended: bool) -> models::User {
+        models::User {
+            id: "u1".to_string(),
+            first_name: "Test".to_string(),
+            last_name: "User".to_string(),
+            email: "u@example.com".to_string(),
+            role: "group_user".to_string(),
+            email_confirmed: true,
+            mfa_verified: true,
+            suspended,
+            access_token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suspended_account_cannot_call_a_tool_that_changes_state() {
+        // Pentest 2026-12-28 #16: suspension was enforced only by the SPA.
+        let registry = ToolRegistry::new();
+        let casbin = casbin_granting(&["stop_container", "list_pipes"]).await;
+
+        let refused = registry
+            .authorize_call("stop_container", &mcp_user(true), casbin.clone())
+            .await;
+        assert_eq!(
+            refused,
+            Err("Forbidden: the account is suspended".to_string())
+        );
+
+        assert_eq!(
+            registry
+                .authorize_call("list_pipes", &mcp_user(true), casbin.clone())
+                .await,
+            Ok(()),
+            "a suspended account may still read"
+        );
+        assert_eq!(
+            registry
+                .authorize_call("stop_container", &mcp_user(false), casbin)
+                .await,
+            Ok(()),
+            "an active account with MFA is not affected"
+        );
     }
 }

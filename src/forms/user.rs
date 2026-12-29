@@ -150,6 +150,10 @@ pub struct SuspensionHints {
 /// whichever role `role` carries.
 const ACCESS_ROLES: [&str; 4] = ["root", "vendor", "creator", "user"];
 
+/// The `/me` role of an account that is suspended (pending deletion). It is
+/// never the access role; it makes the account read-only (`User::suspended`).
+pub const SUSPENDED_ROLE: &str = "suspended";
+
 fn access_role(role: String, roles: &[String]) -> String {
     for candidate in ACCESS_ROLES {
         if roles.iter().any(|r| r == candidate) {
@@ -162,6 +166,7 @@ fn access_role(role: String, roles: &[String]) -> String {
 impl TryInto<UserModel> for UserForm {
     type Error = String;
     fn try_into(self) -> Result<UserModel, Self::Error> {
+        let suspended = self.user.roles.iter().any(|r| r == SUSPENDED_ROLE);
         Ok(UserModel {
             id: self.user.id,
             first_name: self.user.first_name.unwrap_or("Noname".to_string()),
@@ -169,6 +174,7 @@ impl TryInto<UserModel> for UserForm {
             email: self.user.email,
             email_confirmed: self.user.email_confirmed,
             role: access_role(self.user.role, &self.user.roles),
+            suspended,
             mfa_verified: self.user.mfa_verified.unwrap_or(false)
                 || self.user.two_factor_verified.unwrap_or(false),
             access_token: None,
@@ -233,5 +239,19 @@ mod tests {
         assert_eq!(listed(&["user", "suspended"]).role, "user");
         assert_eq!(listed(&["delete_requested", "creator"]).role, "creator");
         assert_eq!(listed(&["guest", "vendor"]).role, "vendor");
+    }
+
+    #[test]
+    fn suspended_role_marks_the_account_suspended_not_the_access_role() {
+        // Pentest 2026-12-28 #16: a suspended account kept full write access.
+        let suspended = me(serde_json::json!(["user", "suspended"]));
+        assert!(suspended.suspended);
+        assert_eq!(suspended.role, "user", "reads keep the user's access role");
+
+        assert!(!me(serde_json::json!(["creator", "user"])).suspended);
+        assert!(
+            !me(serde_json::Value::Null).suspended,
+            "an older /me without `roles`"
+        );
     }
 }

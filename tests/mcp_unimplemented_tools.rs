@@ -29,6 +29,7 @@ fn context(pool: &sqlx::PgPool) -> ToolContext {
             role: "group_user".to_string(),
             email_confirmed: true,
             mfa_verified: true,
+            suspended: false,
             access_token: None,
         }),
         pg_pool: pool.clone(),

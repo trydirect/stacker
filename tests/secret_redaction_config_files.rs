@@ -606,6 +606,7 @@ async fn mcp_list_project_apps_masks_environment() {
             role: "group_user".to_string(),
             email_confirmed: true,
             mfa_verified: true,
+            suspended: false,
             access_token: None,
         }),
         pg_pool: app.db_pool.clone(),
