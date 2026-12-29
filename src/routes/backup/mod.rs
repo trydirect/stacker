@@ -358,20 +358,26 @@ pub async fn trigger_run(
         .next()
         .ok_or_else(|| JsonResponse::bad_request("Project has no deployment to back up"))?;
 
-    // The OAuth2 token endpoint of the storage auth provider (not a secret).
-    let token_url = std::env::var("BACKUP_TOKEN_URL").unwrap_or_default();
-    if token_url.is_empty() {
-        return Err(JsonResponse::internal_server_error(
-            "backup token endpoint is not configured (BACKUP_TOKEN_URL)",
-        ));
-    }
+    // The OAuth2 token endpoint and scope of the storage auth provider (not secrets).
+    let token = crate::services::backup::TokenEndpoint::from_env()
+        .map_err(JsonResponse::internal_server_error)?;
+    // B4: a short-lived token for this run only; it travels in the command
+    // and is scrubbed once the command is final.
+    let run_token = crate::services::backup::mint_run_token(&dest, &token)
+        .await
+        .map_err(|e| {
+            JsonResponse::internal_server_error(format!(
+                "could not get a backup storage token: {}",
+                e
+            ))
+        })?;
 
     let (run_id, command_id) = crate::services::backup::enqueue_backup_run(
         pg_pool.get_ref(),
         deployment.id,
         &job,
         &dest,
-        &token_url,
+        &run_token,
     )
     .await
     .map_err(JsonResponse::internal_server_error)?;
@@ -416,12 +422,19 @@ pub async fn trigger_restore(
         .next()
         .ok_or_else(|| JsonResponse::bad_request("Project has no deployment to restore into"))?;
 
-    let token_url = std::env::var("BACKUP_TOKEN_URL").unwrap_or_default();
-    if token_url.is_empty() {
-        return Err(JsonResponse::internal_server_error(
-            "backup token endpoint is not configured (BACKUP_TOKEN_URL)",
-        ));
-    }
+    // The OAuth2 token endpoint and scope of the storage auth provider (not secrets).
+    let token = crate::services::backup::TokenEndpoint::from_env()
+        .map_err(JsonResponse::internal_server_error)?;
+    // B4: a short-lived token for this run only; it travels in the command
+    // and is scrubbed once the command is final.
+    let run_token = crate::services::backup::mint_run_token(&dest, &token)
+        .await
+        .map_err(|e| {
+            JsonResponse::internal_server_error(format!(
+                "could not get a backup storage token: {}",
+                e
+            ))
+        })?;
 
     let command_id = crate::services::backup::enqueue_restore(
         pg_pool.get_ref(),
@@ -430,7 +443,7 @@ pub async fn trigger_restore(
         &job,
         &dest,
         file_id,
-        &token_url,
+        &run_token,
     )
     .await
     .map_err(JsonResponse::internal_server_error)?;

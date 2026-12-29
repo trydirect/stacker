@@ -55,6 +55,28 @@ BDD scenarios: `config/shared-fixtures/features/backups.feature`.
 - **B2:** retention — 7 daily + 4 weekly copies.
 - **B3:** storage-side hardening is an external task owned by the storage
   project; until it is closed, the integration is not enabled in production.
+- **B4 (2026-12-29): a short-lived token per run, in the command.** The
+  long-lived storage credentials (ZITADEL machine user client id/secret) stay
+  in Stacker (env now, Vault per user later). For every dump/restore Stacker
+  mints an access token (`client_credentials`, scope `BACKUP_TOKEN_SCOPE` =
+  the upload audience), sends it as `backup_token` in the command parameters,
+  and the plan's auth is `Bearer { token_env: "BACKUP_TOKEN" }`. The agent sets
+  `BACKUP_TOKEN` for that run only and never persists it. `backup_token` is in
+  `db::command::SECRET_PARAMETER_KEYS` (scrubbed in every final state) and is
+  masked in command views (`_token` suffix).
+  **Why:** the customer's server is the least trusted place - a leak there
+  costs a token that expires in hours for one account, not standing access to
+  the backups; rotation/revocation happens in one place (Vault + ZITADEL)
+  without touching servers; no separate channel to write agent env is needed
+  (server access only through Stacker); it is what the contract always said
+  (`backups-storage.json`: "the per-run bearer token arrives via the
+  environment"). Rejected: credentials in the agent env
+  (the storage project's original integration plan), a secret in the command (long-lived secret
+  in the queue and on the server).
+  **Transitional:** until per-user storage accounts exist the token is minted
+  with Stacker's `BACKUP_CLIENT_ID`/`BACKUP_CLIENT_SECRET` (one service
+  account, no isolation between users) - do not enable for customer stacks.
+  Full decision record: `config/PLAN-backups.md` ("Go-live", B4).
 
 ## Architecture
 
@@ -70,7 +92,8 @@ target tomorrow):
   field + literal fields, e.g. `device_id=$AGENT_ID`).
 - `Auth`: `none`, `bearer`, `client_credentials` (OAuth2 service account), or
   `basic`. Credentials are referenced by env-var *name*, never carried as
-  values in the plan.
+  values in the plan. Production plans use `bearer` with the per-run token
+  (B4); `client_credentials` remains for the bare-URL call form.
 - The agent interprets the plan generically (runs the process, streams the
   archive to the backend with its native HTTP client).
 
@@ -118,7 +141,11 @@ emitted on completion and delivered to the project's notification channels.
 **Notes**
 - Restore targets the project's current deployment (its container/volume).
   Restoring into a different server is out of scope.
-- If `BACKUP_TOKEN_URL` / the destination credentials are not configured, the
-  trigger answers an error instead of queuing.
+- If `BACKUP_TOKEN_URL`, `BACKUP_TOKEN_SCOPE` or the destination credentials
+  are not configured, the trigger answers an error instead of queuing (the
+  scheduler skips the due job with a warning).
+- `BACKUP_TOKEN_SCOPE` selects the token's audience; the storage service
+  rejects any other. For ZITADEL:
+  `openid urn:zitadel:iam:org:project:id:<project id>:aud`.
 - For a full-DB restore, put the app in maintenance / stop writers first to
   avoid a torn state.
