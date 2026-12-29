@@ -426,6 +426,7 @@ pub async fn trigger_restore(
     let command_id = crate::services::backup::enqueue_restore(
         pg_pool.get_ref(),
         deployment.id,
+        run_id,
         &job,
         &dest,
         file_id,
