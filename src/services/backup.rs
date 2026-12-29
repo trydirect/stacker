@@ -76,18 +76,98 @@ impl From<&TokenEndpoint> for TokenEndpoint {
     }
 }
 
+/// Env-var name the agent resolves the per-run token into (decision B4,
+/// `config/PLAN-backups.md`: Stacker mints a short-lived token per run; the
+/// server never holds the long-lived storage credentials).
+pub const BACKUP_TOKEN_ENV: &str = "BACKUP_TOKEN";
+/// Command parameter carrying the per-run token. A secret: scrubbed from the
+/// stored parameters in every final state (`db::command::SECRET_PARAMETER_KEYS`)
+/// and masked in command views (`_token` suffix).
+pub const BACKUP_TOKEN_PARAM: &str = "backup_token";
+
+/// How the agent authenticates to storage in a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanAuth {
+    /// The agent fetches its own token with credentials from its environment
+    /// (the shape before B4; kept for the bare-URL call form).
+    ClientCredentials(TokenEndpoint),
+    /// B4: the token arrives in the command (`backup_token`) and the agent
+    /// sends it as `Authorization: Bearer` from `$BACKUP_TOKEN`.
+    PerRunToken,
+}
+
+impl From<&str> for PlanAuth {
+    fn from(url: &str) -> Self {
+        PlanAuth::ClientCredentials(TokenEndpoint::from(url))
+    }
+}
+
+impl From<&TokenEndpoint> for PlanAuth {
+    fn from(token: &TokenEndpoint) -> Self {
+        PlanAuth::ClientCredentials(token.clone())
+    }
+}
+
+impl PlanAuth {
+    fn auth(&self) -> Auth {
+        match self {
+            PlanAuth::ClientCredentials(token) => Auth::ClientCredentials {
+                token_url: token.url.clone(),
+                client_id_env: "BACKUP_CLIENT_ID".to_string(),
+                client_secret_env: "BACKUP_CLIENT_SECRET".to_string(),
+                scope: Some(token.scope.clone()),
+            },
+            PlanAuth::PerRunToken => Auth::Bearer {
+                token_env: BACKUP_TOKEN_ENV.to_string(),
+            },
+        }
+    }
+}
+
+/// Add the per-run token to `backup` command parameters.
+pub fn with_backup_token(mut params: Value, token: &str) -> Value {
+    params[BACKUP_TOKEN_PARAM] = json!(token);
+    params
+}
+
+/// Mint the per-run storage token (B4). Transitional: Stacker's own
+/// `BACKUP_CLIENT_ID`/`BACKUP_CLIENT_SECRET` (one service account, no
+/// isolation between users - not for customer stacks until per-user
+/// accounts exist, `config/PLAN-backups.md` "Переходный шаг").
+pub async fn mint_run_token(
+    destination: &BackupDestination,
+    token: &TokenEndpoint,
+) -> Result<String, String> {
+    let client_id = std::env::var("BACKUP_CLIENT_ID").unwrap_or_default();
+    let client_secret = std::env::var("BACKUP_CLIENT_SECRET").unwrap_or_default();
+    if client_id.trim().is_empty() || client_secret.trim().is_empty() {
+        return Err(
+            "backup storage credentials are not configured (BACKUP_CLIENT_ID / BACKUP_CLIENT_SECRET)"
+                .to_string(),
+        );
+    }
+    let mut client = crate::services::storage::StorageClient::new(
+        &destination.endpoint,
+        &token.url,
+        client_id,
+        client_secret,
+    )
+    .with_scope(&token.scope);
+    client.access_token().await
+}
+
 /// The upload protocol for a destination. The form/auth shape is data, so a
 /// different backend (e.g. a restic or S3 target) swaps this builder without
 /// touching the dump logic.
 ///
-/// `token_url` is the OAuth2 token endpoint of the auth provider; the client
-/// id/secret and the agent's device id are referenced by env-var name and
-/// resolved by the agent at run time.
+/// `auth` decides how the agent authenticates: production uses
+/// [`PlanAuth::PerRunToken`] (B4); the agent's device id is referenced by
+/// env-var name and resolved by the agent at run time.
 pub fn upload_target_for(
     destination: &BackupDestination,
-    token: impl Into<TokenEndpoint>,
+    auth: impl Into<PlanAuth>,
 ) -> UploadTarget {
-    let token = token.into();
+    let auth = auth.into();
     UploadTarget {
         url: format!("{}/upload", destination.endpoint.trim_end_matches('/')),
         body: UploadBody::Multipart {
@@ -97,12 +177,7 @@ pub fn upload_target_for(
                 value: "$AGENT_ID".to_string(),
             }],
         },
-        auth: Auth::ClientCredentials {
-            token_url: token.url.clone(),
-            client_id_env: "BACKUP_CLIENT_ID".to_string(),
-            client_secret_env: "BACKUP_CLIENT_SECRET".to_string(),
-            scope: Some(token.scope.clone()),
-        },
+        auth: auth.auth(),
         headers: Vec::new(),
     }
 }
@@ -111,21 +186,16 @@ pub fn upload_target_for(
 pub fn download_target_for(
     destination: &BackupDestination,
     remote_file_id: &str,
-    token: impl Into<TokenEndpoint>,
+    auth: impl Into<PlanAuth>,
 ) -> DownloadTarget {
-    let token = token.into();
+    let auth = auth.into();
     DownloadTarget {
         url: format!(
             "{}/upload/files/{}",
             destination.endpoint.trim_end_matches('/'),
             remote_file_id
         ),
-        auth: Auth::ClientCredentials {
-            token_url: token.url.clone(),
-            client_id_env: "BACKUP_CLIENT_ID".to_string(),
-            client_secret_env: "BACKUP_CLIENT_SECRET".to_string(),
-            scope: Some(token.scope.clone()),
-        },
+        auth: auth.auth(),
         headers: Vec::new(),
     }
 }
@@ -134,10 +204,10 @@ pub fn download_target_for(
 pub fn dump_plan_for(
     job: &BackupJob,
     destination: &BackupDestination,
-    token: impl Into<TokenEndpoint>,
+    auth: impl Into<PlanAuth>,
 ) -> Result<DumpPlan, String> {
     let spec = spec_for(job)?;
-    build_dump_plan(&spec, upload_target_for(destination, token))
+    build_dump_plan(&spec, upload_target_for(destination, auth))
 }
 
 /// Build the restore plan for a job + destination and a stored file id.
@@ -145,12 +215,12 @@ pub fn restore_plan_for(
     job: &BackupJob,
     destination: &BackupDestination,
     remote_file_id: &str,
-    token: impl Into<TokenEndpoint>,
+    auth: impl Into<PlanAuth>,
 ) -> Result<RestorePlan, String> {
     let spec = spec_for(job)?;
     build_restore_plan(
         &spec,
-        download_target_for(destination, remote_file_id, token),
+        download_target_for(destination, remote_file_id, auth),
     )
 }
 
@@ -251,11 +321,11 @@ pub async fn enqueue_backup_run(
     deployment_id: i32,
     job: &BackupJob,
     destination: &BackupDestination,
-    token: &TokenEndpoint,
+    run_token: &str,
 ) -> Result<(i32, String), String> {
-    let plan = dump_plan_for(job, destination, token)?;
+    let plan = dump_plan_for(job, destination, PlanAuth::PerRunToken)?;
     let run = db::backup::insert_run(pool, job.id, job.project_id).await?;
-    let params = dump_command_params(run.id, &plan);
+    let params = with_backup_token(dump_command_params(run.id, &plan), run_token);
 
     let dispatcher = AgentDispatcher::new(pool);
     let command_id = dispatcher
@@ -274,10 +344,10 @@ pub async fn enqueue_restore(
     job: &BackupJob,
     destination: &BackupDestination,
     remote_file_id: &str,
-    token: &TokenEndpoint,
+    run_token: &str,
 ) -> Result<String, String> {
-    let plan = restore_plan_for(job, destination, remote_file_id, token)?;
-    let params = restore_command_params(run_id, &plan);
+    let plan = restore_plan_for(job, destination, remote_file_id, PlanAuth::PerRunToken)?;
+    let params = with_backup_token(restore_command_params(run_id, &plan), run_token);
 
     let dispatcher = AgentDispatcher::new(pool);
     dispatcher
@@ -539,6 +609,56 @@ mod tests {
             scope_of(&download.auth).as_deref(),
             Some(token.scope.as_str())
         );
+    }
+
+    #[test]
+    fn test_per_run_token_plan_uses_bearer_from_backup_token_env() {
+        let job = job("postgres", "shop-postgres-1", Some("shop"));
+        let dump = dump_plan_for(&job, &destination(), PlanAuth::PerRunToken).unwrap();
+        assert_eq!(
+            dump.upload.auth,
+            Auth::Bearer {
+                token_env: "BACKUP_TOKEN".to_string()
+            }
+        );
+        let restore = restore_plan_for(&job, &destination(), "f-1", PlanAuth::PerRunToken).unwrap();
+        assert_eq!(
+            restore.download.auth,
+            Auth::Bearer {
+                token_env: "BACKUP_TOKEN".to_string()
+            }
+        );
+        // The plan itself never carries a credential.
+        let serialized = serde_json::to_string(&dump).unwrap();
+        assert!(!serialized.contains("BACKUP_CLIENT_SECRET"));
+    }
+
+    #[test]
+    fn test_backup_token_rides_next_to_the_plan_and_is_masked_in_views() {
+        let job = job("postgres", "shop-postgres-1", Some("shop"));
+        let plan = dump_plan_for(&job, &destination(), PlanAuth::PerRunToken).unwrap();
+        let params = with_backup_token(dump_command_params(42, &plan), "eyJ-run-token");
+        assert_eq!(params["backup_token"], "eyJ-run-token");
+        assert_eq!(params["run_id"], 42);
+        assert!(!params["plan"].to_string().contains("eyJ-run-token"));
+
+        let view = crate::models::Command::new(
+            "cmd-1".to_string(),
+            "hash".to_string(),
+            "backup".to_string(),
+            "user".to_string(),
+        )
+        .with_parameters(params)
+        .redacted_for_view()
+        .parameters
+        .expect("parameters");
+        assert_ne!(view["backup_token"], "eyJ-run-token");
+        assert!(!view.to_string().contains("eyJ-run-token"));
+    }
+
+    #[test]
+    fn test_backup_token_is_a_scrubbed_secret_parameter() {
+        assert!(crate::db::command::SECRET_PARAMETER_KEYS.contains(&BACKUP_TOKEN_PARAM));
     }
 
     #[test]

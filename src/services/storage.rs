@@ -66,6 +66,12 @@ impl StorageClient {
         form
     }
 
+    /// A bearer token for this client's credentials and scope (B4: minted by
+    /// Stacker and handed to the agent for one run).
+    pub async fn access_token(&mut self) -> Result<String, String> {
+        self.bearer().await
+    }
+
     /// Obtain (and cache) a bearer token via OAuth2 `client_credentials`.
     async fn bearer(&mut self) -> Result<String, String> {
         if let Some(token) = &self.token {
@@ -264,6 +270,19 @@ mod tests {
             "csecret",
         );
         assert!(client.delete_file("f-3").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_access_token_returns_the_minted_token() {
+        let server = MockServer::start().await;
+        token_mock(&server).await;
+        let mut client = StorageClient::new(
+            server.uri(),
+            format!("{}/oauth/token", server.uri()),
+            "cid",
+            "csecret",
+        );
+        assert_eq!(client.access_token().await.unwrap(), "tok-123");
     }
 
     #[tokio::test]

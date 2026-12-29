@@ -524,7 +524,8 @@ pub async fn cancel(pool: &PgPool, command_id: &str) -> Result<Command, String> 
 /// a repository token (`build_release`), the deployment's runtime env
 /// (`build_release`, `deploy_app`) and a registry credential (`deploy_app`).
 /// None of them may stay in the stored command once it reached a final state.
-pub const SECRET_PARAMETER_KEYS: [&str; 3] = ["git_token", "env_vars", "registry_auth"];
+pub const SECRET_PARAMETER_KEYS: [&str; 4] =
+    ["git_token", "env_vars", "registry_auth", "backup_token"];
 
 /// Remove [`SECRET_PARAMETER_KEYS`] from the stored parameters of one command
 /// of `deployment_hash`. Called on every transition to a final state: the
