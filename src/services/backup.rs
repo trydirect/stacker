@@ -27,6 +27,55 @@ pub fn spec_for(job: &BackupJob) -> Result<BackupSpec, String> {
     })
 }
 
+/// The storage auth provider's OAuth2 token endpoint and the scope the token
+/// is requested with. The scope decides the token's audience: the storage
+/// service rejects a token whose audience is not its own (ZITADEL needs
+/// `openid urn:zitadel:iam:org:project:id:<project>:aud`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenEndpoint {
+    pub url: String,
+    pub scope: String,
+}
+
+impl TokenEndpoint {
+    /// `BACKUP_TOKEN_URL` and `BACKUP_TOKEN_SCOPE`, both required.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_values(
+            std::env::var("BACKUP_TOKEN_URL").ok(),
+            std::env::var("BACKUP_TOKEN_SCOPE").ok(),
+        )
+    }
+
+    pub fn from_values(url: Option<String>, scope: Option<String>) -> Result<Self, String> {
+        let url = url.map(|v| v.trim().to_string()).unwrap_or_default();
+        if url.is_empty() {
+            return Err("backup token endpoint is not configured (BACKUP_TOKEN_URL)".to_string());
+        }
+        let scope = scope.map(|v| v.trim().to_string()).unwrap_or_default();
+        if scope.is_empty() {
+            return Err("backup token scope is not configured (BACKUP_TOKEN_SCOPE)".to_string());
+        }
+        Ok(Self { url, scope })
+    }
+}
+
+/// A bare token URL with the plain `openid` scope (the shape before
+/// `BACKUP_TOKEN_SCOPE`; production paths use [`TokenEndpoint::from_env`]).
+impl From<&str> for TokenEndpoint {
+    fn from(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            scope: "openid".to_string(),
+        }
+    }
+}
+
+impl From<&TokenEndpoint> for TokenEndpoint {
+    fn from(token: &TokenEndpoint) -> Self {
+        token.clone()
+    }
+}
+
 /// The upload protocol for a destination. The form/auth shape is data, so a
 /// different backend (e.g. a restic or S3 target) swaps this builder without
 /// touching the dump logic.
@@ -34,7 +83,11 @@ pub fn spec_for(job: &BackupJob) -> Result<BackupSpec, String> {
 /// `token_url` is the OAuth2 token endpoint of the auth provider; the client
 /// id/secret and the agent's device id are referenced by env-var name and
 /// resolved by the agent at run time.
-pub fn upload_target_for(destination: &BackupDestination, token_url: &str) -> UploadTarget {
+pub fn upload_target_for(
+    destination: &BackupDestination,
+    token: impl Into<TokenEndpoint>,
+) -> UploadTarget {
+    let token = token.into();
     UploadTarget {
         url: format!("{}/upload", destination.endpoint.trim_end_matches('/')),
         body: UploadBody::Multipart {
@@ -45,10 +98,10 @@ pub fn upload_target_for(destination: &BackupDestination, token_url: &str) -> Up
             }],
         },
         auth: Auth::ClientCredentials {
-            token_url: token_url.to_string(),
+            token_url: token.url.clone(),
             client_id_env: "BACKUP_CLIENT_ID".to_string(),
             client_secret_env: "BACKUP_CLIENT_SECRET".to_string(),
-            scope: Some("openid".to_string()),
+            scope: Some(token.scope.clone()),
         },
         headers: Vec::new(),
     }
@@ -58,8 +111,9 @@ pub fn upload_target_for(destination: &BackupDestination, token_url: &str) -> Up
 pub fn download_target_for(
     destination: &BackupDestination,
     remote_file_id: &str,
-    token_url: &str,
+    token: impl Into<TokenEndpoint>,
 ) -> DownloadTarget {
+    let token = token.into();
     DownloadTarget {
         url: format!(
             "{}/upload/files/{}",
@@ -67,10 +121,10 @@ pub fn download_target_for(
             remote_file_id
         ),
         auth: Auth::ClientCredentials {
-            token_url: token_url.to_string(),
+            token_url: token.url.clone(),
             client_id_env: "BACKUP_CLIENT_ID".to_string(),
             client_secret_env: "BACKUP_CLIENT_SECRET".to_string(),
-            scope: Some("openid".to_string()),
+            scope: Some(token.scope.clone()),
         },
         headers: Vec::new(),
     }
@@ -80,10 +134,10 @@ pub fn download_target_for(
 pub fn dump_plan_for(
     job: &BackupJob,
     destination: &BackupDestination,
-    token_url: &str,
+    token: impl Into<TokenEndpoint>,
 ) -> Result<DumpPlan, String> {
     let spec = spec_for(job)?;
-    build_dump_plan(&spec, upload_target_for(destination, token_url))
+    build_dump_plan(&spec, upload_target_for(destination, token))
 }
 
 /// Build the restore plan for a job + destination and a stored file id.
@@ -91,12 +145,12 @@ pub fn restore_plan_for(
     job: &BackupJob,
     destination: &BackupDestination,
     remote_file_id: &str,
-    token_url: &str,
+    token: impl Into<TokenEndpoint>,
 ) -> Result<RestorePlan, String> {
     let spec = spec_for(job)?;
     build_restore_plan(
         &spec,
-        download_target_for(destination, remote_file_id, token_url),
+        download_target_for(destination, remote_file_id, token),
     )
 }
 
@@ -197,9 +251,9 @@ pub async fn enqueue_backup_run(
     deployment_id: i32,
     job: &BackupJob,
     destination: &BackupDestination,
-    token_url: &str,
+    token: &TokenEndpoint,
 ) -> Result<(i32, String), String> {
-    let plan = dump_plan_for(job, destination, token_url)?;
+    let plan = dump_plan_for(job, destination, token)?;
     let run = db::backup::insert_run(pool, job.id, job.project_id).await?;
     let params = dump_command_params(run.id, &plan);
 
@@ -220,9 +274,9 @@ pub async fn enqueue_restore(
     job: &BackupJob,
     destination: &BackupDestination,
     remote_file_id: &str,
-    token_url: &str,
+    token: &TokenEndpoint,
 ) -> Result<String, String> {
-    let plan = restore_plan_for(job, destination, remote_file_id, token_url)?;
+    let plan = restore_plan_for(job, destination, remote_file_id, token)?;
     let params = restore_command_params(run_id, &plan);
 
     let dispatcher = AgentDispatcher::new(pool);
@@ -442,6 +496,48 @@ mod tests {
                 run_id: 3,
                 error: "backup failed".to_string()
             })
+        );
+    }
+
+    #[test]
+    fn test_token_endpoint_requires_url_and_scope() {
+        let aud = "openid urn:zitadel:iam:org:project:id:42:aud";
+        assert_eq!(
+            TokenEndpoint::from_values(Some("https://login/token".into()), Some(aud.into())),
+            Ok(TokenEndpoint {
+                url: "https://login/token".into(),
+                scope: aud.into()
+            })
+        );
+        assert!(TokenEndpoint::from_values(None, Some(aud.into()))
+            .unwrap_err()
+            .contains("BACKUP_TOKEN_URL"));
+        assert!(
+            TokenEndpoint::from_values(Some("https://login/token".into()), Some("  ".into()))
+                .unwrap_err()
+                .contains("BACKUP_TOKEN_SCOPE")
+        );
+    }
+
+    #[test]
+    fn test_upload_and_download_use_the_configured_scope() {
+        let token = TokenEndpoint {
+            url: "https://login/token".into(),
+            scope: "openid urn:zitadel:iam:org:project:id:42:aud".into(),
+        };
+        let scope_of = |auth: &Auth| match auth {
+            Auth::ClientCredentials { scope, .. } => scope.clone(),
+            _ => panic!("expected client_credentials"),
+        };
+        let upload = upload_target_for(&destination(), &token);
+        assert_eq!(
+            scope_of(&upload.auth).as_deref(),
+            Some(token.scope.as_str())
+        );
+        let download = download_target_for(&destination(), "f-1", &token);
+        assert_eq!(
+            scope_of(&download.auth).as_deref(),
+            Some(token.scope.as_str())
         );
     }
 

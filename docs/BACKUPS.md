@@ -118,7 +118,11 @@ emitted on completion and delivered to the project's notification channels.
 **Notes**
 - Restore targets the project's current deployment (its container/volume).
   Restoring into a different server is out of scope.
-- If `BACKUP_TOKEN_URL` / the destination credentials are not configured, the
-  trigger answers an error instead of queuing.
+- If `BACKUP_TOKEN_URL`, `BACKUP_TOKEN_SCOPE` or the destination credentials
+  are not configured, the trigger answers an error instead of queuing (the
+  scheduler skips the due job with a warning).
+- `BACKUP_TOKEN_SCOPE` selects the token's audience; the storage service
+  rejects any other. For ZITADEL:
+  `openid urn:zitadel:iam:org:project:id:<project id>:aud`.
 - For a full-DB restore, put the app in maintenance / stop writers first to
   avoid a torn state.
