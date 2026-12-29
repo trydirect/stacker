@@ -100,7 +100,16 @@ async fn tick(pool: &PgPool) -> Result<(), String> {
             continue;
         };
 
-        match backup_service::enqueue_backup_run(pool, deployment.id, &job, &dest, token).await {
+        // B4: a short-lived token for this run, minted per job run.
+        let run_token = match backup_service::mint_run_token(&dest, token).await {
+            Ok(run_token) => run_token,
+            Err(err) => {
+                tracing::warn!(job_id = job.id, "skipping due backup: {}", err);
+                continue;
+            }
+        };
+        match backup_service::enqueue_backup_run(pool, deployment.id, &job, &dest, &run_token).await
+        {
             Ok((run_id, command_id)) => tracing::info!(
                 job_id = job.id,
                 run_id,
