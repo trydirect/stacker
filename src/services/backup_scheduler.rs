@@ -61,7 +61,7 @@ fn parse_schedule(schedule: &str) -> Result<Schedule, cron::error::Error> {
 async fn tick(pool: &PgPool) -> Result<(), String> {
     let jobs = db::backup::list_enabled_jobs(pool).await?;
     let now = Utc::now();
-    let token_url = std::env::var("BACKUP_TOKEN_URL").unwrap_or_default();
+    let token = backup_service::TokenEndpoint::from_env();
 
     for job in jobs {
         // Retention runs every tick regardless of whether the job fires.
@@ -74,13 +74,13 @@ async fn tick(pool: &PgPool) -> Result<(), String> {
         if !is_due(&job.schedule, last_run, now) {
             continue;
         }
-        if token_url.is_empty() {
-            tracing::warn!(
-                job_id = job.id,
-                "BACKUP_TOKEN_URL not set; skipping due backup"
-            );
-            continue;
-        }
+        let token = match &token {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::warn!(job_id = job.id, %error, "skipping due backup");
+                continue;
+            }
+        };
         // Address the agent via the project's deployment.
         let deployments = db::deployment::fetch_by_project_id(pool, job.project_id)
             .await
@@ -100,8 +100,7 @@ async fn tick(pool: &PgPool) -> Result<(), String> {
             continue;
         };
 
-        match backup_service::enqueue_backup_run(pool, deployment.id, &job, &dest, &token_url).await
-        {
+        match backup_service::enqueue_backup_run(pool, deployment.id, &job, &dest, token).await {
             Ok((run_id, command_id)) => tracing::info!(
                 job_id = job.id,
                 run_id,
@@ -136,17 +135,18 @@ async fn apply_retention(pool: &PgPool, job: &BackupJob) {
 
     // Delete the pruned archives from storage (best-effort; the run is marked
     // pruned regardless so retention is idempotent).
-    let token_url = std::env::var("BACKUP_TOKEN_URL").unwrap_or_default();
+    let token = backup_service::TokenEndpoint::from_env();
     let client_id = std::env::var("BACKUP_CLIENT_ID").unwrap_or_default();
     let client_secret = std::env::var("BACKUP_CLIENT_SECRET").unwrap_or_default();
-    if !token_url.is_empty() && !client_id.is_empty() {
+    if let (Ok(token), false) = (&token, client_id.is_empty()) {
         if let Ok(Some(dest)) = db::backup::fetch_destination(pool, job.destination_id).await {
             let mut client = crate::services::storage::StorageClient::new(
                 &dest.endpoint,
-                &token_url,
+                &token.url,
                 &client_id,
                 &client_secret,
-            );
+            )
+            .with_scope(&token.scope);
             for run in &runs {
                 if !to_prune.contains(&run.id) {
                     continue;
