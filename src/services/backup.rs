@@ -182,6 +182,18 @@ pub fn upload_target_for(
     }
 }
 
+/// URL of one stored file. The storage returns ids like
+/// `<account>/<device>/archives/<name>`; the id is one path segment
+/// (`/upload/files/{file_id}`), so it is percent-encoded (`/` -> `%2F`) -
+/// a raw `/` would not reach the route.
+pub fn storage_file_url(endpoint: &str, remote_file_id: &str) -> String {
+    format!(
+        "{}/upload/files/{}",
+        endpoint.trim_end_matches('/'),
+        urlencoding::encode(remote_file_id)
+    )
+}
+
 /// The download leg (restore) for a stored file.
 pub fn download_target_for(
     destination: &BackupDestination,
@@ -190,11 +202,7 @@ pub fn download_target_for(
 ) -> DownloadTarget {
     let auth = auth.into();
     DownloadTarget {
-        url: format!(
-            "{}/upload/files/{}",
-            destination.endpoint.trim_end_matches('/'),
-            remote_file_id
-        ),
+        url: storage_file_url(&destination.endpoint, remote_file_id),
         auth: auth.auth(),
         headers: Vec::new(),
     }
@@ -468,6 +476,31 @@ mod tests {
         assert!(!serialized.contains("Bearer "));
         assert!(!serialized.contains("secret-value"));
         assert!(serialized.contains("BACKUP_CLIENT_SECRET"));
+    }
+
+    #[test]
+    fn test_restore_plan_encodes_the_full_storage_file_id() {
+        // The storage returns `<account>/<device>/archives/<name>`; it is one
+        // path segment, so `/` must arrive as %2F.
+        let plan = restore_plan_for(
+            &job("postgres", "shop-postgres-1", Some("shop")),
+            &destination(),
+            "2/agent-1/archives/20261229T194341.221Z-ab57-f18f874d.bin",
+            "https://login.example/token",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.download.url,
+            "https://backup.example/upload/files/2%2Fagent-1%2Farchives%2F20261229T194341.221Z-ab57-f18f874d.bin"
+        );
+    }
+
+    #[test]
+    fn test_storage_file_url_trims_the_endpoint_slash() {
+        assert_eq!(
+            storage_file_url("https://backup.example/", "a/b"),
+            "https://backup.example/upload/files/a%2Fb"
+        );
     }
 
     #[test]

@@ -156,7 +156,7 @@ impl StorageClient {
 
     /// Delete a stored archive (retention cleanup for a pruned run).
     pub async fn delete_file(&mut self, remote_file_id: &str) -> Result<(), String> {
-        let url = format!("{}/upload/files/{}", self.endpoint, remote_file_id);
+        let url = crate::services::backup::storage_file_url(&self.endpoint, remote_file_id);
         self.send(reqwest::Method::DELETE, &url, None)
             .await
             .map(|_| ())
@@ -283,6 +283,32 @@ mod tests {
             "csecret",
         );
         assert_eq!(client.access_token().await.unwrap(), "tok-123");
+    }
+
+    #[tokio::test]
+    async fn test_delete_file_sends_the_full_file_id_as_one_encoded_segment() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "access_token": "tok-123", "token_type": "Bearer" }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/upload/files/2%2Fagent-1%2Farchives%2Fx.bin"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut client = StorageClient::new(
+            server.uri(),
+            format!("{}/oauth/token", server.uri()),
+            "cid",
+            "csecret",
+        );
+        assert!(client.delete_file("2/agent-1/archives/x.bin").await.is_ok());
     }
 
     #[tokio::test]
