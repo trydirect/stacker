@@ -4,6 +4,86 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.14] — 2026-12-30
+
+Upgrade notes:
+- Backups need `BACKUP_TOKEN_URL`, `BACKUP_TOKEN_SCOPE`, `BACKUP_CLIENT_ID` and
+  `BACKUP_CLIENT_SECRET` in the server environment (and in `stackermq`);
+  without them a backup trigger answers an error instead of queuing.
+- Four migrations: two Casbin-only (`casbin_internal_deploy_app_state`,
+  `casbin_registry_auth_image`) and two that replace the nightly cleanup
+  functions (`server_cleanup_live_deployment`,
+  `project_cleanup_keeps_marketplace_sources`).
+- Backups end to end need a status agent with the per-run token
+  (`trydirect/status#173`).
+
+### Added - backups: per-run storage token (#514, #515, #516)
+
+- Stacker mints a short-lived storage token per backup or restore run and
+  sends it in the command (`backup_token`); the agent no longer needs
+  long-lived storage credentials. The token is removed from the stored
+  command in every final state.
+- `BACKUP_TOKEN_SCOPE` selects the token's audience.
+
+### Added - set up backups from the CLI (#519)
+
+- `stacker backup destination add|delete` and
+  `stacker backup job add|show|update|enable|disable|delete`. Before, a
+  destination and a job could only be created with a raw REST call.
+- `job add` takes the project from the deployment lock and, with
+  `--service <compose service>`, resolves the container name through the agent
+  (the matching `stacker agent status` uses); `--target` takes a name as is.
+  `--destination` accepts an id or a name.
+
+### Fixed - postgres backups authenticate as `$POSTGRES_USER` (#518)
+
+- `pg_dump` / `pg_restore` ran without `-U`, as the OS user `root`, and failed
+  with `role "root" does not exist` on the official postgres image.
+
+### Fixed - backup restore and retention
+
+- A restore carries its `run_id` and marks the run `restored` (#513).
+- The storage file id (`<account>/<device>/archives/<name>`) is
+  percent-encoded in restore and retention-delete URLs; a raw `/` split it
+  across path segments and missed the route (#517).
+
+### Added - production deploys from previews
+
+- `GET /api/internal/deploy-app/{command_id}`: the state of an internal
+  `deploy_app` command (#506).
+- `deploy-app` checks with the user's registry credential that the image tag
+  was pushed, and fails with the image name before anything is provisioned
+  (#508).
+
+### Fixed
+
+- The internal deploy-app lowercases the image namespace and repository;
+  Docker rejects upper-case path components (#507).
+- `POST /server/ssh-key/validate-all` runs its SSH checks with bounded
+  concurrency; unbounded, a user with many server records exhausted the open
+  file limit and other routes failed. Records that share an IP are marked
+  (#509).
+- Nightly cleanup: only a live deployment keeps a stale server record (before,
+  any old deployment kept it forever) (#510), and the source project of a
+  marketplace template is never removed (#511).
+
+### Security
+
+- A suspended account (pending deletion) is read-only: writes are refused
+  server-side, not only by a client redirect (#512).
+
+### Security - command secrets are removed in every final state (#505)
+
+- `git_token`, `env_vars` and `registry_auth` are removed from the stored
+  command parameters on every transition to a final state: the agent's report
+  (accepted, or refused as invalid), a cancel, and a new stale-command sweep.
+  Before, only `git_token` of a `build_release` was removed, and only after an
+  accepted report; the runtime env and the registry credential stayed forever.
+- New background sweep (every 5 minutes): `build_release` and `deploy_app`
+  commands still `queued` or `sent` 180 minutes after their last status change
+  are marked `failed` (`error.message` = `expired: no result from the agent in
+  time`), leave the queue and lose their secrets.
+
 ## [0.3.13] — 2026-12-24
 
 ### Security - secret values no longer leave through read surfaces (#473, #475)

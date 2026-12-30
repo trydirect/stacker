@@ -2146,7 +2146,7 @@ impl CallableTrait for ServicesCommand {
 /// The app a container belongs to: exact name, then `<project>-<service>-<n>`
 /// infix, then `<service>-<n>` prefix. Best (longest, most specific) match
 /// wins, so `cache-proxy-1` is the service `cache-proxy`, never `cache`.
-fn best_service_for_container<'a>(name: &str, codes: &[&'a str]) -> Option<&'a str> {
+pub(crate) fn best_service_for_container<'a>(name: &str, codes: &[&'a str]) -> Option<&'a str> {
     let mut best: Option<((u8, usize), &str)> = None;
     for code in codes {
         let score = if name == *code {
@@ -2336,7 +2336,7 @@ fn local_app_entries(project_dir: &Path) -> Result<Vec<serde_json::Value>, CliEr
         .collect())
 }
 
-fn snapshot_item<'a>(snap: &'a serde_json::Value) -> &'a serde_json::Value {
+pub(crate) fn snapshot_item<'a>(snap: &'a serde_json::Value) -> &'a serde_json::Value {
     snap.get("item").unwrap_or(snap)
 }
 

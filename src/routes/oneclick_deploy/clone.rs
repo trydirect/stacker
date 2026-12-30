@@ -1591,6 +1591,7 @@ mod tests {
             role: "user".to_string(),
             email_confirmed: true,
             mfa_verified: true,
+            suspended: false,
             access_token: token,
         })
     }

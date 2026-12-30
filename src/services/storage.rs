@@ -22,6 +22,8 @@ pub struct StorageClient {
     token_url: String,
     client_id: String,
     client_secret: String,
+    /// OAuth2 scope the token is requested with (decides its audience).
+    scope: Option<String>,
     /// Cached bearer token.
     token: Option<String>,
 }
@@ -39,8 +41,35 @@ impl StorageClient {
             token_url: token_url.into(),
             client_id: client_id.into(),
             client_secret: client_secret.into(),
+            scope: None,
             token: None,
         }
+    }
+
+    /// Request the token with this scope (the storage service checks the
+    /// token's audience, which the scope selects).
+    pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
+        let scope = scope.into();
+        self.scope = (!scope.trim().is_empty()).then_some(scope);
+        self
+    }
+
+    fn token_form(&self) -> Vec<(&str, &str)> {
+        let mut form = vec![
+            ("grant_type", "client_credentials"),
+            ("client_id", self.client_id.as_str()),
+            ("client_secret", self.client_secret.as_str()),
+        ];
+        if let Some(scope) = &self.scope {
+            form.push(("scope", scope.as_str()));
+        }
+        form
+    }
+
+    /// A bearer token for this client's credentials and scope (B4: minted by
+    /// Stacker and handed to the agent for one run).
+    pub async fn access_token(&mut self) -> Result<String, String> {
+        self.bearer().await
     }
 
     /// Obtain (and cache) a bearer token via OAuth2 `client_credentials`.
@@ -51,11 +80,7 @@ impl StorageClient {
         let resp = self
             .http
             .post(&self.token_url)
-            .form(&[
-                ("grant_type", "client_credentials"),
-                ("client_id", self.client_id.as_str()),
-                ("client_secret", self.client_secret.as_str()),
-            ])
+            .form(&self.token_form())
             .send()
             .await
             .map_err(|e| format!("token request failed: {}", e))?;
@@ -131,7 +156,7 @@ impl StorageClient {
 
     /// Delete a stored archive (retention cleanup for a pruned run).
     pub async fn delete_file(&mut self, remote_file_id: &str) -> Result<(), String> {
-        let url = format!("{}/upload/files/{}", self.endpoint, remote_file_id);
+        let url = crate::services::backup::storage_file_url(&self.endpoint, remote_file_id);
         self.send(reqwest::Method::DELETE, &url, None)
             .await
             .map(|_| ())
@@ -245,5 +270,74 @@ mod tests {
             "csecret",
         );
         assert!(client.delete_file("f-3").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_access_token_returns_the_minted_token() {
+        let server = MockServer::start().await;
+        token_mock(&server).await;
+        let mut client = StorageClient::new(
+            server.uri(),
+            format!("{}/oauth/token", server.uri()),
+            "cid",
+            "csecret",
+        );
+        assert_eq!(client.access_token().await.unwrap(), "tok-123");
+    }
+
+    #[tokio::test]
+    async fn test_delete_file_sends_the_full_file_id_as_one_encoded_segment() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "access_token": "tok-123", "token_type": "Bearer" }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/upload/files/2%2Fagent-1%2Farchives%2Fx.bin"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut client = StorageClient::new(
+            server.uri(),
+            format!("{}/oauth/token", server.uri()),
+            "cid",
+            "csecret",
+        );
+        assert!(client.delete_file("2/agent-1/archives/x.bin").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_token_request_carries_the_configured_scope() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(wiremock::matchers::body_string_contains(
+                "scope=openid+urn%3Azitadel%3Aiam%3Aorg%3Aproject%3Aid%3A42%3Aaud",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "access_token": "tok-123", "token_type": "Bearer" }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/upload/files/f-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let mut client = StorageClient::new(
+            server.uri(),
+            format!("{}/oauth/token", server.uri()),
+            "cid",
+            "csecret",
+        )
+        .with_scope("openid urn:zitadel:iam:org:project:id:42:aud");
+        assert!(client.delete_file("f-1").await.is_ok());
     }
 }

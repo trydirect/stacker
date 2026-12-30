@@ -676,6 +676,122 @@ enum BackupCommands {
         #[arg(long)]
         run: i32,
     },
+    /// Create or delete backup destinations
+    Destination {
+        #[command(subcommand)]
+        command: BackupDestinationCommands,
+    },
+    /// Create, show, change, enable, disable or delete backup jobs
+    Job {
+        #[command(subcommand)]
+        command: BackupJobCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupDestinationCommands {
+    /// Create a destination (where archives are uploaded)
+    Add {
+        /// Destination name, e.g. storage
+        #[arg(long)]
+        name: String,
+        /// Storage API endpoint, e.g. https://storage.example.com
+        #[arg(long)]
+        endpoint: String,
+        /// Vault path of the destination credentials [default: backup/<name>]
+        #[arg(long = "vault-path")]
+        vault_path: Option<String>,
+    },
+    /// Delete a destination
+    Delete {
+        /// Destination id
+        #[arg(long)]
+        id: i32,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupJobCommands {
+    /// Create a job: what to back up, where to, and when
+    Add {
+        /// Destination id or name (see `stacker backup destinations`)
+        #[arg(long)]
+        destination: String,
+        /// What to dump: postgres, mysql, mongo or volume
+        #[arg(long)]
+        source: String,
+        /// Compose service to back up; its container is resolved via the agent
+        #[arg(long, conflicts_with = "target")]
+        service: Option<String>,
+        /// Container name (database sources) or volume name (volume), as is
+        #[arg(long)]
+        target: Option<String>,
+        /// Postgres database [default: $POSTGRES_DB]; mysql and mongo always dump all databases
+        #[arg(long)]
+        database: Option<String>,
+        /// Job name [default: the service or target]
+        #[arg(long)]
+        name: Option<String>,
+        /// Cron schedule [server default: "0 3 * * *"]
+        #[arg(long)]
+        schedule: Option<String>,
+        /// Daily runs to keep [server default: 7]
+        #[arg(long = "retention-daily")]
+        retention_daily: Option<i32>,
+        /// Weekly runs to keep [server default: 4]
+        #[arg(long = "retention-weekly")]
+        retention_weekly: Option<i32>,
+        /// Project id [default: the current deployment's project]
+        #[arg(long)]
+        project: Option<i32>,
+        /// Deployment hash for --service [default: the current deployment]
+        #[arg(long)]
+        deployment: Option<String>,
+    },
+    /// Show a job
+    Show {
+        /// Job id
+        #[arg(long)]
+        id: i32,
+    },
+    /// Change a job (only the fields given)
+    Update {
+        /// Job id
+        #[arg(long)]
+        id: i32,
+        #[arg(long)]
+        name: Option<String>,
+        /// Container or volume name
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        database: Option<String>,
+        /// Cron schedule
+        #[arg(long)]
+        schedule: Option<String>,
+        #[arg(long = "retention-daily")]
+        retention_daily: Option<i32>,
+        #[arg(long = "retention-weekly")]
+        retention_weekly: Option<i32>,
+    },
+    /// Turn a job's schedule on
+    Enable {
+        /// Job id
+        #[arg(long)]
+        id: i32,
+    },
+    /// Turn a job's schedule off (manual `backup run` still works)
+    Disable {
+        /// Job id
+        #[arg(long)]
+        id: i32,
+    },
+    /// Delete a job
+    Delete {
+        /// Job id
+        #[arg(long)]
+        id: i32,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2504,6 +2620,76 @@ fn get_command(
             }
             BackupCommands::Restore { run } => {
                 Box::new(stacker::console::commands::cli::backup::BackupCommand::restore(run))
+            }
+            BackupCommands::Destination { command } => {
+                use stacker::console::commands::cli::backup::BackupCommand;
+                match command {
+                    BackupDestinationCommands::Add {
+                        name,
+                        endpoint,
+                        vault_path,
+                    } => Box::new(BackupCommand::destination_add(name, endpoint, vault_path)),
+                    BackupDestinationCommands::Delete { id } => {
+                        Box::new(BackupCommand::destination_delete(id))
+                    }
+                }
+            }
+            BackupCommands::Job { command } => {
+                use stacker::console::commands::cli::backup::{
+                    BackupCommand, JobAddArgs, JobUpdateArgs,
+                };
+                match command {
+                    BackupJobCommands::Add {
+                        destination,
+                        source,
+                        service,
+                        target,
+                        database,
+                        name,
+                        schedule,
+                        retention_daily,
+                        retention_weekly,
+                        project,
+                        deployment,
+                    } => Box::new(BackupCommand::job_add(JobAddArgs {
+                        destination,
+                        source,
+                        service,
+                        target,
+                        database,
+                        name,
+                        schedule,
+                        retention_daily,
+                        retention_weekly,
+                        project,
+                        deployment,
+                    })),
+                    BackupJobCommands::Show { id } => Box::new(BackupCommand::job_show(id)),
+                    BackupJobCommands::Update {
+                        id,
+                        name,
+                        target,
+                        database,
+                        schedule,
+                        retention_daily,
+                        retention_weekly,
+                    } => Box::new(BackupCommand::job_update(JobUpdateArgs {
+                        id,
+                        name,
+                        target,
+                        database,
+                        schedule,
+                        retention_daily,
+                        retention_weekly,
+                    })),
+                    BackupJobCommands::Enable { id } => {
+                        Box::new(BackupCommand::job_enabled(id, true))
+                    }
+                    BackupJobCommands::Disable { id } => {
+                        Box::new(BackupCommand::job_enabled(id, false))
+                    }
+                    BackupJobCommands::Delete { id } => Box::new(BackupCommand::job_delete(id)),
+                }
             }
         },
         StackerCommands::Deployment { command } => match command {

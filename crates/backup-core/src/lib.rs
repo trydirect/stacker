@@ -171,23 +171,42 @@ fn container_script(target: &str, script: &str, interactive: bool) -> Vec<String
     argv
 }
 
+/// Postgres runs through an in-container script so it can authenticate as
+/// the image's superuser: `docker exec` runs as the OS user `root`, and the
+/// official image has no `root` role, so a bare `pg_dump` fails with
+/// `role "root" does not exist`. `-U` takes `$POSTGRES_USER` (image default
+/// `postgres`). The job's database, when set, is passed as the `BACKUP_DB`
+/// environment variable of the exec, never spliced into the script; else
+/// `$POSTGRES_DB` (image default: the user name).
+const PG_USER: &str = r#""${POSTGRES_USER:-postgres}""#;
+const PG_DATABASE: &str = r#""${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#;
+
+fn postgres_script(spec: &BackupSpec, script: &str, interactive: bool) -> Vec<String> {
+    let mut argv = vec!["docker".to_string(), "exec".to_string()];
+    if interactive {
+        argv.push("-i".to_string());
+    }
+    if !spec.database.is_empty() {
+        argv.push("-e".to_string());
+        argv.push(format!("BACKUP_DB={}", spec.database));
+    }
+    argv.push(spec.target.clone());
+    argv.extend(["sh".to_string(), "-c".to_string(), script.to_string()]);
+    argv
+}
+
+fn pg_dump_script() -> String {
+    format!("pg_dump -U {PG_USER} -Fc {PG_DATABASE}")
+}
+
+fn pg_restore_script() -> String {
+    format!("pg_restore -U {PG_USER} --clean --if-exists -d {PG_DATABASE}")
+}
+
 fn dump_argv(spec: &BackupSpec) -> Result<Vec<String>, String> {
     validate_spec(spec)?;
     Ok(match spec.source {
-        DumpSource::Postgres => {
-            if spec.database.is_empty() {
-                container_script(&spec.target, r#"pg_dump -Fc "$POSTGRES_DB""#, false)
-            } else {
-                vec![
-                    "docker".to_string(),
-                    "exec".to_string(),
-                    spec.target.clone(),
-                    "pg_dump".to_string(),
-                    "-Fc".to_string(),
-                    spec.database.clone(),
-                ]
-            }
-        }
+        DumpSource::Postgres => postgres_script(spec, &pg_dump_script(), false),
         DumpSource::Mysql => container_script(
             &spec.target,
             r#"mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --all-databases"#,
@@ -221,27 +240,7 @@ fn dump_argv(spec: &BackupSpec) -> Result<Vec<String>, String> {
 fn restore_argv(spec: &BackupSpec) -> Result<Vec<String>, String> {
     validate_spec(spec)?;
     Ok(match spec.source {
-        DumpSource::Postgres => {
-            if spec.database.is_empty() {
-                container_script(
-                    &spec.target,
-                    r#"pg_restore --clean --if-exists -d "$POSTGRES_DB""#,
-                    true,
-                )
-            } else {
-                vec![
-                    "docker".to_string(),
-                    "exec".to_string(),
-                    "-i".to_string(),
-                    spec.target.clone(),
-                    "pg_restore".to_string(),
-                    "--clean".to_string(),
-                    "--if-exists".to_string(),
-                    "-d".to_string(),
-                    spec.database.clone(),
-                ]
-            }
-        }
+        DumpSource::Postgres => postgres_script(spec, &pg_restore_script(), true),
         DumpSource::Mysql => container_script(
             &spec.target,
             r#"mysql -uroot -p"$MYSQL_ROOT_PASSWORD""#,
@@ -413,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dump_plan_postgres_named_database_is_pure_argv() {
+    fn test_dump_plan_postgres_named_database_passes_it_as_env() {
         let plan = build_dump_plan(
             &spec(DumpSource::Postgres, "shop-postgres-1", "shop"),
             raw_upload(),
@@ -424,10 +423,12 @@ mod tests {
             vec![
                 "docker",
                 "exec",
+                "-e",
+                "BACKUP_DB=shop",
                 "shop-postgres-1",
-                "pg_dump",
-                "-Fc",
-                "shop"
+                "sh",
+                "-c",
+                r#"pg_dump -U "${POSTGRES_USER:-postgres}" -Fc "${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#,
             ]
         );
         assert_eq!(plan.upload.url, "https://backup.example/upload");
@@ -441,7 +442,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.argv[3], "sh");
-        assert_eq!(plan.argv[5], r#"pg_dump -Fc "$POSTGRES_DB""#);
+        assert_eq!(
+            plan.argv[5],
+            r#"pg_dump -U "${POSTGRES_USER:-postgres}" -Fc "${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#
+        );
+        assert!(!plan.argv.iter().any(|a| a.starts_with("BACKUP_DB=")));
     }
 
     #[test]
@@ -524,14 +529,25 @@ mod tests {
                 "docker",
                 "exec",
                 "-i",
+                "-e",
+                "BACKUP_DB=shop",
                 "shop-postgres-1",
-                "pg_restore",
-                "--clean",
-                "--if-exists",
-                "-d",
-                "shop"
+                "sh",
+                "-c",
+                r#"pg_restore -U "${POSTGRES_USER:-postgres}" --clean --if-exists -d "${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#,
             ]
         );
+    }
+
+    #[test]
+    fn test_postgres_database_name_never_enters_the_script() {
+        let plan = build_dump_plan(
+            &spec(DumpSource::Postgres, "db-1", r#"x"; rm -f /tmp/y; echo ""#),
+            raw_upload(),
+        )
+        .unwrap();
+        assert_eq!(plan.argv[3], r#"BACKUP_DB=x"; rm -f /tmp/y; echo ""#);
+        assert_eq!(plan.argv[7], pg_dump_script());
     }
 
     #[test]

@@ -16,8 +16,9 @@
 //!   error or a response echoes the token;
 //! - runtime env is the project's service secrets, as for a full deploy;
 //!   never from the caller;
-//! - the token is removed from the stored command once the agent reported
-//!   back (`db::command::scrub_finished_build_release_token`).
+//! - the token and the env are removed from the stored command once it
+//!   reached a final state: the agent's report, a cancel, or the stale
+//!   command sweep (`db::command::scrub_secret_parameters`).
 
 use actix_web::{get, post, web, HttpRequest, HttpResponse, Result};
 use serde::Deserialize;
@@ -299,19 +300,38 @@ pub async fn state(
     query: web::Query<StateQuery>,
     agent_pool: web::Data<AgentPgPool>,
 ) -> Result<HttpResponse> {
-    require_internal_key(&req)?;
+    owned_command_state(&req, &path, &query.user_id, "build_release", &agent_pool).await
+}
+
+/// The state of an agent command queued through an internal route, for the
+/// internal `GET .../{command_id}?user_id=` endpoints.
+///
+/// - the service key is checked first, before anything else;
+/// - the command is found only when it is of type `kind` and `user_id`
+///   created it; anything else (another user's command, another type, an
+///   unknown id) is the same 404;
+/// - `result` and `error` pass through `Command::redacted_for_view`, so no
+///   secret-bearing key (`registry_auth`, `env_vars`, `content`, tokens,
+///   passwords) and no credential-shaped value is echoed; `parameters` are
+///   never returned.
+pub(crate) async fn owned_command_state(
+    req: &HttpRequest,
+    command_id: &str,
+    user_id: &str,
+    kind: &str,
+    agent_pool: &AgentPgPool,
+) -> Result<HttpResponse> {
+    require_internal_key(req)?;
     let not_found = || HttpResponse::NotFound().json(json!({ "error": "command not found" }));
-    let command = match db::command::fetch_by_command_id(agent_pool.as_ref(), &path).await {
+    let command = match db::command::fetch_by_command_id(agent_pool.as_ref(), command_id).await {
         Ok(Some(command))
-            if command.r#type == "build_release"
-                && !query.user_id.is_empty()
-                && command.created_by == query.user_id =>
+            if command.r#type == kind && !user_id.is_empty() && command.created_by == user_id =>
         {
             command.redacted_for_view()
         }
         Ok(_) => return Ok(not_found()),
         Err(err) => {
-            tracing::error!(error = %err, "build_release: state lookup failed");
+            tracing::error!(error = %err, kind, "internal command state lookup failed");
             return Ok(
                 HttpResponse::InternalServerError().json(json!({ "error": "database error" }))
             );

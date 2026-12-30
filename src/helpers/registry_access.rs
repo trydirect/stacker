@@ -163,6 +163,149 @@ async fn probe(
     Ok(RegistryAccess::Unreachable)
 }
 
+/// Whether an image tag is in the registry, as the credential sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageTag {
+    /// The manifest of the tag is there.
+    Present,
+    /// The registry answered that this credential cannot pull the tag: no
+    /// such tag or repository, or no pull access to it. A pull with the
+    /// same credential would fail the same way.
+    Missing,
+    /// Nothing proven either way: the registry could not be reached, its
+    /// answer was unclassified, or it rejected the credential itself (that
+    /// is the credential check's verdict, not the image's).
+    Unknown,
+}
+
+impl ImageTag {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ImageTag::Present => "present",
+            ImageTag::Missing => "missing",
+            ImageTag::Unknown => "unknown",
+        }
+    }
+}
+
+/// The manifest types a pull accepts: a multi-platform index or list, or a
+/// single-platform manifest.
+const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
+application/vnd.docker.distribution.manifest.list.v2+json, \
+application/vnd.oci.image.manifest.v1+json, \
+application/vnd.docker.distribution.manifest.v2+json";
+
+/// Check that `repository:tag` (e.g. `acme/shop`, a 40-character SHA) is in
+/// the registry, authenticating the way a pull does: `GET /v2/`, its
+/// challenge (a Bearer realm asked for `repository:<repository>:pull`, or
+/// Basic), then `HEAD /v2/<repository>/manifests/<tag>`. Only an answer
+/// about the manifest is [`ImageTag::Present`] / [`ImageTag::Missing`];
+/// anything else is [`ImageTag::Unknown`], so a registry the platform cannot
+/// see never blocks a deploy.
+pub async fn check_image_tag(
+    registry: &str,
+    username: &str,
+    password: &str,
+    repository: &str,
+    tag: &str,
+) -> ImageTag {
+    let Ok(base) = registry_api_base(registry) else {
+        return ImageTag::Unknown;
+    };
+    match probe_tag(&base, username, password, repository, tag).await {
+        Ok(found) => found,
+        Err(_) => ImageTag::Unknown,
+    }
+}
+
+async fn probe_tag(
+    base: &str,
+    username: &str,
+    password: &str,
+    repository: &str,
+    tag: &str,
+) -> Result<ImageTag, reqwest::Error> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let manifest = format!("{base}/v2/{repository}/manifests/{tag}");
+
+    let response = client.get(format!("{base}/v2/")).send().await?;
+    let challenge = if response.status().is_success() {
+        None
+    } else if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        match response
+            .headers()
+            .get(WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+        {
+            Some(challenge) => Some(challenge),
+            None => return Ok(ImageTag::Unknown),
+        }
+    } else {
+        return Ok(ImageTag::Unknown);
+    };
+
+    let request = match challenge {
+        // An open registry: no credential needed.
+        None => client.head(&manifest),
+        Some(challenge) if challenge.to_ascii_lowercase().starts_with("bearer") => {
+            let Some(realm) = challenge_param(&challenge, "realm") else {
+                return Ok(ImageTag::Unknown);
+            };
+            let Ok(mut token_url) = reqwest::Url::parse(&realm) else {
+                return Ok(ImageTag::Unknown);
+            };
+            {
+                let mut query = token_url.query_pairs_mut();
+                if let Some(service) = challenge_param(&challenge, "service") {
+                    query.append_pair("service", &service);
+                }
+                query.append_pair("scope", &format!("repository:{repository}:pull"));
+            }
+            let response = client
+                .get(token_url)
+                .basic_auth(username, Some(password))
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Ok(ImageTag::Unknown);
+            }
+            let body: serde_json::Value = match response.json().await {
+                Ok(body) => body,
+                Err(_) => return Ok(ImageTag::Unknown),
+            };
+            let Some(token) = body
+                .get("token")
+                .or_else(|| body.get("access_token"))
+                .and_then(|token| token.as_str())
+            else {
+                return Ok(ImageTag::Unknown);
+            };
+            client.head(&manifest).bearer_auth(token)
+        }
+        Some(challenge) if challenge.to_ascii_lowercase().starts_with("basic") => {
+            client.head(&manifest).basic_auth(username, Some(password))
+        }
+        Some(_) => return Ok(ImageTag::Unknown),
+    };
+
+    let response = request
+        .header(reqwest::header::ACCEPT, MANIFEST_ACCEPT)
+        .send()
+        .await?;
+    Ok(match response.status() {
+        status if status.is_success() => ImageTag::Present,
+        // Docker Hub answers 401 for a repository the credential cannot
+        // see, including one never pushed: the pull would fail the same way.
+        reqwest::StatusCode::NOT_FOUND
+        | reqwest::StatusCode::UNAUTHORIZED
+        | reqwest::StatusCode::FORBIDDEN => ImageTag::Missing,
+        _ => ImageTag::Unknown,
+    })
+}
+
 /// One `key="value"` parameter of a `WWW-Authenticate` challenge.
 fn challenge_param(challenge: &str, key: &str) -> Option<String> {
     let start = challenge.find(&format!("{key}="))? + key.len() + 1;

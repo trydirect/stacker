@@ -25,6 +25,7 @@ fn context() -> ToolContext {
             role: "group_user".to_string(),
             email_confirmed: true,
             mfa_verified: true,
+            suspended: false,
             access_token: None,
         }),
         pg_pool: sqlx::PgPool::connect_lazy("postgres://unused@localhost/unused").unwrap(),

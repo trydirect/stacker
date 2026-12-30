@@ -503,6 +503,7 @@ mod tests {
             role: "group_user".to_string(),
             email_confirmed: true,
             mfa_verified: false,
+            suspended: false,
             access_token: Some(token.to_string()),
         }
     }

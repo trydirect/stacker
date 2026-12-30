@@ -27,14 +27,147 @@ pub fn spec_for(job: &BackupJob) -> Result<BackupSpec, String> {
     })
 }
 
+/// The storage auth provider's OAuth2 token endpoint and the scope the token
+/// is requested with. The scope decides the token's audience: the storage
+/// service rejects a token whose audience is not its own (ZITADEL needs
+/// `openid urn:zitadel:iam:org:project:id:<project>:aud`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenEndpoint {
+    pub url: String,
+    pub scope: String,
+}
+
+impl TokenEndpoint {
+    /// `BACKUP_TOKEN_URL` and `BACKUP_TOKEN_SCOPE`, both required.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_values(
+            std::env::var("BACKUP_TOKEN_URL").ok(),
+            std::env::var("BACKUP_TOKEN_SCOPE").ok(),
+        )
+    }
+
+    pub fn from_values(url: Option<String>, scope: Option<String>) -> Result<Self, String> {
+        let url = url.map(|v| v.trim().to_string()).unwrap_or_default();
+        if url.is_empty() {
+            return Err("backup token endpoint is not configured (BACKUP_TOKEN_URL)".to_string());
+        }
+        let scope = scope.map(|v| v.trim().to_string()).unwrap_or_default();
+        if scope.is_empty() {
+            return Err("backup token scope is not configured (BACKUP_TOKEN_SCOPE)".to_string());
+        }
+        Ok(Self { url, scope })
+    }
+}
+
+/// A bare token URL with the plain `openid` scope (the shape before
+/// `BACKUP_TOKEN_SCOPE`; production paths use [`TokenEndpoint::from_env`]).
+impl From<&str> for TokenEndpoint {
+    fn from(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            scope: "openid".to_string(),
+        }
+    }
+}
+
+impl From<&TokenEndpoint> for TokenEndpoint {
+    fn from(token: &TokenEndpoint) -> Self {
+        token.clone()
+    }
+}
+
+/// Env-var name the agent resolves the per-run token into (decision B4,
+/// `config/PLAN-backups.md`: Stacker mints a short-lived token per run; the
+/// server never holds the long-lived storage credentials).
+pub const BACKUP_TOKEN_ENV: &str = "BACKUP_TOKEN";
+/// Command parameter carrying the per-run token. A secret: scrubbed from the
+/// stored parameters in every final state (`db::command::SECRET_PARAMETER_KEYS`)
+/// and masked in command views (`_token` suffix).
+pub const BACKUP_TOKEN_PARAM: &str = "backup_token";
+
+/// How the agent authenticates to storage in a plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanAuth {
+    /// The agent fetches its own token with credentials from its environment
+    /// (the shape before B4; kept for the bare-URL call form).
+    ClientCredentials(TokenEndpoint),
+    /// B4: the token arrives in the command (`backup_token`) and the agent
+    /// sends it as `Authorization: Bearer` from `$BACKUP_TOKEN`.
+    PerRunToken,
+}
+
+impl From<&str> for PlanAuth {
+    fn from(url: &str) -> Self {
+        PlanAuth::ClientCredentials(TokenEndpoint::from(url))
+    }
+}
+
+impl From<&TokenEndpoint> for PlanAuth {
+    fn from(token: &TokenEndpoint) -> Self {
+        PlanAuth::ClientCredentials(token.clone())
+    }
+}
+
+impl PlanAuth {
+    fn auth(&self) -> Auth {
+        match self {
+            PlanAuth::ClientCredentials(token) => Auth::ClientCredentials {
+                token_url: token.url.clone(),
+                client_id_env: "BACKUP_CLIENT_ID".to_string(),
+                client_secret_env: "BACKUP_CLIENT_SECRET".to_string(),
+                scope: Some(token.scope.clone()),
+            },
+            PlanAuth::PerRunToken => Auth::Bearer {
+                token_env: BACKUP_TOKEN_ENV.to_string(),
+            },
+        }
+    }
+}
+
+/// Add the per-run token to `backup` command parameters.
+pub fn with_backup_token(mut params: Value, token: &str) -> Value {
+    params[BACKUP_TOKEN_PARAM] = json!(token);
+    params
+}
+
+/// Mint the per-run storage token (B4). Transitional: Stacker's own
+/// `BACKUP_CLIENT_ID`/`BACKUP_CLIENT_SECRET` (one service account, no
+/// isolation between users - not for customer stacks until per-user
+/// accounts exist, `config/PLAN-backups.md` "Переходный шаг").
+pub async fn mint_run_token(
+    destination: &BackupDestination,
+    token: &TokenEndpoint,
+) -> Result<String, String> {
+    let client_id = std::env::var("BACKUP_CLIENT_ID").unwrap_or_default();
+    let client_secret = std::env::var("BACKUP_CLIENT_SECRET").unwrap_or_default();
+    if client_id.trim().is_empty() || client_secret.trim().is_empty() {
+        return Err(
+            "backup storage credentials are not configured (BACKUP_CLIENT_ID / BACKUP_CLIENT_SECRET)"
+                .to_string(),
+        );
+    }
+    let mut client = crate::services::storage::StorageClient::new(
+        &destination.endpoint,
+        &token.url,
+        client_id,
+        client_secret,
+    )
+    .with_scope(&token.scope);
+    client.access_token().await
+}
+
 /// The upload protocol for a destination. The form/auth shape is data, so a
 /// different backend (e.g. a restic or S3 target) swaps this builder without
 /// touching the dump logic.
 ///
-/// `token_url` is the OAuth2 token endpoint of the auth provider; the client
-/// id/secret and the agent's device id are referenced by env-var name and
-/// resolved by the agent at run time.
-pub fn upload_target_for(destination: &BackupDestination, token_url: &str) -> UploadTarget {
+/// `auth` decides how the agent authenticates: production uses
+/// [`PlanAuth::PerRunToken`] (B4); the agent's device id is referenced by
+/// env-var name and resolved by the agent at run time.
+pub fn upload_target_for(
+    destination: &BackupDestination,
+    auth: impl Into<PlanAuth>,
+) -> UploadTarget {
+    let auth = auth.into();
     UploadTarget {
         url: format!("{}/upload", destination.endpoint.trim_end_matches('/')),
         body: UploadBody::Multipart {
@@ -44,34 +177,33 @@ pub fn upload_target_for(destination: &BackupDestination, token_url: &str) -> Up
                 value: "$AGENT_ID".to_string(),
             }],
         },
-        auth: Auth::ClientCredentials {
-            token_url: token_url.to_string(),
-            client_id_env: "BACKUP_CLIENT_ID".to_string(),
-            client_secret_env: "BACKUP_CLIENT_SECRET".to_string(),
-            scope: Some("openid".to_string()),
-        },
+        auth: auth.auth(),
         headers: Vec::new(),
     }
+}
+
+/// URL of one stored file. The storage returns ids like
+/// `<account>/<device>/archives/<name>`; the id is one path segment
+/// (`/upload/files/{file_id}`), so it is percent-encoded (`/` -> `%2F`) -
+/// a raw `/` would not reach the route.
+pub fn storage_file_url(endpoint: &str, remote_file_id: &str) -> String {
+    format!(
+        "{}/upload/files/{}",
+        endpoint.trim_end_matches('/'),
+        urlencoding::encode(remote_file_id)
+    )
 }
 
 /// The download leg (restore) for a stored file.
 pub fn download_target_for(
     destination: &BackupDestination,
     remote_file_id: &str,
-    token_url: &str,
+    auth: impl Into<PlanAuth>,
 ) -> DownloadTarget {
+    let auth = auth.into();
     DownloadTarget {
-        url: format!(
-            "{}/upload/files/{}",
-            destination.endpoint.trim_end_matches('/'),
-            remote_file_id
-        ),
-        auth: Auth::ClientCredentials {
-            token_url: token_url.to_string(),
-            client_id_env: "BACKUP_CLIENT_ID".to_string(),
-            client_secret_env: "BACKUP_CLIENT_SECRET".to_string(),
-            scope: Some("openid".to_string()),
-        },
+        url: storage_file_url(&destination.endpoint, remote_file_id),
+        auth: auth.auth(),
         headers: Vec::new(),
     }
 }
@@ -80,10 +212,10 @@ pub fn download_target_for(
 pub fn dump_plan_for(
     job: &BackupJob,
     destination: &BackupDestination,
-    token_url: &str,
+    auth: impl Into<PlanAuth>,
 ) -> Result<DumpPlan, String> {
     let spec = spec_for(job)?;
-    build_dump_plan(&spec, upload_target_for(destination, token_url))
+    build_dump_plan(&spec, upload_target_for(destination, auth))
 }
 
 /// Build the restore plan for a job + destination and a stored file id.
@@ -91,12 +223,12 @@ pub fn restore_plan_for(
     job: &BackupJob,
     destination: &BackupDestination,
     remote_file_id: &str,
-    token_url: &str,
+    auth: impl Into<PlanAuth>,
 ) -> Result<RestorePlan, String> {
     let spec = spec_for(job)?;
     build_restore_plan(
         &spec,
-        download_target_for(destination, remote_file_id, token_url),
+        download_target_for(destination, remote_file_id, auth),
     )
 }
 
@@ -109,11 +241,84 @@ pub fn dump_command_params(run_id: i32, plan: &DumpPlan) -> Value {
     })
 }
 
-/// `backup` agent command payload for a restore.
-pub fn restore_command_params(plan: &RestorePlan) -> Value {
+/// `backup` agent command payload for a restore. `run_id` is the run whose
+/// archive is restored, so the agent's report can be matched back to it.
+pub fn restore_command_params(run_id: i32, plan: &RestorePlan) -> Value {
     json!({
         "action": "restore",
+        "run_id": run_id,
         "plan": plan,
+    })
+}
+
+/// What an agent's report of a `backup` command means for its `backup_run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupReport {
+    /// A dump finished: the run now has a stored archive.
+    Dumped {
+        run_id: i32,
+        size_bytes: i64,
+        checksum: String,
+        remote_file_id: String,
+    },
+    /// A dump failed: the run has no archive.
+    DumpFailed { run_id: i32, error: String },
+    /// A restore of the run's archive finished.
+    Restored { run_id: i32 },
+    /// A restore failed. The run's archive is still there and still valid,
+    /// so the run itself is left as it is.
+    RestoreFailed { run_id: i32, error: String },
+}
+
+/// Read a `backup` command report. `None` when the command carries no
+/// `run_id` (nothing to update).
+pub fn backup_report(
+    parameters: Option<&Value>,
+    success: bool,
+    result: Option<&Value>,
+) -> Option<BackupReport> {
+    let params = parameters?;
+    let run_id = i32::try_from(params.get("run_id")?.as_i64()?).ok()?;
+    let is_restore = params.get("action").and_then(|v| v.as_str()) == Some("restore");
+    let error = || {
+        result
+            .and_then(|r| r.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(if is_restore {
+                "restore failed"
+            } else {
+                "backup failed"
+            })
+            .to_string()
+    };
+    Some(match (is_restore, success) {
+        (true, true) => BackupReport::Restored { run_id },
+        (true, false) => BackupReport::RestoreFailed {
+            run_id,
+            error: error(),
+        },
+        (false, true) => {
+            let str_field = |k: &str| {
+                result
+                    .and_then(|r| r.get(k))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            BackupReport::Dumped {
+                run_id,
+                size_bytes: result
+                    .and_then(|r| r.get("size_bytes"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                checksum: str_field("checksum"),
+                remote_file_id: str_field("remote_file_id"),
+            }
+        }
+        (false, false) => BackupReport::DumpFailed {
+            run_id,
+            error: error(),
+        },
     })
 }
 
@@ -124,11 +329,11 @@ pub async fn enqueue_backup_run(
     deployment_id: i32,
     job: &BackupJob,
     destination: &BackupDestination,
-    token_url: &str,
+    run_token: &str,
 ) -> Result<(i32, String), String> {
-    let plan = dump_plan_for(job, destination, token_url)?;
+    let plan = dump_plan_for(job, destination, PlanAuth::PerRunToken)?;
     let run = db::backup::insert_run(pool, job.id, job.project_id).await?;
-    let params = dump_command_params(run.id, &plan);
+    let params = with_backup_token(dump_command_params(run.id, &plan), run_token);
 
     let dispatcher = AgentDispatcher::new(pool);
     let command_id = dispatcher
@@ -143,13 +348,14 @@ pub async fn enqueue_backup_run(
 pub async fn enqueue_restore(
     pool: &PgPool,
     deployment_id: i32,
+    run_id: i32,
     job: &BackupJob,
     destination: &BackupDestination,
     remote_file_id: &str,
-    token_url: &str,
+    run_token: &str,
 ) -> Result<String, String> {
-    let plan = restore_plan_for(job, destination, remote_file_id, token_url)?;
-    let params = restore_command_params(&plan);
+    let plan = restore_plan_for(job, destination, remote_file_id, PlanAuth::PerRunToken)?;
+    let params = with_backup_token(restore_command_params(run_id, &plan), run_token);
 
     let dispatcher = AgentDispatcher::new(pool);
     dispatcher
@@ -209,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dump_plan_for_named_database_is_pure_argv() {
+    fn test_dump_plan_for_named_database_passes_it_as_env() {
         let plan = dump_plan_for(
             &job("postgres", "shop-postgres-1", Some("shop")),
             &destination(),
@@ -221,10 +427,12 @@ mod tests {
             vec![
                 "docker",
                 "exec",
+                "-e",
+                "BACKUP_DB=shop",
                 "shop-postgres-1",
-                "pg_dump",
-                "-Fc",
-                "shop"
+                "sh",
+                "-c",
+                r#"pg_dump -U "${POSTGRES_USER:-postgres}" -Fc "${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#,
             ]
         );
         assert_eq!(plan.upload.url, "https://backup.example/upload");
@@ -273,6 +481,31 @@ mod tests {
     }
 
     #[test]
+    fn test_restore_plan_encodes_the_full_storage_file_id() {
+        // The storage returns `<account>/<device>/archives/<name>`; it is one
+        // path segment, so `/` must arrive as %2F.
+        let plan = restore_plan_for(
+            &job("postgres", "shop-postgres-1", Some("shop")),
+            &destination(),
+            "2/agent-1/archives/20261229T194341.221Z-ab57-f18f874d.bin",
+            "https://login.example/token",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.download.url,
+            "https://backup.example/upload/files/2%2Fagent-1%2Farchives%2F20261229T194341.221Z-ab57-f18f874d.bin"
+        );
+    }
+
+    #[test]
+    fn test_storage_file_url_trims_the_endpoint_slash() {
+        assert_eq!(
+            storage_file_url("https://backup.example/", "a/b"),
+            "https://backup.example/upload/files/a%2Fb"
+        );
+    }
+
+    #[test]
     fn test_restore_plan_for_targets_file() {
         let plan = restore_plan_for(
             &job("postgres", "shop-postgres-1", Some("shop")),
@@ -288,12 +521,12 @@ mod tests {
                 "docker",
                 "exec",
                 "-i",
+                "-e",
+                "BACKUP_DB=shop",
                 "shop-postgres-1",
-                "pg_restore",
-                "--clean",
-                "--if-exists",
-                "-d",
-                "shop"
+                "sh",
+                "-c",
+                r#"pg_restore -U "${POSTGRES_USER:-postgres}" --clean --if-exists -d "${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#,
             ]
         );
     }
@@ -301,5 +534,172 @@ mod tests {
     #[test]
     fn test_unknown_source_is_rejected() {
         assert!(spec_for(&job("oracle", "x", None)).is_err());
+    }
+
+    #[test]
+    fn test_restore_command_params_carry_the_run_id() {
+        let plan = restore_plan_for(
+            &job("postgres", "db", Some("shop")),
+            &destination(),
+            "f-9",
+            "https://auth/token",
+        )
+        .unwrap();
+        let params = restore_command_params(42, &plan);
+        assert_eq!(params["action"], "restore");
+        assert_eq!(params["run_id"], 42);
+    }
+
+    #[test]
+    fn test_backup_report_of_a_finished_restore_is_restored() {
+        let params = json!({"action": "restore", "run_id": 5});
+        assert_eq!(
+            backup_report(Some(&params), true, Some(&json!({}))),
+            Some(BackupReport::Restored { run_id: 5 })
+        );
+    }
+
+    #[test]
+    fn test_backup_report_of_a_failed_restore_keeps_the_error() {
+        let params = json!({"action": "restore", "run_id": 5});
+        assert_eq!(
+            backup_report(
+                Some(&params),
+                false,
+                Some(&json!({"error": "pg_restore: exit 1"}))
+            ),
+            Some(BackupReport::RestoreFailed {
+                run_id: 5,
+                error: "pg_restore: exit 1".to_string()
+            })
+        );
+        assert_eq!(
+            backup_report(Some(&params), false, None),
+            Some(BackupReport::RestoreFailed {
+                run_id: 5,
+                error: "restore failed".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn test_backup_report_of_a_dump_reads_the_stored_archive() {
+        let params = json!({"action": "dump", "run_id": 3});
+        let result = json!({"size_bytes": 2048, "checksum": "c1", "remote_file_id": "f-3"});
+        assert_eq!(
+            backup_report(Some(&params), true, Some(&result)),
+            Some(BackupReport::Dumped {
+                run_id: 3,
+                size_bytes: 2048,
+                checksum: "c1".to_string(),
+                remote_file_id: "f-3".to_string()
+            })
+        );
+        assert_eq!(
+            backup_report(Some(&params), false, None),
+            Some(BackupReport::DumpFailed {
+                run_id: 3,
+                error: "backup failed".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn test_token_endpoint_requires_url_and_scope() {
+        let aud = "openid urn:zitadel:iam:org:project:id:42:aud";
+        assert_eq!(
+            TokenEndpoint::from_values(Some("https://login/token".into()), Some(aud.into())),
+            Ok(TokenEndpoint {
+                url: "https://login/token".into(),
+                scope: aud.into()
+            })
+        );
+        assert!(TokenEndpoint::from_values(None, Some(aud.into()))
+            .unwrap_err()
+            .contains("BACKUP_TOKEN_URL"));
+        assert!(
+            TokenEndpoint::from_values(Some("https://login/token".into()), Some("  ".into()))
+                .unwrap_err()
+                .contains("BACKUP_TOKEN_SCOPE")
+        );
+    }
+
+    #[test]
+    fn test_upload_and_download_use_the_configured_scope() {
+        let token = TokenEndpoint {
+            url: "https://login/token".into(),
+            scope: "openid urn:zitadel:iam:org:project:id:42:aud".into(),
+        };
+        let scope_of = |auth: &Auth| match auth {
+            Auth::ClientCredentials { scope, .. } => scope.clone(),
+            _ => panic!("expected client_credentials"),
+        };
+        let upload = upload_target_for(&destination(), &token);
+        assert_eq!(
+            scope_of(&upload.auth).as_deref(),
+            Some(token.scope.as_str())
+        );
+        let download = download_target_for(&destination(), "f-1", &token);
+        assert_eq!(
+            scope_of(&download.auth).as_deref(),
+            Some(token.scope.as_str())
+        );
+    }
+
+    #[test]
+    fn test_per_run_token_plan_uses_bearer_from_backup_token_env() {
+        let job = job("postgres", "shop-postgres-1", Some("shop"));
+        let dump = dump_plan_for(&job, &destination(), PlanAuth::PerRunToken).unwrap();
+        assert_eq!(
+            dump.upload.auth,
+            Auth::Bearer {
+                token_env: "BACKUP_TOKEN".to_string()
+            }
+        );
+        let restore = restore_plan_for(&job, &destination(), "f-1", PlanAuth::PerRunToken).unwrap();
+        assert_eq!(
+            restore.download.auth,
+            Auth::Bearer {
+                token_env: "BACKUP_TOKEN".to_string()
+            }
+        );
+        // The plan itself never carries a credential.
+        let serialized = serde_json::to_string(&dump).unwrap();
+        assert!(!serialized.contains("BACKUP_CLIENT_SECRET"));
+    }
+
+    #[test]
+    fn test_backup_token_rides_next_to_the_plan_and_is_masked_in_views() {
+        let job = job("postgres", "shop-postgres-1", Some("shop"));
+        let plan = dump_plan_for(&job, &destination(), PlanAuth::PerRunToken).unwrap();
+        let params = with_backup_token(dump_command_params(42, &plan), "eyJ-run-token");
+        assert_eq!(params["backup_token"], "eyJ-run-token");
+        assert_eq!(params["run_id"], 42);
+        assert!(!params["plan"].to_string().contains("eyJ-run-token"));
+
+        let view = crate::models::Command::new(
+            "cmd-1".to_string(),
+            "hash".to_string(),
+            "backup".to_string(),
+            "user".to_string(),
+        )
+        .with_parameters(params)
+        .redacted_for_view()
+        .parameters
+        .expect("parameters");
+        assert_ne!(view["backup_token"], "eyJ-run-token");
+        assert!(!view.to_string().contains("eyJ-run-token"));
+    }
+
+    #[test]
+    fn test_backup_token_is_a_scrubbed_secret_parameter() {
+        assert!(crate::db::command::SECRET_PARAMETER_KEYS.contains(&BACKUP_TOKEN_PARAM));
+    }
+
+    #[test]
+    fn test_backup_report_without_run_id_is_ignored() {
+        let params = json!({"action": "restore"});
+        assert_eq!(backup_report(Some(&params), true, None), None);
+        assert_eq!(backup_report(None, true, None), None);
     }
 }

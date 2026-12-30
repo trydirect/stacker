@@ -215,6 +215,7 @@ mod tests {
             role: "group_agent".to_string(),
             email_confirmed: true,
             mfa_verified: true,
+            suspended: false,
             access_token: None,
         };
         // No pool and no reachable User Service: the check must skip before
@@ -239,6 +240,7 @@ mod tests {
             role: "group_user".to_string(),
             email_confirmed: true,
             mfa_verified: true,
+            suspended: false,
             access_token: None,
         };
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -258,6 +260,7 @@ mod tests {
             role: "group_user".to_string(),
             email_confirmed: true,
             mfa_verified: false,
+            suspended: false,
             access_token: None,
         };
         let pool = sqlx::postgres::PgPoolOptions::new()

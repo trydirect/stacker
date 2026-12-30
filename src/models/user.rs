@@ -12,6 +12,11 @@ pub struct User {
     pub email_confirmed: bool,
     #[serde(default)]
     pub mfa_verified: bool,
+    /// The identity provider lists the `suspended` role for the account
+    /// (`/me` roles). A suspended account is read-only: see
+    /// `ManagerMiddleware` and `ToolRegistry::authorize_call`.
+    #[serde(default)]
+    pub suspended: bool,
     /// Access token used for proxy requests to other services (e.g., User Service)
     /// This is set during authentication and used for MCP tool calls.
     #[serde(skip)]
@@ -48,6 +53,7 @@ impl std::fmt::Debug for User {
             .field("role", &self.role)
             .field("email_confirmed", &self.email_confirmed)
             .field("mfa_verified", &self.mfa_verified)
+            .field("suspended", &self.suspended)
             .field("access_token", &"[REDACTED]")
             .finish()
     }
@@ -143,6 +149,7 @@ mod tests {
             role: "group_user".to_string(),
             email_confirmed: true,
             mfa_verified: false,
+            suspended: false,
             access_token: None,
         }
         .with_token(token);

@@ -1,7 +1,13 @@
-//! Internal production deploy (`POST /api/internal/deploy-app`): queue a
-//! `deploy_app` on a user's production deployment with the image named by
-//! their registry credential and the release SHA (R4 of the registry
-//! credentials plan; the image-name contract is the client CI template).
+//! Internal production deploy endpoints, for a trusted service holding the
+//! shared service key (`x-internal-key`):
+//!
+//! - `POST /api/internal/deploy-app`: queue a `deploy_app` on a user's
+//!   production deployment with the image named by their registry
+//!   credential and the release SHA (R4 of the registry credentials plan;
+//!   the image-name contract is the client CI template);
+//! - `GET /api/internal/deploy-app/{command_id}?user_id=`: its state, with
+//!   the same rules as the build-release state
+//!   (`internal_build_release::owned_command_state`).
 //!
 //! The credential and its metadata never leave the platform: the image
 //! name is composed here from the stored credential, and `registry_auth`
@@ -13,9 +19,12 @@
 //! - the deployment must belong to `user_id`, and its agent must be online;
 //! - the request is validated before anything is stored; nothing in an
 //!   error or a response echoes the credential;
-//! - the registry credential is the user's own (`PUT /api/v1/registry-auth`).
+//! - the registry credential is the user's own (`PUT /api/v1/registry-auth`);
+//! - the image must be in the registry: a tag the registry says this
+//!   credential cannot pull is a `409 image not found` naming the image (an
+//!   unreachable registry is not checked).
 
-use actix_web::{post, web, HttpRequest, HttpResponse, Result};
+use actix_web::{get, post, web, HttpRequest, HttpResponse, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -84,6 +93,25 @@ pub fn validate(body: &DeployBody) -> std::result::Result<(), &'static str> {
         return Err("sha must be a full 40-character lowercase SHA");
     }
     Ok(())
+}
+
+/// The image a client's CI pushes for `repo` at `sha`:
+/// `{registry}/{username}/{repo}:{sha}` (previews
+/// `docs/GITHUB-ACTION-IMAGE-PUSH.md`).
+///
+/// Docker repository path components must be lowercase (`docker pull
+/// ghcr.io/Acme/shop` is "invalid reference format: repository name must be
+/// lowercase"), while a GitHub repository or user name may carry capitals:
+/// the namespace and the repository are lowercased. The registry host is
+/// kept as it is (a host name is case-insensitive and Docker accepts it).
+pub fn image_reference(registry: &str, username: &str, repo: &str, sha: &str) -> String {
+    format!(
+        "{}/{}/{}:{}",
+        registry.trim_end_matches('/'),
+        username.to_ascii_lowercase(),
+        repo.to_ascii_lowercase(),
+        sha
+    )
 }
 
 #[tracing::instrument(name = "Internal deploy-app enqueue", skip_all)]
@@ -175,13 +203,30 @@ pub async fn enqueue(
         }
     };
 
-    let image = format!(
-        "{}/{}/{}:{}",
-        auth.registry.trim_end_matches('/'),
-        auth.username,
-        body.repo,
-        body.sha
+    let image = image_reference(&auth.registry, &auth.username, &body.repo, &body.sha);
+    // The client's CI may not have pushed this SHA yet (or ever): refuse
+    // here, with the image named, instead of a failed pull on the server.
+    // A registry the platform cannot see never blocks the deploy.
+    let repository = format!(
+        "{}/{}",
+        auth.username.to_ascii_lowercase(),
+        body.repo.to_ascii_lowercase()
     );
+    let found = crate::helpers::registry_access::check_image_tag(
+        &auth.registry,
+        &auth.username,
+        &auth.password,
+        &repository,
+        &body.sha,
+    )
+    .await;
+    if found == crate::helpers::registry_access::ImageTag::Missing {
+        tracing::info!(image = %image, "deploy-app: the image is not in the registry");
+        return Ok(HttpResponse::Conflict().json(json!({
+            "error": "image not found",
+            "image": image,
+        })));
+    }
     let requested = Some(json!({
         "app_code": body.app_code,
         "image": image,
@@ -241,9 +286,45 @@ pub async fn enqueue(
     Ok(HttpResponse::Created().json(json!({ "command_id": saved.command_id })))
 }
 
+#[tracing::instrument(name = "Internal deploy-app state", skip_all)]
+#[get("/{command_id}")]
+pub async fn state(
+    req: HttpRequest,
+    path: web::Path<String>,
+    query: web::Query<crate::routes::internal_build_release::StateQuery>,
+    agent_pool: web::Data<AgentPgPool>,
+) -> Result<HttpResponse> {
+    crate::routes::internal_build_release::owned_command_state(
+        &req,
+        &path,
+        &query.user_id,
+        "deploy_app",
+        &agent_pool,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_image_namespace_and_repository_are_lowercase() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            image_reference("ghcr.io", "builder-user", "MyShop", sha),
+            format!("ghcr.io/builder-user/myshop:{sha}")
+        );
+        assert_eq!(
+            image_reference("ghcr.io/", "Acme-Org", "Shop.Web_API", sha),
+            format!("ghcr.io/acme-org/shop.web_api:{sha}")
+        );
+        // the registry host is kept as it is
+        assert_eq!(
+            image_reference("Registry.Example.com:5000", "u", "r", sha),
+            format!("Registry.Example.com:5000/u/r:{sha}")
+        );
+    }
 
     #[test]
     fn validation_names_the_offending_field_without_values() {

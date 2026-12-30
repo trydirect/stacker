@@ -95,6 +95,19 @@ pub async fn report_handler(
     // Update agent heartbeat
     let _ = db::agent::update_heartbeat(agent_pool.as_ref(), agent.id, "online").await;
 
+    // A report is the agent's last word on a command: whatever happens to the
+    // report below (accepted, or refused as invalid), the command's secrets
+    // are no longer needed. Scoped to the agent's own deployment.
+    if let Err(err) = db::command::scrub_secret_parameters(
+        agent_pool.get_ref().inner(),
+        &payload.command_id,
+        &agent.deployment_hash,
+    )
+    .await
+    {
+        tracing::error!(command_id = %payload.command_id, error = %err, "failed to scrub command secrets");
+    }
+
     // Parse status to CommandStatus enum
     let has_errors = payload
         .errors
@@ -203,19 +216,6 @@ pub async fn report_handler(
 
             // Remove from queue if still there (shouldn't be, but cleanup)
             let _ = db::command::remove_from_queue(agent_pool.as_ref(), &payload.command_id).await;
-
-            // build_release carries a repository token: drop it from the
-            // stored command as soon as the agent reported back.
-            if command.r#type == "build_release" {
-                if let Err(err) = db::command::scrub_finished_build_release_token(
-                    agent_pool.as_ref(),
-                    &payload.command_id,
-                )
-                .await
-                {
-                    tracing::error!(command_id = %payload.command_id, error = %err, "failed to scrub build_release token");
-                }
-            }
 
             // Record where the stack's compose actually lives, as the agent
             // found it, so deployment state stops guessing the path.
@@ -369,70 +369,66 @@ pub async fn report_handler(
 
             // Backup run lifecycle (WS-1 1.5): mark the run and emit an event.
             if command.r#type == "backup" {
-                if let Some(run_id) = command
-                    .parameters
-                    .as_ref()
-                    .and_then(|p| p.get("run_id"))
-                    .and_then(|v| v.as_i64())
-                {
-                    let run_id = run_id as i32;
-                    let success = status == models::CommandStatus::Completed;
-                    let result = result_payload.as_ref();
-                    if success {
-                        let size = result
-                            .and_then(|r| r.get("size_bytes"))
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        let checksum = result
-                            .and_then(|r| r.get("checksum"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let file_id = result
-                            .and_then(|r| r.get("remote_file_id"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        if let Err(e) = db::backup::mark_run_uploaded(
-                            agent_pool.as_ref(),
+                use crate::services::backup::{backup_report, BackupReport};
+                let success = status == models::CommandStatus::Completed;
+                if let Some(report) = backup_report(
+                    command.parameters.as_ref(),
+                    success,
+                    result_payload.as_ref(),
+                ) {
+                    let pool = agent_pool.as_ref();
+                    let (run_id, detail) = match &report {
+                        BackupReport::Dumped {
                             run_id,
-                            size,
-                            &checksum,
-                            &file_id,
-                        )
-                        .await
-                        {
-                            tracing::warn!(run_id, error = %e, "failed to mark backup run uploaded");
+                            size_bytes,
+                            checksum,
+                            remote_file_id,
+                        } => {
+                            if let Err(e) = db::backup::mark_run_uploaded(
+                                pool,
+                                *run_id,
+                                *size_bytes,
+                                checksum,
+                                remote_file_id,
+                            )
+                            .await
+                            {
+                                tracing::warn!(run_id, error = %e, "failed to mark backup run uploaded");
+                            }
+                            (*run_id, "completed".to_string())
                         }
-                    } else {
-                        let error = result
-                            .and_then(|r| r.get("error"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("backup failed")
-                            .to_string();
-                        if let Err(e) =
-                            db::backup::mark_run_failed(agent_pool.as_ref(), run_id, &error).await
-                        {
-                            tracing::warn!(run_id, error = %e, "failed to mark backup run failed");
+                        BackupReport::DumpFailed { run_id, error } => {
+                            if let Err(e) = db::backup::mark_run_failed(pool, *run_id, error).await
+                            {
+                                tracing::warn!(run_id, error = %e, "failed to mark backup run failed");
+                            }
+                            (*run_id, "see run error".to_string())
                         }
-                    }
+                        BackupReport::Restored { run_id } => {
+                            if let Err(e) = db::backup::mark_run_restored(pool, *run_id).await {
+                                tracing::warn!(run_id, error = %e, "failed to mark backup run restored");
+                            }
+                            (*run_id, "restored".to_string())
+                        }
+                        BackupReport::RestoreFailed { run_id, error } => {
+                            // The archive is still valid: keep the run as it is.
+                            tracing::warn!(run_id, error = %error, "backup restore failed");
+                            (*run_id, format!("restore failed: {}", error))
+                        }
+                    };
+                    let success = matches!(
+                        report,
+                        BackupReport::Dumped { .. } | BackupReport::Restored { .. }
+                    );
                     // Emit backup.succeeded / backup.failed to the project's channels.
-                    if let Ok(Some(run)) = db::backup::fetch_run(agent_pool.as_ref(), run_id).await
-                    {
-                        if let Ok(Some(job)) =
-                            db::backup::fetch_job(agent_pool.as_ref(), run.job_id).await
-                        {
-                            let detail = if success {
-                                "completed"
-                            } else {
-                                "see run error"
-                            };
+                    if let Ok(Some(run)) = db::backup::fetch_run(pool, run_id).await {
+                        if let Ok(Some(job)) = db::backup::fetch_job(pool, run.job_id).await {
                             crate::services::notification::notify_backup_result(
-                                agent_pool.as_ref(),
+                                pool,
                                 run.project_id,
                                 &job.name,
                                 success,
-                                detail,
+                                &detail,
                             )
                             .await;
                         }

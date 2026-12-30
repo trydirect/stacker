@@ -347,6 +347,12 @@ const ROUTES: &[(&str, &str, Kind, &str)] = &[
         "internal service key; command owner checked",
     ),
     (
+        "GET",
+        "/api/internal/deploy-app/{command_id}",
+        Token,
+        "internal service key; command owner checked",
+    ),
+    (
         "POST",
         "/api/v1/agent/login",
         Token,
@@ -487,6 +493,12 @@ const ROUTES: &[(&str, &str, Kind, &str)] = &[
         "/api/v1/registry-auth",
         Own,
         "the caller's own registry credential",
+    ),
+    (
+        "GET",
+        "/api/v1/registry-auth/image",
+        Own,
+        "a manifest check with the caller's own registry credential, sent only to its saved registry",
     ),
     (
         "GET",
