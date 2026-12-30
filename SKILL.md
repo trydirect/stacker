@@ -573,6 +573,34 @@ This is distinct from `stacker agent configure-firewall` which manages iptables 
 
 ---
 
+## Backup Commands
+
+Database and volume backups through the agent: dump in the container, upload
+to the destination, restore from a run. Run in the project directory.
+
+```bash
+stacker backup destination add --name storage --endpoint https://storage.example.com
+stacker backup destinations
+stacker backup job add --destination storage --source postgres --service db --database app
+stacker backup job add --destination 1 --source volume --target app_uploads
+stacker backup list --project 42
+stacker backup job show --id 7
+stacker backup job update --id 7 --schedule "30 2 * * *" --retention-daily 14
+stacker backup job disable --id 7
+stacker backup job enable --id 7
+stacker backup job delete --id 7
+stacker backup run --id 7                     # job id
+stacker backup runs --job 7
+stacker backup restore --run 12               # run id
+```
+
+- `--source`: `postgres` | `mysql` | `mongo` | `volume`. `--database` is used by postgres only.
+- `--service` resolves the container via the agent; `--target` is taken as is (required for `volume`).
+- Project id: from `.stacker/deployment-*.lock`, or `--project <id>`.
+- Defaults: schedule `0 3 * * *`, retention 7 daily / 4 weekly. A manual run counts toward the daily retention.
+
+---
+
 ## Service Template Catalog
 
 ```bash

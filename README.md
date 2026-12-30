@@ -237,6 +237,9 @@ The end-user tool. No server required for local deploys.
 | `stacker deployment events` | Show structured deployment events (`--pinned` uses stacker.yml hash) |
 | `stacker deployment rollback` | Preview or apply a deployment rollback |
 | `stacker secrets` | Manage local `.env` secrets or remote Vault-backed `service` / `server` secrets |
+| `stacker backup destination add` / `stacker backup job add` | Set up database / volume backups: where archives go, what to dump, and the schedule (`--service` resolves the container via the agent) |
+| `stacker backup run` / `runs` / `restore` | Run a backup now, list a job's runs, restore a run's archive (see `docs/BACKUPS.md`) |
+| `stacker backup job show` / `update` / `enable` / `disable` / `delete` | Manage backup jobs |
 | `stacker list deployments` / `stacker deployments` / `stacker ps` | List deployments on the Stacker server |
 | `stacker list servers` / `stacker servers` | List saved servers |
 | `stacker list clouds` / `stacker clouds` / `stacker keys` / `stacker cloud keys` | List saved cloud credentials |

@@ -111,6 +111,79 @@ Restore: stream the stored archive into `pg_restore` / `mysql` /
 - REST `/api/v1/backups*` needs a casbin migration + `api-reviewer` review.
 - `backup.succeeded`/`backup.failed` events go to the WS-N event bus.
 
+## Set up a backup from the CLI
+
+Run these in the project directory (where `stacker deploy` wrote
+`.stacker/deployment-*.lock`): the project id comes from the lock, and
+`--service` asks the agent which container runs that compose service, the
+same matching `stacker agent status` uses.
+
+```
+# 1. Where archives go (once per account). --vault-path defaults to backup/<name>.
+stacker backup destination add --name storage --endpoint https://storage.example.com
+stacker backup destinations
+
+# 2. What to back up and when. --destination takes the id or the name.
+stacker backup job add --destination storage --source postgres \
+  --service db --database app --schedule "0 3 * * *"
+
+# 3. Run it now and check.
+stacker backup run --id <job_id>
+stacker backup runs --job <job_id>
+```
+
+The endpoint must be a storage service that speaks the upload protocol above,
+and the Stacker server must have `BACKUP_TOKEN_URL` / `BACKUP_TOKEN_SCOPE` and
+the client credentials for it (see the notes under the restore runbook):
+the server has one token configuration and mints every run's token from it,
+whatever the destination, so a storage service that does not accept those
+tokens rejects the upload and the run ends `failed`.
+
+`job add` flags: `--source` is `postgres`, `mysql`, `mongo` or `volume`.
+`--service <compose service>` resolves the container through the agent;
+`--target <name>` takes a container name (or, for `volume`, the volume name)
+as is and needs no agent. `--database` applies to postgres (default
+`$POSTGRES_DB`); mysql and mongo dump every database. Unset `--schedule`,
+`--retention-daily`, `--retention-weekly` take the server defaults
+(`0 3 * * *`, 7, 4). `--project <id>` and `--deployment <hash>` override the
+lock. `--name` defaults to the service or target.
+
+Manage jobs:
+
+```
+stacker backup list [--project <id>]          # without --project: enabled jobs only
+stacker backup job show --id <job_id>
+stacker backup job update --id <job_id> --schedule "30 2 * * *" --retention-daily 14
+stacker backup job disable --id <job_id>      # stops the schedule; `backup run` still works
+stacker backup job enable --id <job_id>
+stacker backup job delete --id <job_id>
+stacker backup destination delete --id <destination_id>
+```
+
+`job update` sends only the flags given (`--name`, `--target`, `--database`,
+`--schedule`, `--retention-daily`, `--retention-weekly`); the source cannot
+change - add a new job instead.
+
+Retention (B2) keeps the newest run of each of the last `retentionDaily` days
+plus weekly runs; a manual `backup run` counts too, so a second run on the same
+day prunes the first one's archive.
+
+REST behind each command (`/api/v1/backups`, owner-gated):
+
+| CLI | REST |
+|---|---|
+| `destination add` | `POST /destinations` |
+| `destinations` | `GET /destinations` |
+| `destination delete --id` | `DELETE /destinations/{id}` |
+| `job add` | `POST /jobs` |
+| `list [--project]` | `GET /jobs[?projectId=]` |
+| `job show --id` | `GET /jobs/{id}` |
+| `job update` / `enable` / `disable` | `PATCH /jobs/{id}` |
+| `job delete --id` | `DELETE /jobs/{id}` |
+| `run --id` | `POST /jobs/{id}/run` |
+| `runs --job` | `GET /jobs/{id}/runs` |
+| `restore --run` | `POST /runs/{id}/restore` |
+
 ## Restore runbook (WS-1 1.6)
 
 Restore is "the chosen backup run" (latest by default). It re-streams a stored

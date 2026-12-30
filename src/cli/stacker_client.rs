@@ -731,6 +731,57 @@ impl StackerClient {
         .await
     }
 
+    pub async fn create_backup_destination(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(reqwest::Method::POST, "/destinations", Some(body))
+            .await
+    }
+
+    pub async fn delete_backup_destination(
+        &self,
+        destination_id: i32,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::DELETE,
+            &format!("/destinations/{}", destination_id),
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_backup_job(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(reqwest::Method::POST, "/jobs", Some(body))
+            .await
+    }
+
+    pub async fn get_backup_job(&self, job_id: i32) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(reqwest::Method::GET, &format!("/jobs/{}", job_id), None)
+            .await
+    }
+
+    pub async fn update_backup_job(
+        &self,
+        job_id: i32,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::PATCH,
+            &format!("/jobs/{}", job_id),
+            Some(body),
+        )
+        .await
+    }
+
+    pub async fn delete_backup_job(&self, job_id: i32) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(reqwest::Method::DELETE, &format!("/jobs/{}", job_id), None)
+            .await
+    }
+
     pub async fn trigger_backup_restore(&self, run_id: i32) -> Result<reqwest::Response, CliError> {
         self.send_backups_request(
             reqwest::Method::POST,
