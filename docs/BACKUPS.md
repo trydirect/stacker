@@ -98,6 +98,10 @@ target tomorrow):
   archive to the backend with its native HTTP client).
 
 Dump: `pg_dump -Fc` / `mysqldump` / `mongodump --archive` / `tar` (volume).
+Postgres runs inside the container as `sh -c 'pg_dump -U "${POSTGRES_USER:-postgres}" …'`
+(restore: `pg_restore -U …`): `docker exec` runs as OS user `root`, and the
+official image has no `root` role. The job's database goes in as the exec's
+`BACKUP_DB` env var, never into the script; empty = `$POSTGRES_DB`.
 Restore: stream the stored archive into `pg_restore` / `mysql` /
 `mongorestore` / volume unpack.
 
