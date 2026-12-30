@@ -205,6 +205,13 @@
           <h3 class="feature-card__title">SSH Key Management</h3>
           <p class="feature-card__desc">Generate, view, and upload SSH keys for your servers - all stored securely in HashiCorp Vault. No manual key juggling.</p>
         </div>
+        <div class="feature-card" data-animate="fade-up" data-delay="150">
+          <div class="feature-card__icon feature-card__icon--ops">
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+          </div>
+          <h3 class="feature-card__title">Scheduled Backups &amp; Restore</h3>
+          <p class="feature-card__desc">Back up Postgres, MySQL, MongoDB or a volume on a cron schedule with <code>stacker backup job add --service db</code>. The agent dumps inside the container and uploads the archive to your storage destination. Restore any run with <code>stacker backup restore</code>.</p>
+        </div>
       </div>
     </div>
   </section>
@@ -622,6 +629,13 @@
             <code class="command-card__cmd">stacker secrets</code>
           </div>
           <p class="command-card__desc">Manage <code>.env</code> values plus remote Vault-backed service/app target secrets with metadata-only reads.</p>
+        </div>
+        <div class="command-card" data-command="backup">
+          <div class="command-card__header">
+            <code class="command-card__cmd">stacker backup</code>
+            <span class="command-card__flag">job add</span>
+          </div>
+          <p class="command-card__desc">Add storage destinations and scheduled database or volume backup jobs, run a backup now, list runs, and restore a run.</p>
         </div>
         <div class="command-card" data-command="ci">
           <div class="command-card__header">

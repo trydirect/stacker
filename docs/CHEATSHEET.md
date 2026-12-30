@@ -227,6 +227,22 @@ first, and `--server-id <id>` targets a server other than the resolved one.
 > becomes `http://http://…` and answers 500 (#43), and a redeploy does not
 > rewrite an entry that already exists (#44).
 
+## Backups
+
+```
+stacker backup destination add --name storage --endpoint https://storage.example.com
+stacker backup job add --destination storage --source postgres --service db --database app
+stacker backup run --id <job>                 # now; the schedule is 0 3 * * * by default
+stacker backup runs --job <job>               # uploaded / failed / pruned / restored
+stacker backup restore --run <run>
+stacker backup job update --id <job> --schedule "30 2 * * *"
+stacker backup job disable --id <job>
+```
+
+Run it in the project directory: the project comes from the deployment lock
+and `--service` finds the container through the agent (`--target <container>`
+skips the agent). Details: `docs/BACKUPS.md`.
+
 ## Marketplace
 
 ```

@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added - set up backups from the CLI
+
+- `stacker backup destination add|delete` and
+  `stacker backup job add|show|update|enable|disable|delete`. Before, a
+  destination and a job could only be created with a raw REST call.
+- `job add` takes the project from the deployment lock and, with
+  `--service <compose service>`, resolves the container name through the agent
+  (the matching `stacker agent status` uses); `--target` takes a name as is.
+  `--destination` accepts an id or a name.
+
+### Fixed - postgres backups authenticate as `$POSTGRES_USER` (#518)
+
+- `pg_dump` / `pg_restore` ran without `-U`, as the OS user `root`, and failed
+  with `role "root" does not exist` on the official postgres image.
+
 ### Security - command secrets are removed in every final state
 
 - `git_token`, `env_vars` and `registry_auth` are removed from the stored
