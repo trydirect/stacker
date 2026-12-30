@@ -415,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dump_plan_for_named_database_is_pure_argv() {
+    fn test_dump_plan_for_named_database_passes_it_as_env() {
         let plan = dump_plan_for(
             &job("postgres", "shop-postgres-1", Some("shop")),
             &destination(),
@@ -427,10 +427,12 @@ mod tests {
             vec![
                 "docker",
                 "exec",
+                "-e",
+                "BACKUP_DB=shop",
                 "shop-postgres-1",
-                "pg_dump",
-                "-Fc",
-                "shop"
+                "sh",
+                "-c",
+                r#"pg_dump -U "${POSTGRES_USER:-postgres}" -Fc "${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#,
             ]
         );
         assert_eq!(plan.upload.url, "https://backup.example/upload");
@@ -519,12 +521,12 @@ mod tests {
                 "docker",
                 "exec",
                 "-i",
+                "-e",
+                "BACKUP_DB=shop",
                 "shop-postgres-1",
-                "pg_restore",
-                "--clean",
-                "--if-exists",
-                "-d",
-                "shop"
+                "sh",
+                "-c",
+                r#"pg_restore -U "${POSTGRES_USER:-postgres}" --clean --if-exists -d "${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#,
             ]
         );
     }
