@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Backups, mongo: dump and restore authenticate as the image's root user;
+  on an official `mongo` image with `MONGO_INITDB_ROOT_USERNAME` every dump
+  failed with `listDatabases requires authentication`.
+- Backups, mysql and mongo: `--database` dumps only that database (it was
+  ignored; every database was dumped).
+- Backups: a run's `startedAt` is set when the agent takes the dump.
+- `GET /api/v1/backups/jobs` (`stacker backup list`) without a project lists
+  all the user's jobs, disabled ones too.
+
 ## [0.3.14] — 2026-12-30
 
 Upgrade notes:

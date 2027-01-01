@@ -181,7 +181,42 @@ fn container_script(target: &str, script: &str, interactive: bool) -> Vec<String
 const PG_USER: &str = r#""${POSTGRES_USER:-postgres}""#;
 const PG_DATABASE: &str = r#""${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#;
 
-fn postgres_script(spec: &BackupSpec, script: &str, interactive: bool) -> Vec<String> {
+/// MySQL: the image's root password (`$MYSQL_ROOT_PASSWORD`). A job with a
+/// database dumps only it (`--databases`, so the dump recreates and selects
+/// it on restore); without one, every database.
+fn mysql_dump_script() -> String {
+    concat!(
+        r#"if [ -n "$BACKUP_DB" ]; then set -- --databases "$BACKUP_DB"; "#,
+        r#"else set -- --all-databases; fi; "#,
+        r#"exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" "$@""#
+    )
+    .to_string()
+}
+
+/// MongoDB: the official image enables auth when
+/// `MONGO_INITDB_ROOT_USERNAME` is set, and a bare `mongodump` then fails with
+/// `listDatabases requires authentication`; authenticate as that root user
+/// when it is set. A job with a database dumps only it (`--db`).
+const MONGO_AUTH: &str = concat!(
+    r#"set --; if [ -n "$MONGO_INITDB_ROOT_USERNAME" ]; then "#,
+    r#"set -- -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" "#,
+    r#"--authenticationDatabase admin; fi; "#
+);
+
+fn mongo_dump_script() -> String {
+    format!(
+        r#"{MONGO_AUTH}if [ -n "$BACKUP_DB" ]; then set -- "$@" --db "$BACKUP_DB"; fi; exec mongodump --archive --quiet "$@""#
+    )
+}
+
+fn mongo_restore_script() -> String {
+    format!(r#"{MONGO_AUTH}exec mongorestore --archive --quiet --drop "$@""#)
+}
+
+/// `docker exec [-i] [-e BACKUP_DB=<database>] <target> sh -c <script>`. The
+/// job's database travels as an environment variable of the exec, never
+/// spliced into the script.
+fn db_script(spec: &BackupSpec, script: &str, interactive: bool) -> Vec<String> {
     let mut argv = vec!["docker".to_string(), "exec".to_string()];
     if interactive {
         argv.push("-i".to_string());
@@ -206,20 +241,9 @@ fn pg_restore_script() -> String {
 fn dump_argv(spec: &BackupSpec) -> Result<Vec<String>, String> {
     validate_spec(spec)?;
     Ok(match spec.source {
-        DumpSource::Postgres => postgres_script(spec, &pg_dump_script(), false),
-        DumpSource::Mysql => container_script(
-            &spec.target,
-            r#"mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --all-databases"#,
-            false,
-        ),
-        DumpSource::Mongo => vec![
-            "docker".to_string(),
-            "exec".to_string(),
-            spec.target.clone(),
-            "mongodump".to_string(),
-            "--archive".to_string(),
-            "--quiet".to_string(),
-        ],
+        DumpSource::Postgres => db_script(spec, &pg_dump_script(), false),
+        DumpSource::Mysql => db_script(spec, &mysql_dump_script(), false),
+        DumpSource::Mongo => db_script(spec, &mongo_dump_script(), false),
         DumpSource::Volume => vec![
             "docker".to_string(),
             "run".to_string(),
@@ -240,22 +264,13 @@ fn dump_argv(spec: &BackupSpec) -> Result<Vec<String>, String> {
 fn restore_argv(spec: &BackupSpec) -> Result<Vec<String>, String> {
     validate_spec(spec)?;
     Ok(match spec.source {
-        DumpSource::Postgres => postgres_script(spec, &pg_restore_script(), true),
+        DumpSource::Postgres => db_script(spec, &pg_restore_script(), true),
         DumpSource::Mysql => container_script(
             &spec.target,
             r#"mysql -uroot -p"$MYSQL_ROOT_PASSWORD""#,
             true,
         ),
-        DumpSource::Mongo => vec![
-            "docker".to_string(),
-            "exec".to_string(),
-            "-i".to_string(),
-            spec.target.clone(),
-            "mongorestore".to_string(),
-            "--archive".to_string(),
-            "--quiet".to_string(),
-            "--drop".to_string(),
-        ],
+        DumpSource::Mongo => db_script(spec, &mongo_restore_script(), true),
         DumpSource::Volume => vec![
             "docker".to_string(),
             "run".to_string(),
@@ -537,6 +552,58 @@ mod tests {
                 r#"pg_restore -U "${POSTGRES_USER:-postgres}" --clean --if-exists -d "${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#,
             ]
         );
+    }
+
+    #[test]
+    fn test_mysql_and_mongo_database_name_never_enters_the_script() {
+        let evil = r#"x"; rm -f /tmp/y; echo ""#;
+        for (source, script) in [
+            (DumpSource::Mysql, mysql_dump_script()),
+            (DumpSource::Mongo, mongo_dump_script()),
+        ] {
+            let plan = build_dump_plan(&spec(source, "db-1", evil), raw_upload()).unwrap();
+            assert_eq!(
+                plan.argv,
+                vec![
+                    "docker",
+                    "exec",
+                    "-e",
+                    &format!("BACKUP_DB={evil}"),
+                    "db-1",
+                    "sh",
+                    "-c",
+                    &script
+                ]
+            );
+            assert!(!script.contains("rm -f"));
+        }
+    }
+
+    #[test]
+    fn test_mysql_and_mongo_without_database_pass_no_backup_db() {
+        for source in [DumpSource::Mysql, DumpSource::Mongo] {
+            let plan = build_dump_plan(&spec(source, "db-1", ""), raw_upload()).unwrap();
+            assert!(!plan.argv.iter().any(|a| a.starts_with("BACKUP_DB")));
+        }
+        assert!(mysql_dump_script().contains("--all-databases"));
+    }
+
+    #[test]
+    fn test_mongo_authenticates_as_the_image_root_user() {
+        for script in [mongo_dump_script(), mongo_restore_script()] {
+            assert!(script.contains(r#"-u "$MONGO_INITDB_ROOT_USERNAME""#));
+            assert!(script.contains("--authenticationDatabase admin"));
+        }
+        let plan = build_restore_plan(
+            &spec(DumpSource::Mongo, "db-1", ""),
+            DownloadTarget {
+                url: "https://backup.example/f".to_string(),
+                auth: Auth::None,
+                headers: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.argv[..4], ["docker", "exec", "-i", "db-1"]);
     }
 
     #[test]

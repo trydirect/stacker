@@ -236,12 +236,10 @@ pub async fn list_jobs(
                 .await
                 .map_err(JsonResponse::internal_server_error)?
         }
-        None => {
-            let all = db::backup::list_enabled_jobs(pg_pool.get_ref())
-                .await
-                .map_err(JsonResponse::internal_server_error)?;
-            all.into_iter().filter(|j| j.user_id == user.id).collect()
-        }
+        // Every job of the user, disabled ones too (`stacker backup list`).
+        None => db::backup::list_jobs_by_user(pg_pool.get_ref(), &user.id)
+            .await
+            .map_err(JsonResponse::internal_server_error)?,
     };
     let responses: Vec<JobResponse> = jobs.iter().map(job_response).collect();
     Ok(JsonResponse::build().set_list(responses).ok("Backup jobs"))
