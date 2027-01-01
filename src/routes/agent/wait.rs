@@ -81,6 +81,19 @@ pub async fn wait_handler(
                 let _ =
                     db::command::remove_from_queue(agent_pool.as_ref(), &command.command_id).await;
 
+                // A backup dump is running from the moment the agent takes it.
+                if updated_command.r#type == "backup" {
+                    if let Some(run_id) =
+                        crate::services::backup::dump_run_id(updated_command.parameters.as_ref())
+                    {
+                        if let Err(e) =
+                            db::backup::mark_run_running(agent_pool.as_ref(), run_id).await
+                        {
+                            tracing::warn!(run_id, error = %e, "failed to mark backup run running");
+                        }
+                    }
+                }
+
                 return Ok(helpers::JsonResponse::<Option<models::Command>>::build()
                     .set_item(Some(updated_command))
                     .set_meta(json!({ "next_poll_secs": interval_seconds }))

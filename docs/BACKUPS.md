@@ -102,6 +102,12 @@ Postgres runs inside the container as `sh -c 'pg_dump -U "${POSTGRES_USER:-postg
 (restore: `pg_restore -U …`): `docker exec` runs as OS user `root`, and the
 official image has no `root` role. The job's database goes in as the exec's
 `BACKUP_DB` env var, never into the script; empty = `$POSTGRES_DB`.
+MySQL runs `mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD"` with
+`--databases "$BACKUP_DB"`, or `--all-databases` without one. MongoDB
+authenticates as the image's root user (`$MONGO_INITDB_ROOT_USERNAME`,
+`--authenticationDatabase admin`) when it is set - a bare `mongodump` on such
+an image fails with `listDatabases requires authentication` - and dumps
+`--db "$BACKUP_DB"` or every database.
 Restore: stream the stored archive into `pg_restore` / `mysql` /
 `mongorestore` / volume unpack.
 
@@ -142,8 +148,8 @@ tokens rejects the upload and the run ends `failed`.
 `job add` flags: `--source` is `postgres`, `mysql`, `mongo` or `volume`.
 `--service <compose service>` resolves the container through the agent;
 `--target <name>` takes a container name (or, for `volume`, the volume name)
-as is and needs no agent. `--database` applies to postgres (default
-`$POSTGRES_DB`); mysql and mongo dump every database. Unset `--schedule`,
+as is and needs no agent. `--database` names the one database to dump
+(postgres default `$POSTGRES_DB`; mysql and mongo default: every database). Unset `--schedule`,
 `--retention-daily`, `--retention-weekly` take the server defaults
 (`0 3 * * *`, 7, 4). `--project <id>` and `--deployment <hash>` override the
 lock. `--name` defaults to the service or target.
@@ -151,7 +157,7 @@ lock. `--name` defaults to the service or target.
 Manage jobs:
 
 ```
-stacker backup list [--project <id>]          # without --project: enabled jobs only
+stacker backup list [--project <id>]          # without --project: all your jobs, disabled too
 stacker backup job show --id <job_id>
 stacker backup job update --id <job_id> --schedule "30 2 * * *" --retention-daily 14
 stacker backup job disable --id <job_id>      # stops the schedule; `backup run` still works

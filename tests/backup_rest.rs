@@ -193,3 +193,51 @@ async fn another_user_cannot_touch_a_backup_job_or_destination() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_job_list_without_a_project_keeps_disabled_jobs_and_only_mine() {
+    let Some(app) = common::spawn_app_two_users().await else {
+        return;
+    };
+    let address = &app.address;
+    let token = common::USER_A_TOKEN;
+    let project_id = common::create_test_project(&app.db_pool, common::USER_A_ID).await;
+    let dest =
+        body_of(create_destination(address, token, "primary", "https://api.backup.example").await)
+            .await;
+    let dest_id = dest["item"]["id"].as_i64().unwrap() as i32;
+    let job = body_of(create_job(address, token, project_id, dest_id, "nightly").await).await;
+    let job_id = job["item"]["id"].as_i64().unwrap();
+
+    let resp = reqwest::Client::new()
+        .patch(format!("{address}/api/v1/backups/jobs/{job_id}"))
+        .header("Authorization", auth(token))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .expect("disable job");
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let list_for = |token: &'static str| {
+        let address = address.clone();
+        async move {
+            let resp = reqwest::Client::new()
+                .get(format!("{address}/api/v1/backups/jobs"))
+                .header("Authorization", auth(token))
+                .send()
+                .await
+                .expect("list jobs");
+            assert_eq!(resp.status().as_u16(), 200);
+            body_of(resp).await["list"].as_array().unwrap().clone()
+        }
+    };
+
+    let mine = list_for(common::USER_A_TOKEN).await;
+    assert_eq!(mine.len(), 1, "a disabled job is still listed");
+    assert_eq!(mine[0]["id"].as_i64().unwrap(), job_id);
+    assert_eq!(mine[0]["enabled"], false);
+    assert!(
+        list_for(common::USER_B_TOKEN).await.is_empty(),
+        "another user's job is not listed"
+    );
+}
