@@ -41,6 +41,19 @@ pub enum BackupAction {
     JobEnabled { id: i32, enabled: bool },
     /// Delete a job.
     JobDelete { id: i32 },
+    /// Show what a whole-stack backup would contain (read-only).
+    StackPlan(StackPlanArgs),
+}
+
+/// `stacker backup stack plan` arguments.
+#[derive(Debug, Clone, Default)]
+pub struct StackPlanArgs {
+    pub deployment: Option<String>,
+    /// Images to save (they exist only on the server).
+    pub images: Vec<String>,
+    /// Item ids to leave out (`volume:<name>`, `db:<service>`, `files`, ...).
+    pub exclude: Vec<String>,
+    pub json: bool,
 }
 
 /// `stacker backup job add` arguments.
@@ -160,6 +173,12 @@ impl BackupCommand {
         }
     }
 
+    pub fn stack_plan(args: StackPlanArgs) -> Self {
+        Self {
+            action: BackupAction::StackPlan(args),
+        }
+    }
+
     /// Resolve what `job add` needs from the local deployment and the agent
     /// before the async REST part: project id and target name.
     fn resolve_job_add(&self, args: &JobAddArgs) -> Result<(i32, String), CliError> {
@@ -267,6 +286,8 @@ impl BackupCommand {
                 let response = client.delete_backup_job(*id).await?;
                 print_result(response, "Server rejected the delete").await?;
             }
+            // Handled before the REST runtime starts (`call`).
+            BackupAction::StackPlan(_) => {}
         }
         Ok(())
     }
@@ -296,6 +317,9 @@ impl CallableTrait for BackupCommand {
     fn call(&self) -> Result<(), Box<dyn std::error::Error>> {
         // Agent lookups run on their own runtime (CliRuntime), so they happen
         // before the REST runtime below starts.
+        if let BackupAction::StackPlan(args) = &self.action {
+            return stack_plan(args);
+        }
         let job_add = match &self.action {
             BackupAction::JobAdd(args) => Some((args.clone(), self.resolve_job_add(args)?)),
             _ => None,
@@ -364,6 +388,131 @@ fn project_from_lock(project_id: Option<i64>) -> Result<i32, CliError> {
 }
 
 /// Ask the agent which container runs `service`.
+/// `stacker backup stack plan`: lay the deployed stack out into single-source
+/// backups from what the agent reports, and print it. Reads only.
+fn stack_plan(args: &StackPlanArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = crate::cli::runtime::CliRuntime::new("backup")?;
+    let hash =
+        crate::cli::deployment_context::resolve_agent_deployment_hash(&args.deployment, &ctx)?;
+    let snapshot = ctx.block_on(ctx.client.agent_snapshot(&hash))?;
+    let apps: Vec<serde_json::Value> = super::agent::snapshot_item(&snapshot)
+        .get("apps")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let containers = super::agent::fetch_live_containers(&ctx, &hash)?.ok_or_else(|| {
+        CliError::ConfigValidation(
+            "The agent did not list containers (offline?): see `stacker agent status`".to_string(),
+        )
+    })?;
+    let input = stack_input(&apps, &containers, &args.images, &args.exclude);
+    let layout = backup_core::stack::plan_stack(&input);
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&layout)?);
+    } else {
+        print!("{}", render_stack_layout(&input, &layout));
+    }
+    Ok(())
+}
+
+/// The stack as [`backup_core::stack::plan_stack`] takes it, from the agent's
+/// apps (code, image, volumes) and live containers (`app_code`, compose
+/// labels). Only containers of the stack's apps count: platform containers
+/// (the status panel, the proxy) are not part of it.
+pub(crate) fn stack_input(
+    apps: &[serde_json::Value],
+    containers: &[serde_json::Value],
+    images: &[String],
+    exclude: &[String],
+) -> backup_core::stack::StackInput {
+    let str_of =
+        |v: &serde_json::Value, key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+    let label = |c: &serde_json::Value, key: &str| {
+        c.get("labels")
+            .and_then(|l| l.get(key))
+            .and_then(|x| x.as_str())
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+    };
+    let mut compose_project = None;
+    let mut project_dir = None;
+    let mut services = Vec::new();
+    for app in apps {
+        let Some(code) = str_of(app, "code") else {
+            continue;
+        };
+        let container = containers
+            .iter()
+            .find(|c| str_of(c, "app_code").as_deref() == Some(code.as_str()));
+        if let Some(c) = container {
+            compose_project = compose_project.or_else(|| label(c, "com.docker.compose.project"));
+            project_dir =
+                project_dir.or_else(|| label(c, "com.docker.compose.project.working_dir"));
+        }
+        let volumes = app
+            .get("volumes")
+            .and_then(|v| v.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|v| str_of(v, "host_path"))
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        services.push(backup_core::stack::StackService {
+            name: code,
+            container: container.and_then(|c| str_of(c, "name")),
+            image: str_of(app, "image").unwrap_or_default(),
+            volumes,
+        });
+    }
+    backup_core::stack::StackInput {
+        compose_project,
+        project_dir,
+        services,
+        images: images.to_vec(),
+        exclude: exclude.to_vec(),
+    }
+}
+
+fn source_name(source: backup_core::DumpSource) -> String {
+    serde_json::to_value(source)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+pub(crate) fn render_stack_layout(
+    input: &backup_core::stack::StackInput,
+    layout: &backup_core::stack::StackLayout,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Stack backup plan (compose project: {}, directory: {})\n\n",
+        input.compose_project.as_deref().unwrap_or("unknown"),
+        input.project_dir.as_deref().unwrap_or("unknown"),
+    ));
+    out.push_str(&format!("{:<40} {:<14} TARGET\n", "ITEM", "SOURCE"));
+    for item in &layout.items {
+        out.push_str(&format!(
+            "{:<40} {:<14} {}\n",
+            item.id,
+            source_name(item.source),
+            item.target
+        ));
+    }
+    if !layout.skipped.is_empty() {
+        out.push_str("\nNot backed up:\n");
+        for skipped in &layout.skipped {
+            out.push_str(&format!("  {:<38} {}\n", skipped.id, skipped.reason));
+        }
+    }
+    out.push_str(
+        "\nImages from a registry are pulled again on deploy; add one that exists only on the server with --image <ref>.\n",
+    );
+    out
+}
+
 fn resolve_service_container(
     service: &str,
     deployment: &Option<String>,
@@ -665,6 +814,69 @@ mod tests {
                 "database": "stackpilot"
             })
         );
+    }
+
+    /// The agent's apps and containers as `stacker agent apps --json` /
+    /// `containers --json` showed them for stackpilot on 2027-01-01.
+    fn stackpilot_agent() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let labels = |service: &str| {
+            serde_json::json!({
+                "com.docker.compose.project": "project",
+                "com.docker.compose.project.working_dir": "/home/trydirect/project",
+                "com.docker.compose.service": service,
+            })
+        };
+        let apps = vec![
+            serde_json::json!({"code": "stackpilot", "image": "trydirect/stackpilot:latest",
+                "volumes": [{"container_path": "/app/data", "host_path": "stackpilot_data"}]}),
+            serde_json::json!({"code": "stackpilot-db", "image": "pgvector/pgvector:0.8.0-pg16",
+                "volumes": [{"container_path": "/var/lib/postgresql/data", "host_path": "stackpilot_pgdata"}]}),
+            serde_json::json!({"code": "stackpilot-redis", "image": "redis:7-alpine", "volumes": null}),
+        ];
+        let containers = vec![
+            serde_json::json!({"name": "project-app-1", "app_code": "stackpilot", "labels": labels("app")}),
+            serde_json::json!({"name": "project-stackpilot-db-1", "app_code": "stackpilot-db", "labels": labels("stackpilot-db")}),
+            serde_json::json!({"name": "statuspanel", "app_code": "statuspanel",
+                "labels": {"com.docker.compose.project": "status", "com.docker.compose.project.working_dir": "/root/status"}}),
+        ];
+        (apps, containers)
+    }
+
+    #[test]
+    fn stack_input_matches_containers_by_app_code_and_ignores_the_platform() {
+        let (apps, containers) = stackpilot_agent();
+        let input = stack_input(&apps, &containers, &[], &[]);
+        assert_eq!(input.compose_project.as_deref(), Some("project"));
+        assert_eq!(
+            input.project_dir.as_deref(),
+            Some("/home/trydirect/project")
+        );
+        let names: Vec<(&str, Option<&str>)> = input
+            .services
+            .iter()
+            .map(|s| (s.name.as_str(), s.container.as_deref()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("stackpilot", Some("project-app-1")),
+                ("stackpilot-db", Some("project-stackpilot-db-1")),
+                ("stackpilot-redis", None),
+            ]
+        );
+        assert_eq!(input.services[0].volumes, vec!["stackpilot_data"]);
+        assert!(input.services[2].volumes.is_empty());
+    }
+
+    #[test]
+    fn render_stack_layout_lists_items_and_what_is_left_out() {
+        let (apps, containers) = stackpilot_agent();
+        let input = stack_input(&apps, &containers, &[], &[]);
+        let text = render_stack_layout(&input, &backup_core::stack::plan_stack(&input));
+        assert!(text.contains("db:stackpilot-db"));
+        assert!(text.contains("project_files"));
+        assert!(text.contains("Not backed up:"));
+        assert!(text.contains("covered by the db:stackpilot-db dump"));
     }
 
     #[test]

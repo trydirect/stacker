@@ -119,6 +119,37 @@ Restore: stream the stored archive into `pg_restore` / `mysql` /
 `mongorestore` / volume or directory unpack / `docker load`. A directory
 restore writes the archived files over the directory and removes nothing.
 
+A volume dump fails (`exit 3`, "the volume is empty or does not exist")
+on an empty volume: `docker run -v <name>:/data` creates a volume that does
+not exist, so a wrong name would otherwise store an empty archive. A
+`project_files` dump and restore bind the directory with `--mount
+type=bind`, which fails on a directory that does not exist instead of
+creating it. Volume targets are docker volume names
+(`[A-Za-z0-9][A-Za-z0-9_.-]*`).
+
+## Whole-stack backup (plan)
+
+`stacker backup stack plan [--deployment <hash>] [--image <ref>]... [--exclude <id>]... [--json]`
+shows what a backup of the whole deployed stack contains, from what the
+agent reports (apps: image, volumes; containers: `app_code`, compose
+labels). It reads only. Rules (`backup_core::stack::plan_stack`):
+
+- a database service (image `postgres`, `pgvector`, `postgis`,
+  `timescaledb`, `mysql`, `mariadb`, `percona`, `mongo`, exact names) is a
+  `db:<service>` dump; its volumes are left out - a copy of a live
+  database's files is not consistent;
+- every other named volume is `volume:<name>`, named the way docker names it
+  (`<compose project>_<key>`);
+- the project directory (compose `working_dir` label) is `files`
+  (`project_files`, no `.env` files); bind mounts inside it are covered by
+  it, those outside it are left out;
+- images are items only with `--image`: images from a registry are pulled
+  again on deploy;
+- `--exclude <id>` leaves an item out.
+
+Running and restoring a stack backup (manifest, one run per item) is the
+next step.
+
 ## Project rules
 
 - New migrations only; run `cargo sqlx prepare` after changing sqlx queries.

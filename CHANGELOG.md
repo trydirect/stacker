@@ -9,8 +9,15 @@ All notable changes to this project will be documented in this file.
   stack's project directory) without `.env` / `.env.*` files; `image` saves a
   local docker image (`docker save` / `docker load`). First step of the
   whole-stack backup.
+- `stacker backup stack plan`: the whole-stack backup layout of a deployed
+  stack (database dumps, volumes, project files, chosen images) and what it
+  leaves out, from the agent's report. Reads only.
 
 ### Fixed
+- Backups, volume: a dump of an empty or missing volume fails instead of
+  storing an empty archive (docker creates a missing volume on `-v`); volume
+  targets must be docker volume names. `project_files` uses `--mount
+  type=bind`, so a missing directory fails instead of being created.
 - Cloud firewall: `deploy.cloud.public_ports` is now the complete list of
   ports opened at the provider edge. Host-published service ports (an
   ollama `11434:11434`, an n8n `5678:5678`) were opened on top of it.

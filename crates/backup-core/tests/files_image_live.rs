@@ -223,3 +223,90 @@ fn image_round_trip_through_save_and_load() {
         "docker load did not bring the image back"
     );
 }
+
+struct Volume(String);
+
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["volume", "rm", "-f", &self.0])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn run_ok(args: &[&str]) -> String {
+    let out = Command::new("docker").args(args).output().expect("docker");
+    assert!(
+        out.status.success(),
+        "docker {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn volume_round_trip_and_a_missing_volume_fails() {
+    let vol = Volume(format!("backup-core-live-{}-vol", std::process::id()));
+    run_ok(&["volume", "create", &vol.0]);
+    let mount = format!("{}:/data", vol.0);
+    run_ok(&[
+        "run",
+        "--rm",
+        "-v",
+        &mount,
+        "alpine",
+        "sh",
+        "-c",
+        "echo kept > /data/note",
+    ]);
+
+    let spec = spec(DumpSource::Volume, &vol.0);
+    let archive = dump(&build_dump_plan(&spec, upload()).expect("dump plan").argv);
+    run_ok(&["run", "--rm", "-v", &mount, "alpine", "rm", "/data/note"]);
+    restore(
+        &build_restore_plan(&spec, download())
+            .expect("restore plan")
+            .argv,
+        &archive,
+    );
+    assert_eq!(
+        run_ok(&["run", "--rm", "-v", &mount, "alpine", "cat", "/data/note"]),
+        "kept"
+    );
+
+    // A wrong name: docker creates the volume, the dump must still fail.
+    let missing = Volume(format!("backup-core-live-{}-missing", std::process::id()));
+    let argv = build_dump_plan(&spec_of(DumpSource::Volume, &missing.0), upload())
+        .expect("dump plan")
+        .argv;
+    let out = Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .expect("run dump argv");
+    assert!(!out.status.success(), "a missing volume must not dump");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("empty or does not exist"));
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn project_files_of_a_missing_directory_fails_and_creates_nothing() {
+    let dir = ScratchDir::new("missing");
+    let missing = dir.0.join("not-there");
+    let target = missing.to_str().unwrap().to_string();
+    let argv = build_dump_plan(&spec_of(DumpSource::ProjectFiles, &target), upload())
+        .expect("dump plan")
+        .argv;
+    let out = Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .expect("run dump argv");
+    assert!(!out.status.success(), "a missing directory must not dump");
+    assert!(!missing.exists(), "the dump must not create the directory");
+}
+
+fn spec_of(source: DumpSource, target: &str) -> BackupSpec {
+    spec(source, target)
+}
