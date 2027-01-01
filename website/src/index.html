@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Stacker v0.3.5 - AI Infrastructure CLI by TryDirect</title>
-  <meta name="description" content="Stacker v0.3.5 scans your project, deploys to cloud or bare metal, manages remote service secrets, cloud firewalls, agents, and app pipes - all from your terminal.">
+  <title>Stacker v0.3.14 - AI Infrastructure CLI by TryDirect</title>
+  <meta name="description" content="Stacker v0.3.14 scans your project, deploys to cloud or bare metal, backs up and restores your databases, manages remote service secrets, cloud firewalls, agents, and app pipes - all from your terminal.">
   <meta name="theme-color" content="#7e57c2">
   <link rel="icon" type="image/png" href="assets/stacker-logo.png">
   <link rel="stylesheet" href="styles.css">
@@ -62,7 +62,7 @@
       <div class="hero__content">
         <div class="hero__badge" data-animate="fade-up">
           <span class="hero__badge-dot"></span>
-          New Release v0.3.5 &middot; AI-Powered &middot; Cloud + Bare Metal
+          New Release v0.3.14 &middot; AI-Powered &middot; Cloud + Bare Metal
         </div>
         <h1 class="hero__title" data-animate="fade-up" data-delay="100">
           Ship your stack from code to server<br>
@@ -84,21 +84,20 @@
           </a>
         </div>
         <div class="hero__release" data-animate="fade-up" data-delay="350">
-          <div class="hero__release-version">v0.3.5</div>
+          <div class="hero__release-version">v0.3.14</div>
           <p class="hero__release-text">
-            Latest releases bring <strong>config sync without deploying</strong> (<code>stacker sync</code>),
-            <strong>marketplace field policies</strong> with per-install generated secrets,
-            <strong>secret-free baked snapshots</strong>, <strong>volume policies</strong>, and verified SSH access on cloud deploys.
+            Latest releases bring <strong>scheduled database backups and restore</strong> (<code>stacker backup</code>),
+            a <strong>local preview check</strong> before you push, a <strong>JSON Schema</strong> for <code>stacker.yml</code>,
+            <strong>secret masking</strong> on every read surface, and <strong>resumable deploys</strong>.
           </p>
           <div class="hero__release-chips">
-            <span class="hero__release-chip">stacker sync</span>
-            <span class="hero__release-chip">sync --verify</span>
-            <span class="hero__release-chip">Field policies</span>
-            <span class="hero__release-chip">Generated secrets</span>
-            <span class="hero__release-chip">Secret-free bakes</span>
-            <span class="hero__release-chip">Volume policy</span>
-            <span class="hero__release-chip">SSH verification</span>
-            <span class="hero__release-chip">Docker preflight</span>
+            <span class="hero__release-chip">stacker backup</span>
+            <span class="hero__release-chip">preview check</span>
+            <span class="hero__release-chip">config schema</span>
+            <span class="hero__release-chip">validate --preview</span>
+            <span class="hero__release-chip">Secret masking</span>
+            <span class="hero__release-chip">Registry credentials</span>
+            <span class="hero__release-chip">deploy --from</span>
           </div>
         </div>
         <div class="hero__terminal" data-animate="fade-up" data-delay="400">
@@ -221,69 +220,49 @@
     <div class="container">
       <div class="section__header" data-animate="fade-up">
         <span class="section__label">Latest Release</span>
-        <h2 class="section__title">Stacker v0.3.5<br><span class="gradient-text">- config sync, per-install secrets &amp; safer marketplace snapshots.</span></h2>
-        <p class="section__desc">Releases v0.3.3 through v0.3.5 bring <code>stacker sync</code> for pushing configuration without a deploy, field policies that generate fresh secrets for every marketplace install, secret-free baked snapshots with author-declared volume policies, and cloud deploys that stop with an error instead of a warning when SSH access can't be verified.</p>
+        <h2 class="section__title">Stacker v0.3.14<br><span class="gradient-text">- backups, preview checks &amp; secrets that stay secret.</span></h2>
+        <p class="section__desc">Releases v0.3.6 through v0.3.14 bring scheduled database and volume backups with restore, a local check that your stack starts before you open a pull request, a JSON Schema and stricter validation for <code>stacker.yml</code>, masking of secret values on every read surface, per-user registry credentials, and deploys you can resume from the step that failed.</p>
       </div>
       <div class="release__grid">
         <article class="release-card" data-animate="fade-up" data-delay="0">
-          <span class="release-card__eyebrow">Sync</span>
-          <h3 class="release-card__title">stacker sync</h3>
-          <p class="release-card__desc">Push your declarative project and app configuration to Stacker without creating a deployment, contacting a server, or starting containers. Add <code>--verify</code> to confirm Stacker acknowledged it, <code>--json</code> for scripts, and <code>--env</code> / <code>--deployment</code> to target a profile.</p>
+          <span class="release-card__eyebrow">Backups</span>
+          <h3 class="release-card__title">stacker backup</h3>
+          <p class="release-card__desc">Add a storage destination and a job with <code>stacker backup job add --service db</code>: the agent dumps Postgres, MySQL, MongoDB or a volume inside the container on a cron schedule and uploads it with a short-lived per-run token. <code>stacker backup restore --run</code> streams a run back.</p>
         </article>
         <article class="release-card" data-animate="fade-up" data-delay="100">
-          <span class="release-card__eyebrow">Marketplace</span>
-          <h3 class="release-card__title">Field policies &amp; generated secrets</h3>
-          <p class="release-card__desc">Mark each field in <code>config_contract</code> as <code>fixed</code>, <code>editable</code>, or <code>generated</code>. Generated values - <code>hex</code>, <code>alphanumeric</code>, <code>uuid</code>, <code>derived_jwt</code> - are stripped at publish and created fresh on every install, so no two buyers share a secret.</p>
+          <span class="release-card__eyebrow">Preview</span>
+          <h3 class="release-card__title">stacker preview check</h3>
+          <p class="release-card__desc">Build and start the stack locally, find the app's port and probe it the way a hosted preview does. On failure it prints the app's last log lines; the stack is torn down unless <code>--keep</code>.</p>
         </article>
         <article class="release-card" data-animate="fade-up" data-delay="200">
-          <span class="release-card__eyebrow">Bake</span>
-          <h3 class="release-card__title">Secret-free snapshots &amp; volume policy</h3>
-          <p class="release-card__desc">Protected environment values are parameterized and the build box is cleaned of credentials, keys, and logs before a marketplace snapshot is taken. Authors declare which volumes ship inside the image and which each buyer starts fresh.</p>
-        </article>
-        <article class="release-card" data-animate="fade-up" data-delay="300">
-          <span class="release-card__eyebrow">Deploy</span>
-          <h3 class="release-card__title">Verified SSH access</h3>
-          <p class="release-card__desc">Cloud deploys now fail when the SSH key can't be stored or SSH access can't be verified after provisioning, instead of finishing with a warning. A Docker preflight runs before deploy, and the new <code>W003</code> warning flags an ignored <code>deploy.server.ssh_key</code>.</p>
-        </article>
-        <article class="release-card" data-animate="fade-up" data-delay="0">
-          <span class="release-card__eyebrow">Monitoring</span>
-          <h3 class="release-card__title">stacker monitor</h3>
-          <p class="release-card__desc">A built-in container-down alarm. Declare a <code>monitoring.alerts</code> block and get notified - terminal, webhook (ntfy/Slack), or pipe - the moment a container stops and when it recovers. Edge-triggered and cron-friendly with <code>--once</code>.</p>
-        </article>
-        <article class="release-card" data-animate="fade-up" data-delay="100">
-          <span class="release-card__eyebrow">Pipes</span>
-          <h3 class="release-card__title">Declarative pipes (IaC)</h3>
-          <p class="release-card__desc">Declare pipes in <code>stacker.yml</code> and reconcile them: <code>stacker pipe diff</code> previews changes, <code>stacker pipe apply</code> creates them (idempotent), and <code>--prune</code> removes ones no longer declared.</p>
-        </article>
-        <article class="release-card" data-animate="fade-up" data-delay="200">
-          <span class="release-card__eyebrow">Pipes</span>
-          <h3 class="release-card__title">Manual endpoints &amp; retries</h3>
-          <p class="release-card__desc">Create pipes non-interactively with <code>--source-endpoint</code> / <code>--target-endpoint</code> - works for any HTTP API. Attach a retry policy and <code>--on-failure</code> / <code>--on-success</code> handlers.</p>
-        </article>
-        <article class="release-card" data-animate="fade-up" data-delay="300">
-          <span class="release-card__eyebrow">Proxy</span>
-          <h3 class="release-card__title">Reverse-proxy routing</h3>
-          <p class="release-card__desc">Working routing for Traefik (labels), Caddy (Caddyfile), and Nginx Proxy Manager (proxy hosts), all driven by <code>proxy.domains</code> - platform-managed, so no double-deploy or port collisions.</p>
-        </article>
-        <article class="release-card" data-animate="fade-up" data-delay="0">
           <span class="release-card__eyebrow">Config</span>
-          <h3 class="release-card__title">Config promote &amp; inventory</h3>
-          <p class="release-card__desc">Promote config keys across environments, diff inventories, check contracts, and use <code>--remote</code> to enrich targets with Vault-backed secret metadata without fetching values.</p>
-        </article>
-        <article class="release-card" data-animate="fade-up" data-delay="100">
-          <span class="release-card__eyebrow">Secrets</span>
-          <h3 class="release-card__title">Remote service secrets</h3>
-          <p class="release-card__desc">Store Vault-backed secrets for deployable service and app targets from <code>stacker.yml</code> and supported Compose services, with metadata-only reads for safe inspection.</p>
-        </article>
-        <article class="release-card" data-animate="fade-up" data-delay="200">
-          <span class="release-card__eyebrow">Operations</span>
-          <h3 class="release-card__title">Cloud firewall controls</h3>
-          <p class="release-card__desc">Open, remove, and list provider firewall rules without SSH, while guest OS firewall operations remain available through the agent for fine-grained control.</p>
+          <h3 class="release-card__title">JSON Schema &amp; validate --preview</h3>
+          <p class="release-card__desc"><code>stacker config schema</code> gives your editor completion and catches misspelled keys. <code>stacker config validate --preview</code> warns about configs that only build on your machine: external networks, unset <code>${VAR}</code>, bind mounts from outside the project.</p>
         </article>
         <article class="release-card" data-animate="fade-up" data-delay="300">
-          <span class="release-card__eyebrow">MCP</span>
-          <h3 class="release-card__title">Remote secret tools</h3>
-          <p class="release-card__desc">AI clients can list remote secret targets and manage service secret metadata through the MCP server while plaintext values stay safely in Vault.</p>
+          <span class="release-card__eyebrow">Security</span>
+          <h3 class="release-card__title">Secrets stay masked</h3>
+          <p class="release-card__desc">Stored app secrets are masked in the agent snapshot, command reads, logs and MCP tools - by key name and by value shape, so a password inside a <code>DATABASE_URL</code> or a token pasted under any name is hidden too. Command secrets are removed once a command finishes.</p>
+        </article>
+        <article class="release-card" data-animate="fade-up" data-delay="0">
+          <span class="release-card__eyebrow">Registry</span>
+          <h3 class="release-card__title">Registry credentials</h3>
+          <p class="release-card__desc">Save one private registry credential, kept in Vault and checked against the registry when you save it. App deploys use it to pull your private images.</p>
+        </article>
+        <article class="release-card" data-animate="fade-up" data-delay="100">
+          <span class="release-card__eyebrow">Deploy</span>
+          <h3 class="release-card__title">Resumable deploys</h3>
+          <p class="release-card__desc"><code>stacker deploy --only &lt;step&gt;</code> runs one pipeline step, <code>--from &lt;step&gt;</code> continues from it. A failed deploy prints its own resume command.</p>
+        </article>
+        <article class="release-card" data-animate="fade-up" data-delay="200">
+          <span class="release-card__eyebrow">Inventory</span>
+          <h3 class="release-card__title">stacker apps &amp; services</h3>
+          <p class="release-card__desc">See what is in your deployment: <code>stacker apps</code> lists its apps, <code>stacker services</code> its containers with state. <code>stacker agent add</code>, <code>update</code> and <code>deploy</code> refuse the wrong app name instead of guessing.</p>
+        </article>
+        <article class="release-card" data-animate="fade-up" data-delay="300">
+          <span class="release-card__eyebrow">Config</span>
+          <h3 class="release-card__title">Comments survive edits</h3>
+          <p class="release-card__desc">Commands that edit <code>stacker.yml</code> - <code>deployment use</code>, <code>config setup server</code>, <code>config unlock</code> - change only their own lines and keep your comments.</p>
         </article>
       </div>
     </div>
