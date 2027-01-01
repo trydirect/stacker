@@ -113,8 +113,9 @@ pub struct BackupSpec {
     pub source: DumpSource,
     /// Container name for database sources; volume name for `Volume`.
     pub target: String,
-    /// Database name (postgres/mysql); empty uses the engine default from the
-    /// container environment.
+    /// Database name (postgres/mysql/mongo; ignored for `Volume`); empty uses
+    /// the engine default: postgres `$POSTGRES_DB`, mysql and mongo every
+    /// database.
     pub database: String,
 }
 
@@ -135,6 +136,13 @@ pub struct RestorePlan {
 fn validate_spec(spec: &BackupSpec) -> Result<(), String> {
     if spec.target.trim().is_empty() {
         return Err("backup target must not be empty".to_string());
+    }
+    // The target is a positional argv element of `docker exec` / `docker run
+    // -v`; one starting with `-` would be read as a docker flag
+    // (`--privileged`, `-u root`, ...). Container and volume names never start
+    // with `-`.
+    if spec.target.starts_with('-') {
+        return Err("backup target must not start with '-'".to_string());
     }
     Ok(())
 }
@@ -552,6 +560,27 @@ mod tests {
                 r#"pg_restore -U "${POSTGRES_USER:-postgres}" --clean --if-exists -d "${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#,
             ]
         );
+    }
+
+    #[test]
+    fn test_target_starting_with_a_dash_is_rejected() {
+        let download = || DownloadTarget {
+            url: "https://backup.example/f".to_string(),
+            auth: Auth::None,
+            headers: Vec::new(),
+        };
+        for source in [
+            DumpSource::Postgres,
+            DumpSource::Mysql,
+            DumpSource::Mongo,
+            DumpSource::Volume,
+        ] {
+            for target in ["--privileged", "-u"] {
+                assert!(build_dump_plan(&spec(source, target, ""), raw_upload()).is_err());
+                assert!(build_restore_plan(&spec(source, target, ""), download()).is_err());
+            }
+            assert!(build_dump_plan(&spec(source, "shop-db-1", ""), raw_upload()).is_ok());
+        }
     }
 
     #[test]
