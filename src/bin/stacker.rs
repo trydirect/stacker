@@ -686,6 +686,30 @@ enum BackupCommands {
         #[command(subcommand)]
         command: BackupJobCommands,
     },
+    /// Whole-stack backup: databases, volumes, project files, local images
+    Stack {
+        #[command(subcommand)]
+        command: BackupStackCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupStackCommands {
+    /// Show what a stack backup would contain and what it leaves out (reads only)
+    Plan {
+        /// Deployment hash [default: the current deployment lock]
+        #[arg(long)]
+        deployment: Option<String>,
+        /// An image to save, one that exists only on the server (repeatable)
+        #[arg(long = "image")]
+        images: Vec<String>,
+        /// An item id to leave out, e.g. volume:project_cache (repeatable)
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Print the plan as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2692,6 +2716,23 @@ fn get_command(
                     BackupJobCommands::Delete { id } => Box::new(BackupCommand::job_delete(id)),
                 }
             }
+            BackupCommands::Stack { command } => match command {
+                BackupStackCommands::Plan {
+                    deployment,
+                    images,
+                    exclude,
+                    json,
+                } => Box::new(
+                    stacker::console::commands::cli::backup::BackupCommand::stack_plan(
+                        stacker::console::commands::cli::backup::StackPlanArgs {
+                            deployment,
+                            images,
+                            exclude,
+                            json,
+                        },
+                    ),
+                ),
+            },
         },
         StackerCommands::Deployment { command } => match command {
             DeploymentCommands::State {

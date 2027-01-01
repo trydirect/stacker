@@ -19,6 +19,8 @@
 use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
 
+pub mod stack;
+
 /// Where the dump comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -167,6 +169,7 @@ fn validate_spec(spec: &BackupSpec) -> Result<(), String> {
     }
     match spec.source {
         DumpSource::ProjectFiles => validate_host_dir(&spec.target),
+        DumpSource::Volume => validate_volume_name(&spec.target),
         DumpSource::Image => validate_image_ref(&spec.target),
         _ => Ok(()),
     }
@@ -205,16 +208,39 @@ fn validate_image_ref(reference: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A `Volume` target: a docker volume name (`[A-Za-z0-9][A-Za-z0-9_.-]*`).
+/// It is the source of a `-v <name>:/data` spec, so a `:` or `/` would turn
+/// it into another mount.
+fn validate_volume_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    if !first_ok || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+        return Err("volume target must be a docker volume name".to_string());
+    }
+    Ok(())
+}
+
+/// A volume dump refuses an empty volume: `docker run -v <name>:/data` creates
+/// a volume that does not exist, so a wrong name would otherwise "succeed"
+/// with an empty archive.
+const VOLUME_DUMP_SCRIPT: &str = concat!(
+    r#"[ -n "$(ls -A /data)" ] || "#,
+    r#"{ echo "backup: the volume is empty or does not exist" >&2; exit 3; }; "#,
+    r#"exec tar -C /data -cf - ."#
+);
+
 /// `.env` files stay out of a project files archive: runtime env is rendered
 /// from Vault on deploy, and a backup must not copy secrets off the server.
 const PROJECT_FILES_EXCLUDES: [&str; 2] = [".env", ".env.*"];
 
+/// `--mount type=bind` fails on a directory that does not exist, where `-v`
+/// would create it (empty, owned by root) and back up nothing.
 fn project_files_dump_argv(dir: &str) -> Vec<String> {
-    let mut argv: Vec<String> = ["docker", "run", "--rm", "-v"]
+    let mut argv: Vec<String> = ["docker", "run", "--rm", "--mount"]
         .iter()
         .map(|s| s.to_string())
         .collect();
-    argv.push(format!("{dir}:/data:ro"));
+    argv.push(format!("type=bind,src={dir},dst=/data,readonly"));
     argv.extend(
         ["alpine", "tar", "-C", "/data"]
             .iter()
@@ -228,11 +254,11 @@ fn project_files_dump_argv(dir: &str) -> Vec<String> {
 }
 
 fn project_files_restore_argv(dir: &str) -> Vec<String> {
-    let mut argv: Vec<String> = ["docker", "run", "--rm", "-i", "-v"]
+    let mut argv: Vec<String> = ["docker", "run", "--rm", "-i", "--mount"]
         .iter()
         .map(|s| s.to_string())
         .collect();
-    argv.push(format!("{dir}:/data"));
+    argv.push(format!("type=bind,src={dir},dst=/data"));
     argv.extend(
         ["alpine", "tar", "-C", "/data", "-xf", "-"]
             .iter()
@@ -353,12 +379,9 @@ fn dump_argv(spec: &BackupSpec) -> Result<Vec<String>, String> {
             "-v".to_string(),
             format!("{}:/data:ro", spec.target),
             "alpine".to_string(),
-            "tar".to_string(),
-            "-C".to_string(),
-            "/data".to_string(),
-            "-cf".to_string(),
-            "-".to_string(),
-            ".".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            VOLUME_DUMP_SCRIPT.to_string(),
         ],
         DumpSource::ProjectFiles => project_files_dump_argv(&spec.target),
         DumpSource::Image => vec![
@@ -666,6 +689,23 @@ mod tests {
     }
 
     #[test]
+    fn test_volume_target_must_be_a_volume_name_and_empty_fails() {
+        for bad in ["a:b", "a/b", "_x", ".x", "a b"] {
+            assert!(
+                build_dump_plan(&spec(DumpSource::Volume, bad, ""), raw_upload()).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        let plan = build_dump_plan(
+            &spec(DumpSource::Volume, "project_data.v1", ""),
+            raw_upload(),
+        )
+        .unwrap();
+        assert_eq!(plan.argv.last().unwrap(), VOLUME_DUMP_SCRIPT);
+        assert!(VOLUME_DUMP_SCRIPT.contains("exit 3"));
+    }
+
+    #[test]
     fn test_new_sources_parse_by_their_job_names() {
         assert_eq!(
             DumpSource::parse("project_files").unwrap(),
@@ -687,7 +727,7 @@ mod tests {
         .unwrap();
         assert!(plan
             .argv
-            .contains(&"/home/trydirect/project:/data:ro".to_string()));
+            .contains(&"type=bind,src=/home/trydirect/project,dst=/data,readonly".to_string()));
         assert!(plan.argv.contains(&"--exclude=.env".to_string()));
         assert!(plan.argv.contains(&"--exclude=.env.*".to_string()));
         let restore = build_restore_plan(
@@ -701,7 +741,7 @@ mod tests {
         .unwrap();
         assert!(restore
             .argv
-            .contains(&"/home/trydirect/project:/data".to_string()));
+            .contains(&"type=bind,src=/home/trydirect/project,dst=/data".to_string()));
     }
 
     #[test]
