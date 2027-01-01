@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Cloud firewall: `deploy.cloud.public_ports` is now the complete list of
+  ports opened at the provider edge. Host-published service ports (an
+  ollama `11434:11434`, an n8n `5678:5678`) were opened on top of it.
+  Stacks without `public_ports` (web UI) still open their app ports.
+
 ## [0.3.14] — 2026-12-30
 
 Upgrade notes:

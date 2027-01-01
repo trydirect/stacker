@@ -724,6 +724,8 @@ Cloud infrastructure provisioning settings. Stacker uses Terraform/Ansible under
 
 A list of host ports (or `port/protocol` pairs) that Stacker opens in the cloud-provider firewall immediately after the server is provisioned. Without this, the firewall only allows SSH (port 22). Use `stacker cloud firewall add` to open ports post-deploy without re-deploying.
 
+When `public_ports` is set, it is the complete list: a service's `ports:` mapping (for example `11434:11434` for a model server) is published on the host but **not** opened at the provider edge. Without `public_ports` (stacks built in the web UI), Stacker opens every host-published app port, except ports bound to `127.0.0.1`.
+
 ```yaml
 deploy:
   target: cloud
