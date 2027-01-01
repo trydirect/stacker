@@ -18,6 +18,10 @@ All notable changes to this project will be documented in this file.
   storing an empty archive (docker creates a missing volume on `-v`); volume
   targets must be docker volume names. `project_files` uses `--mount
   type=bind`, so a missing directory fails instead of being created.
+- Cloud firewall: `deploy.cloud.public_ports` is now the complete list of
+  ports opened at the provider edge. Host-published service ports (an
+  ollama `11434:11434`, an n8n `5678:5678`) were opened on top of it.
+  Stacks without `public_ports` (web UI) still open their app ports.
 - Backups, mongo: dump and restore authenticate as the image's root user;
   on an official `mongo` image with `MONGO_INITDB_ROOT_USERNAME` every dump
   failed with `listDatabases requires authentication`.

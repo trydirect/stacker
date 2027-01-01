@@ -802,6 +802,45 @@ fn custom_field(value: &serde_json::Value, field: &str) -> Option<serde_json::Va
 /// bound to localhost) and must never be exposed at the provider edge.
 ///
 /// Returned specs are canonical `"port/protocol"` strings, de-duplicated.
+/// The ports the cloud firewall opens, as canonical de-duplicated
+/// `"port/protocol"` strings (`None` when there are none). Two sources:
+///   1. explicit `public_ports` from the client — the CLI sends
+///      `deploy.cloud.public_ports` from stacker.yml;
+///   2. host-published `shared_ports` of the stack's apps (Stack Builder).
+///
+/// A non-empty explicit list is the whole answer: the user named the public
+/// ports, so a service's `ports:` mapping (an ollama `11434:11434`, an n8n
+/// `5678:5678`) does not open the provider edge on top of it. Without an
+/// explicit list (the web UI), the derived ports are used. An invalid
+/// explicit entry is an error; derived ones come from validated Port forms.
+fn firewall_public_ports(
+    explicit: Option<&[String]>,
+    metadata: &serde_json::Value,
+) -> Result<Option<Vec<String>>, String> {
+    let mut normalized: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let explicit = explicit.unwrap_or_default();
+
+    if explicit.is_empty() {
+        for port in derive_public_ports_from_metadata(metadata) {
+            if let Ok(canonical) = crate::forms::firewall::normalize_public_port(&port) {
+                if seen.insert(canonical.clone()) {
+                    normalized.push(canonical);
+                }
+            }
+        }
+    } else {
+        for port in explicit {
+            let canonical = crate::forms::firewall::normalize_public_port(port)?;
+            if seen.insert(canonical.clone()) {
+                normalized.push(canonical);
+            }
+        }
+    }
+
+    Ok((!normalized.is_empty()).then_some(normalized))
+}
+
 fn derive_public_ports_from_metadata(metadata: &serde_json::Value) -> Vec<String> {
     const APP_GROUPS: [&str; 3] = ["web", "service", "feature"];
 
@@ -1545,46 +1584,14 @@ async fn execute_deployment(
         .map_err(|error| JsonResponse::<models::Project>::build().internal_server_error(error))?;
 
     let mut json_request = dc.project.metadata.clone();
-    // Firewall public ports come from two sources that must be merged:
-    //   1. explicit `public_ports` sent by the client — the CLI populates these
-    //      from `deploy.cloud.public_ports` in stacker.yml; and
-    //   2. ports configured per-app in the web UI (Stack Builder), stored as
-    //      host-published `shared_ports` on the stack's apps.
-    // Both are normalized to canonical "port/protocol" form and de-duplicated so
-    // downstream consumers (deployment metadata, MQ auto-firewall, Install
-    // Service) never see a bare port number that could be silently dropped.
-    // Invalid explicit entries are rejected up front with a 400 rather than
-    // swallowed; derived entries come from already-validated Port forms.
-    let normalized_public_ports: Option<Vec<String>> = {
-        let mut normalized: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-
-        if let Some(explicit) = form.public_ports.as_ref() {
-            for port in explicit {
-                let canonical =
-                    crate::forms::firewall::normalize_public_port(port).map_err(|err| {
-                        JsonResponse::<models::Project>::build()
-                            .bad_request(format!("Invalid public_ports: {err}"))
-                    })?;
-                if seen.insert(canonical.clone()) {
-                    normalized.push(canonical);
-                }
-            }
-        }
-
-        for port in derive_public_ports_from_metadata(&dc.project.metadata) {
-            // Normalize again so both sources share identical canonical
-            // formatting; derived specs are already valid so failures are skipped
-            // rather than turned into a 400.
-            if let Ok(canonical) = crate::forms::firewall::normalize_public_port(&port) {
-                if seen.insert(canonical.clone()) {
-                    normalized.push(canonical);
-                }
-            }
-        }
-
-        (!normalized.is_empty()).then_some(normalized)
-    };
+    // Firewall public ports: the explicit list wins (see `firewall_public_ports`).
+    let normalized_public_ports = firewall_public_ports(
+        form.public_ports.as_deref(),
+        &dc.project.metadata,
+    )
+    .map_err(|err| {
+        JsonResponse::<models::Project>::build().bad_request(format!("Invalid public_ports: {err}"))
+    })?;
 
     if let Some(ref public_ports) = normalized_public_ports {
         if let Some(obj) = json_request.as_object_mut() {
@@ -2520,8 +2527,8 @@ mod tests {
         apply_deploy_bundle, build_runtime_artifact_bundle, compose_content_from_config_files,
         default_status_panel_npm_credentials, derive_public_ports_from_metadata,
         dispatch_project_with_env_file, embedded_marketplace_compose, ensure_trailing_newline,
-        env_file_for_dispatch, find_matching_hetzner_server, hetzner_server_ip,
-        preserve_marketplace_runtime_artifacts, resolve_provided_ssh_keypair,
+        env_file_for_dispatch, find_matching_hetzner_server, firewall_public_ports,
+        hetzner_server_ip, preserve_marketplace_runtime_artifacts, resolve_provided_ssh_keypair,
         should_seed_default_status_panel_npm_credentials, sync_runtime_artifact_bundle,
         validate_min_cpu_requirement, validate_min_disk_requirement, validate_min_ram_requirement,
         HetznerIpv4, HetznerPublicNet, HetznerServer,
@@ -3333,6 +3340,51 @@ mod tests {
             resolved.1.ends_with('\n'),
             "resolved private key must end with a trailing newline"
         );
+    }
+
+    // ---- firewall_public_ports ---------------------------------------------
+
+    fn metadata_with_service_ports() -> serde_json::Value {
+        json!({
+            "custom": {
+                "web": [{ "shared_ports": [{"host_port": "8080", "container_port": "8080"}] }],
+                "service": [
+                    { "shared_ports": [{"host_port": "11434", "container_port": "11434"}] },
+                    { "shared_ports": [{"host_port": "5678", "container_port": "5678"}] }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn explicit_public_ports_are_the_only_firewall_ports() {
+        let explicit = vec!["80".to_string(), "443".to_string(), "8080".to_string()];
+        let ports = firewall_public_ports(Some(&explicit), &metadata_with_service_ports())
+            .unwrap()
+            .unwrap();
+        assert_eq!(ports, vec!["80/tcp", "443/tcp", "8080/tcp"]);
+    }
+
+    #[test]
+    fn without_explicit_public_ports_the_app_ports_open() {
+        for explicit in [None, Some(&[][..])] {
+            let ports = firewall_public_ports(explicit, &metadata_with_service_ports())
+                .unwrap()
+                .unwrap();
+            assert_eq!(ports, vec!["8080/tcp", "11434/tcp", "5678/tcp"]);
+        }
+    }
+
+    #[test]
+    fn explicit_public_ports_are_deduplicated_and_validated() {
+        let explicit = vec!["80".to_string(), "80/tcp".to_string()];
+        assert_eq!(
+            firewall_public_ports(Some(&explicit), &json!({})).unwrap(),
+            Some(vec!["80/tcp".to_string()])
+        );
+        let bad = vec!["not-a-port".to_string()];
+        assert!(firewall_public_ports(Some(&bad), &json!({})).is_err());
+        assert_eq!(firewall_public_ports(None, &json!({})).unwrap(), None);
     }
 
     // ---- derive_public_ports_from_metadata --------------------------------
