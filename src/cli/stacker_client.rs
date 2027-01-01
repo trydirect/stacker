@@ -782,6 +782,52 @@ impl StackerClient {
             .await
     }
 
+    pub async fn create_backup_stack(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(reqwest::Method::POST, "/stacks", Some(body))
+            .await
+    }
+
+    pub async fn list_backup_stacks(&self) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(reqwest::Method::GET, "/stacks", None)
+            .await
+    }
+
+    pub async fn delete_backup_stack(&self, stack_id: i32) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::DELETE,
+            &format!("/stacks/{}", stack_id),
+            None,
+        )
+        .await
+    }
+
+    pub async fn trigger_backup_stack_run(
+        &self,
+        stack_id: i32,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::POST,
+            &format!("/stacks/{}/run", stack_id),
+            Some(&serde_json::json!({})),
+        )
+        .await
+    }
+
+    pub async fn list_backup_stack_runs(
+        &self,
+        stack_id: i32,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::GET,
+            &format!("/stacks/{}/runs", stack_id),
+            None,
+        )
+        .await
+    }
+
     pub async fn trigger_backup_restore(&self, run_id: i32) -> Result<reqwest::Response, CliError> {
         self.send_backups_request(
             reqwest::Method::POST,

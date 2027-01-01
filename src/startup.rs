@@ -292,7 +292,13 @@ pub async fn run(
                     .service(crate::routes::backup::delete_job)
                     .service(crate::routes::backup::list_runs)
                     .service(crate::routes::backup::trigger_run)
-                    .service(crate::routes::backup::trigger_restore),
+                    .service(crate::routes::backup::trigger_restore)
+                    .service(crate::routes::backup::stack::create_stack)
+                    .service(crate::routes::backup::stack::list_stacks)
+                    .service(crate::routes::backup::stack::get_stack)
+                    .service(crate::routes::backup::stack::delete_stack)
+                    .service(crate::routes::backup::stack::list_stack_runs)
+                    .service(crate::routes::backup::stack::trigger_stack_run),
             )
             .service(
                 web::scope("/api/v1/sandboxes")

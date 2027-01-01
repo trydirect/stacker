@@ -59,6 +59,35 @@ fn default_retention_weekly() -> i32 {
     4
 }
 
+// ── Stacks ──────────────────────────────────────────────────────────────
+
+/// One item of a stack's layout (`backup_core::stack::StackItem`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StackItemRequest {
+    /// Layout id: `db:<service>`, `volume:<name>`, `files`, `image:<ref>`.
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    pub database: Option<String>,
+    pub service: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateStackRequest {
+    #[serde(rename = "projectId")]
+    pub project_id: i32,
+    #[serde(rename = "destinationId")]
+    pub destination_id: i32,
+    pub name: String,
+    pub items: Vec<StackItemRequest>,
+    #[serde(default = "default_schedule")]
+    pub schedule: String,
+    #[serde(rename = "retentionDaily", default = "default_retention_daily")]
+    pub retention_daily: i32,
+    #[serde(rename = "retentionWeekly", default = "default_retention_weekly")]
+    pub retention_weekly: i32,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateJobRequest {
     pub name: Option<String>,

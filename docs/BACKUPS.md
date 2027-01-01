@@ -147,8 +147,37 @@ labels). It reads only. Rules (`backup_core::stack::plan_stack`):
   again on deploy;
 - `--exclude <id>` leaves an item out.
 
-Running and restoring a stack backup (manifest, one run per item) is the
-next step.
+### Running a stack backup
+
+```bash
+# Create it from the plan above (same --image / --exclude); the layout is
+# fixed at this point, one item job per item.
+stacker backup stack add --destination storage [--name nightly] [--image shop/api:local] \
+  [--exclude volume:shop_cache] [--schedule "0 3 * * *"] [--retention-daily 7] [--retention-weekly 4]
+stacker backup stack list
+stacker backup stack run --id <stack id>      # now; the schedule runs it too
+stacker backup stack runs --id <stack id>     # status, manifest, item runs
+stacker backup stack delete --id <stack id>   # archives stay in storage
+```
+
+- A stack is a set of ordinary backup jobs (`backup_job.stack_id`), one per
+  item. Item jobs are disabled: only the stack schedules them, and `job
+  update` / `job delete` on one is refused (change or delete the stack).
+- A stack run queues one backup run per item, each with its own short-lived
+  storage token, and records a manifest: `{format, stack, projectId,
+  deploymentHash, items: [{id, source, target, database, jobId, runId}]}`.
+  Archive ids, sizes and checksums are on the item runs.
+- Status of a stack run, from its item runs: `running` while any is pending
+  or running; `completed` when none failed; `partial` when some failed and
+  some were stored; `failed` when none was stored.
+- An empty or missing volume is `empty`, a warning and not a failure (the
+  dump's message "the volume is empty or does not exist"); it does not make a
+  stack run partial. The same holds for a single volume job.
+- Retention (`--retention-daily/--retention-weekly`) counts whole stack runs
+  that are `completed` or `partial`; a pruned stack run takes all its item
+  archives with it.
+
+Restoring a stack run (stop, restore by manifest, start) is the next step.
 
 ## Project rules
 
