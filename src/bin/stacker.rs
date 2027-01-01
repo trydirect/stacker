@@ -717,16 +717,17 @@ enum BackupJobCommands {
         /// Destination id or name (see `stacker backup destinations`)
         #[arg(long)]
         destination: String,
-        /// What to dump: postgres, mysql, mongo or volume
+        /// What to dump: postgres, mysql, mongo, volume, project_files or image
         #[arg(long)]
         source: String,
         /// Compose service to back up; its container is resolved via the agent
         #[arg(long, conflicts_with = "target")]
         service: Option<String>,
-        /// Container name (database sources) or volume name (volume), as is
+        /// Container name (databases), volume name (volume), absolute host directory
+        /// (project_files, .env files left out) or image reference (image), as is
         #[arg(long)]
         target: Option<String>,
-        /// Postgres database [default: $POSTGRES_DB]; mysql and mongo always dump all databases
+        /// The one database to dump [default: postgres $POSTGRES_DB; mysql and mongo all databases]
         #[arg(long)]
         database: Option<String>,
         /// Job name [default: the service or target]

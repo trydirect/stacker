@@ -48,11 +48,12 @@ pub enum BackupAction {
 pub struct JobAddArgs {
     /// Destination id or name.
     pub destination: String,
-    /// `postgres` | `mysql` | `mongo` | `volume`.
+    /// `postgres` | `mysql` | `mongo` | `volume` | `project_files` | `image`.
     pub source: String,
     /// Compose service whose container to back up (resolved via the agent).
     pub service: Option<String>,
-    /// Container name (database sources) or volume name (`volume`), as is.
+    /// Container name (databases), volume name, absolute host directory
+    /// (`project_files`) or image reference (`image`), as is.
     pub target: Option<String>,
     pub database: Option<String>,
     pub name: Option<String>,
@@ -184,11 +185,20 @@ impl BackupCommand {
             }
             (None, Some(target)) => target.clone(),
             (Some(service), None) => {
-                if source == backup_core::DumpSource::Volume {
-                    return Err(CliError::ConfigValidation(
-                        "A volume backup names the volume: use --target <volume name>"
-                            .to_string(),
-                    ));
+                let needs_target = match source {
+                    backup_core::DumpSource::Volume => Some("the volume: --target <volume name>"),
+                    backup_core::DumpSource::ProjectFiles => {
+                        Some("the host directory: --target <absolute directory>")
+                    }
+                    backup_core::DumpSource::Image => Some("the image: --target <image reference>"),
+                    _ => None,
+                };
+                if let Some(what) = needs_target {
+                    return Err(CliError::ConfigValidation(format!(
+                        "A {} backup names {}",
+                        args.source.trim(),
+                        what
+                    )));
                 }
                 resolve_service_container(service, &args.deployment)?
             }
@@ -337,7 +347,8 @@ async fn create_job(
 fn parse_source(source: &str) -> Result<backup_core::DumpSource, CliError> {
     backup_core::DumpSource::parse(source.trim()).map_err(|_| {
         CliError::ConfigValidation(
-            "--source must be one of: postgres, mysql, mongo, volume".to_string(),
+            "--source must be one of: postgres, mysql, mongo, volume, project_files, image"
+                .to_string(),
         )
     })
 }

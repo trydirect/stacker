@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Backups: two more sources. `project_files` archives a host directory (the
+  stack's project directory) without `.env` / `.env.*` files; `image` saves a
+  local docker image (`docker save` / `docker load`). First step of the
+  whole-stack backup.
+
 ### Fixed
 - Cloud firewall: `deploy.cloud.public_ports` is now the complete list of
   ports opened at the provider edge. Host-published service ports (an
