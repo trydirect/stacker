@@ -251,6 +251,16 @@ pub fn restore_command_params(run_id: i32, plan: &RestorePlan) -> Value {
     })
 }
 
+/// The run a `backup` dump command fills, `None` for a restore or a command
+/// without a `run_id`. A restore leaves its run's status as it is.
+pub fn dump_run_id(parameters: Option<&Value>) -> Option<i32> {
+    let params = parameters?;
+    if params.get("action").and_then(|v| v.as_str()) != Some("dump") {
+        return None;
+    }
+    i32::try_from(params.get("run_id")?.as_i64()?).ok()
+}
+
 /// What an agent's report of a `backup` command means for its `backup_run`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackupReport {
@@ -534,6 +544,31 @@ mod tests {
     #[test]
     fn test_unknown_source_is_rejected() {
         assert!(spec_for(&job("oracle", "x", None)).is_err());
+    }
+
+    #[test]
+    fn test_dump_run_id_only_for_dumps() {
+        let plan = build_dump_plan(
+            &BackupSpec {
+                source: DumpSource::Postgres,
+                target: "db".to_string(),
+                database: String::new(),
+            },
+            UploadTarget {
+                url: "https://backup.example/upload".to_string(),
+                body: UploadBody::Raw,
+                auth: Auth::None,
+                headers: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(dump_run_id(Some(&dump_command_params(42, &plan))), Some(42));
+        assert_eq!(
+            dump_run_id(Some(&json!({"action": "restore", "run_id": 42}))),
+            None
+        );
+        assert_eq!(dump_run_id(Some(&json!({"action": "dump"}))), None);
+        assert_eq!(dump_run_id(None), None);
     }
 
     #[test]

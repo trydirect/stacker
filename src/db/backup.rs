@@ -122,6 +122,15 @@ pub async fn list_jobs_by_project(
 }
 
 /// Enabled jobs whose schedule is due (driven by the scheduler in WS-1 1.4).
+/// Every job of one user, enabled or not (the job list without a project).
+pub async fn list_jobs_by_user(pool: &PgPool, user_id: &str) -> Result<Vec<BackupJob>, String> {
+    sqlx::query_as::<_, BackupJob>(r#"SELECT * FROM backup_job WHERE user_id = $1 ORDER BY id ASC"#)
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("Failed to list backup jobs: {}", e))
+}
+
 pub async fn list_enabled_jobs(pool: &PgPool) -> Result<Vec<BackupJob>, String> {
     sqlx::query_as::<_, BackupJob>(r#"SELECT * FROM backup_job WHERE enabled ORDER BY id ASC"#)
         .fetch_all(pool)
