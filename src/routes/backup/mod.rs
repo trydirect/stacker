@@ -16,13 +16,16 @@ use std::sync::Arc;
 
 /// Validate a job's source + schedule before touching the database.
 fn validate_job(source: &str, target: &str, schedule: &str) -> Result<(), actix_web::Error> {
-    if backup_core::DumpSource::parse(source).is_err() {
+    let Ok(parsed) = backup_core::DumpSource::parse(source) else {
         return Err(JsonResponse::bad_request(
-            "source must be one of: postgres, mysql, mongo, volume",
+            "source must be one of: postgres, mysql, mongo, volume, project_files, image",
         ));
-    }
+    };
     if target.trim().is_empty() {
         return Err(JsonResponse::bad_request("target must not be empty"));
+    }
+    if let Err(reason) = backup_core::validate_target(parsed, target) {
+        return Err(JsonResponse::bad_request(reason));
     }
     if schedule.trim().is_empty() {
         return Err(JsonResponse::bad_request("schedule must not be empty"));

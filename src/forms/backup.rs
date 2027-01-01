@@ -33,9 +33,10 @@ pub struct CreateJobRequest {
     #[serde(rename = "destinationId")]
     pub destination_id: i32,
     pub name: String,
-    /// `postgres` | `mysql` | `mongo` | `volume`.
+    /// `postgres` | `mysql` | `mongo` | `volume` | `project_files` | `image`.
     pub source: String,
-    /// Container name for database sources; volume name for `volume`.
+    /// Container name for database sources; volume name for `volume`; absolute
+    /// host directory for `project_files`; image reference for `image`.
     pub target: String,
     /// Database name; omitted uses the engine default.
     pub database: Option<String>,

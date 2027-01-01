@@ -27,6 +27,13 @@ pub enum DumpSource {
     Mysql,
     Mongo,
     Volume,
+    /// Files of a directory on the host (the stack's project directory),
+    /// without `.env` files: secrets come back from Vault on deploy.
+    #[serde(rename = "project_files")]
+    ProjectFiles,
+    /// A local docker image (`docker save` / `docker load`), for images that
+    /// exist only on the server.
+    Image,
 }
 
 impl DumpSource {
@@ -36,6 +43,8 @@ impl DumpSource {
             "mysql" => Ok(Self::Mysql),
             "mongo" => Ok(Self::Mongo),
             "volume" => Ok(Self::Volume),
+            "project_files" => Ok(Self::ProjectFiles),
+            "image" => Ok(Self::Image),
             other => Err(format!("unsupported backup source: {}", other)),
         }
     }
@@ -111,7 +120,9 @@ pub struct DownloadTarget {
 #[derive(Debug, Clone)]
 pub struct BackupSpec {
     pub source: DumpSource,
-    /// Container name for database sources; volume name for `Volume`.
+    /// Container name for database sources; volume name for `Volume`;
+    /// absolute host directory for `ProjectFiles`; image reference for
+    /// `Image`.
     pub target: String,
     /// Database name (postgres/mysql/mongo; ignored for `Volume`); empty uses
     /// the engine default: postgres `$POSTGRES_DB`, mysql and mongo every
@@ -133,6 +144,16 @@ pub struct RestorePlan {
     pub download: DownloadTarget,
 }
 
+/// Check a job's target for its source before the job is stored, with the
+/// same rules the plans apply at run time.
+pub fn validate_target(source: DumpSource, target: &str) -> Result<(), String> {
+    validate_spec(&BackupSpec {
+        source,
+        target: target.to_string(),
+        database: String::new(),
+    })
+}
+
 fn validate_spec(spec: &BackupSpec) -> Result<(), String> {
     if spec.target.trim().is_empty() {
         return Err("backup target must not be empty".to_string());
@@ -144,7 +165,80 @@ fn validate_spec(spec: &BackupSpec) -> Result<(), String> {
     if spec.target.starts_with('-') {
         return Err("backup target must not start with '-'".to_string());
     }
+    match spec.source {
+        DumpSource::ProjectFiles => validate_host_dir(&spec.target),
+        DumpSource::Image => validate_image_ref(&spec.target),
+        _ => Ok(()),
+    }
+}
+
+/// A `ProjectFiles` target: an absolute, plain host directory. It is bind
+/// mounted into a helper container, so `..`, `.` components, the root
+/// directory and a `:` (which would split the `-v` spec) are refused.
+fn validate_host_dir(dir: &str) -> Result<(), String> {
+    if !dir.starts_with('/') {
+        return Err("project files target must be an absolute directory".to_string());
+    }
+    if dir.contains(':') || dir.contains(',') || dir.chars().any(char::is_control) {
+        return Err(
+            "project files target must not contain ':', ',' or control characters".to_string(),
+        );
+    }
+    let parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("project files target must not be the root directory".to_string());
+    }
+    if parts.iter().any(|p| *p == "." || *p == "..") {
+        return Err("project files target must not contain '.' or '..'".to_string());
+    }
     Ok(())
+}
+
+/// An `Image` target: a docker image reference (`name[:tag][@digest]`).
+fn validate_image_ref(reference: &str) -> Result<(), String> {
+    let ok = reference
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@'));
+    if !ok {
+        return Err("image target must be a docker image reference".to_string());
+    }
+    Ok(())
+}
+
+/// `.env` files stay out of a project files archive: runtime env is rendered
+/// from Vault on deploy, and a backup must not copy secrets off the server.
+const PROJECT_FILES_EXCLUDES: [&str; 2] = [".env", ".env.*"];
+
+fn project_files_dump_argv(dir: &str) -> Vec<String> {
+    let mut argv: Vec<String> = ["docker", "run", "--rm", "-v"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    argv.push(format!("{dir}:/data:ro"));
+    argv.extend(
+        ["alpine", "tar", "-C", "/data"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    for pattern in PROJECT_FILES_EXCLUDES {
+        argv.push(format!("--exclude={pattern}"));
+    }
+    argv.extend(["-cf", "-", "."].iter().map(|s| s.to_string()));
+    argv
+}
+
+fn project_files_restore_argv(dir: &str) -> Vec<String> {
+    let mut argv: Vec<String> = ["docker", "run", "--rm", "-i", "-v"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    argv.push(format!("{dir}:/data"));
+    argv.extend(
+        ["alpine", "tar", "-C", "/data", "-xf", "-"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    argv
 }
 
 fn validate_headers(headers: &[(String, String)]) -> Result<(), String> {
@@ -266,6 +360,12 @@ fn dump_argv(spec: &BackupSpec) -> Result<Vec<String>, String> {
             "-".to_string(),
             ".".to_string(),
         ],
+        DumpSource::ProjectFiles => project_files_dump_argv(&spec.target),
+        DumpSource::Image => vec![
+            "docker".to_string(),
+            "save".to_string(),
+            spec.target.clone(),
+        ],
     })
 }
 
@@ -293,6 +393,9 @@ fn restore_argv(spec: &BackupSpec) -> Result<Vec<String>, String> {
             "-xf".to_string(),
             "-".to_string(),
         ],
+        DumpSource::ProjectFiles => project_files_restore_argv(&spec.target),
+        // The archive names its own image and tags.
+        DumpSource::Image => vec!["docker".to_string(), "load".to_string()],
     })
 }
 
@@ -560,6 +663,97 @@ mod tests {
                 r#"pg_restore -U "${POSTGRES_USER:-postgres}" --clean --if-exists -d "${BACKUP_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#,
             ]
         );
+    }
+
+    #[test]
+    fn test_new_sources_parse_by_their_job_names() {
+        assert_eq!(
+            DumpSource::parse("project_files").unwrap(),
+            DumpSource::ProjectFiles
+        );
+        assert_eq!(DumpSource::parse("image").unwrap(), DumpSource::Image);
+        assert_eq!(
+            serde_json::to_value(DumpSource::ProjectFiles).unwrap(),
+            "project_files"
+        );
+    }
+
+    #[test]
+    fn test_project_files_plan_excludes_env_files_and_mounts_read_only() {
+        let plan = build_dump_plan(
+            &spec(DumpSource::ProjectFiles, "/home/trydirect/project", ""),
+            raw_upload(),
+        )
+        .unwrap();
+        assert!(plan
+            .argv
+            .contains(&"/home/trydirect/project:/data:ro".to_string()));
+        assert!(plan.argv.contains(&"--exclude=.env".to_string()));
+        assert!(plan.argv.contains(&"--exclude=.env.*".to_string()));
+        let restore = build_restore_plan(
+            &spec(DumpSource::ProjectFiles, "/home/trydirect/project", ""),
+            DownloadTarget {
+                url: "https://backup.example/f".to_string(),
+                auth: Auth::None,
+                headers: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(restore
+            .argv
+            .contains(&"/home/trydirect/project:/data".to_string()));
+    }
+
+    #[test]
+    fn test_project_files_target_must_be_a_plain_absolute_dir() {
+        for bad in [
+            "home/trydirect/project",
+            "/",
+            "//",
+            "/home/../etc",
+            "/home/./x",
+            "/data:/etc",
+            "/a,b",
+        ] {
+            assert!(
+                build_dump_plan(&spec(DumpSource::ProjectFiles, bad, ""), raw_upload()).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_image_plan_saves_and_loads_the_reference() {
+        let plan = build_dump_plan(
+            &spec(
+                DumpSource::Image,
+                "registry.example/shop/api:1.2@sha256:ab12",
+                "",
+            ),
+            raw_upload(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.argv,
+            vec![
+                "docker",
+                "save",
+                "registry.example/shop/api:1.2@sha256:ab12"
+            ]
+        );
+        for bad in ["shop api", "shop;rm", "shop$(x)"] {
+            assert!(build_dump_plan(&spec(DumpSource::Image, bad, ""), raw_upload()).is_err());
+        }
+        let restore = build_restore_plan(
+            &spec(DumpSource::Image, "shop/api:1.2", ""),
+            DownloadTarget {
+                url: "https://backup.example/f".to_string(),
+                auth: Auth::None,
+                headers: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(restore.argv, vec!["docker", "load"]);
     }
 
     #[test]

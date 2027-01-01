@@ -108,8 +108,16 @@ authenticates as the image's root user (`$MONGO_INITDB_ROOT_USERNAME`,
 `--authenticationDatabase admin`) when it is set - a bare `mongodump` on such
 an image fails with `listDatabases requires authentication` - and dumps
 `--db "$BACKUP_DB"` or every database.
+`project_files` tars an absolute host directory (the stack's project
+directory) through a helper container, mounted read-only, **without** `.env`
+and `.env.*` files at any depth: runtime env is rendered from Vault on
+deploy, and a backup must not copy secrets off the server. The target must be
+a plain absolute directory (no `..`, `.`, `:`, `,`, not `/`). `image` runs
+`docker save <image>` - meant for images that exist only on the server;
+images in a registry are pulled again on deploy.
 Restore: stream the stored archive into `pg_restore` / `mysql` /
-`mongorestore` / volume unpack.
+`mongorestore` / volume or directory unpack / `docker load`. A directory
+restore writes the archived files over the directory and removes nothing.
 
 ## Project rules
 
@@ -145,10 +153,12 @@ the server has one token configuration and mints every run's token from it,
 whatever the destination, so a storage service that does not accept those
 tokens rejects the upload and the run ends `failed`.
 
-`job add` flags: `--source` is `postgres`, `mysql`, `mongo` or `volume`.
+`job add` flags: `--source` is `postgres`, `mysql`, `mongo`, `volume`,
+`project_files` or `image`.
 `--service <compose service>` resolves the container through the agent;
-`--target <name>` takes a container name (or, for `volume`, the volume name)
-as is and needs no agent. `--database` names the one database to dump
+`--target <name>` takes a container name (for `volume` the volume name, for
+`project_files` the absolute directory, for `image` the image reference) as
+is and needs no agent; `volume`, `project_files` and `image` need `--target`. `--database` names the one database to dump
 (postgres default `$POSTGRES_DB`; mysql and mongo default: every database). Unset `--schedule`,
 `--retention-daily`, `--retention-weekly` take the server defaults
 (`0 3 * * *`, 7, 4). `--project <id>` and `--deployment <hash>` override the

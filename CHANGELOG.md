@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Backups: two more sources. `project_files` archives a host directory (the
+  stack's project directory) without `.env` / `.env.*` files; `image` saves a
+  local docker image (`docker save` / `docker load`). First step of the
+  whole-stack backup.
+
 ### Fixed
 - Backups, mongo: dump and restore authenticate as the image's root user;
   on an official `mongo` image with `MONGO_INITDB_ROOT_USERNAME` every dump

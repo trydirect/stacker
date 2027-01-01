@@ -241,3 +241,59 @@ async fn the_job_list_without_a_project_keeps_disabled_jobs_and_only_mine() {
         "another user's job is not listed"
     );
 }
+
+#[tokio::test]
+async fn project_files_and_image_jobs_are_accepted_and_a_bad_dir_is_not() {
+    let Some(app) = common::spawn_app_two_users().await else {
+        return;
+    };
+    let address = &app.address;
+    let token = common::USER_A_TOKEN;
+    let project_id = common::create_test_project(&app.db_pool, common::USER_A_ID).await;
+    let dest =
+        body_of(create_destination(address, token, "primary", "https://api.backup.example").await)
+            .await;
+    let dest_id = dest["item"]["id"].as_i64().unwrap() as i32;
+
+    let post = |name: &'static str, source: &'static str, target: &'static str| {
+        let address = address.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("{address}/api/v1/backups/jobs"))
+                .header("Authorization", auth(token))
+                .json(&json!({
+                    "projectId": project_id,
+                    "destinationId": dest_id,
+                    "name": name,
+                    "source": source,
+                    "target": target,
+                }))
+                .send()
+                .await
+                .expect("create job")
+        }
+    };
+
+    let resp = post("files", "project_files", "/home/trydirect/project").await;
+    assert_eq!(resp.status().as_u16(), 201);
+    assert_eq!(body_of(resp).await["item"]["source"], "project_files");
+    let resp = post("api-image", "image", "shop/api:1.2").await;
+    assert_eq!(resp.status().as_u16(), 201);
+    assert_eq!(body_of(resp).await["item"]["source"], "image");
+    assert_eq!(post("bad", "rsync", "/x").await.status().as_u16(), 400);
+    assert_eq!(
+        post("rel", "project_files", "home/project")
+            .await
+            .status()
+            .as_u16(),
+        400,
+        "a relative directory is refused when the job is created"
+    );
+    assert_eq!(
+        post("up", "project_files", "/home/../etc")
+            .await
+            .status()
+            .as_u16(),
+        400
+    );
+}
