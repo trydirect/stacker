@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Cloud firewall: `deploy.cloud.public_ports` is now the complete list of
+  ports opened at the provider edge. Host-published service ports (an
+  ollama `11434:11434`, an n8n `5678:5678`) were opened on top of it.
+  Stacks without `public_ports` (web UI) still open their app ports.
 - Backups, mongo: dump and restore authenticate as the image's root user;
   on an official `mongo` image with `MONGO_INITDB_ROOT_USERNAME` every dump
   failed with `listDatabases requires authentication`.
