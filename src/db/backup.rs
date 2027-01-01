@@ -1,5 +1,5 @@
 use crate::models::{
-    BackupDestination, BackupJob, BackupRun, BackupStack, BackupStackItemJob, BackupStackRun,
+    BackupDestination, BackupJob, BackupRun, ProjectBackup, ProjectBackupItemJob, ProjectBackupRun,
 };
 use sqlx::PgPool;
 
@@ -347,7 +347,7 @@ pub async fn mark_runs_pruned(pool: &PgPool, ids: &[i32]) -> Result<(), String> 
 
 /// Create a stack and one disabled item job per layout item, atomically.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert_stack_with_jobs(
+pub async fn insert_project_backup_with_jobs(
     pool: &PgPool,
     user_id: &str,
     project_id: i32,
@@ -356,15 +356,15 @@ pub async fn insert_stack_with_jobs(
     schedule: &str,
     retention_daily: i32,
     retention_weekly: i32,
-    items: &[crate::forms::backup::StackItemRequest],
-) -> Result<BackupStack, String> {
+    items: &[crate::forms::backup::ProjectBackupItemRequest],
+) -> Result<ProjectBackup, String> {
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| format!("Failed to start transaction: {}", e))?;
-    let stack = sqlx::query_as::<_, BackupStack>(
+    let stack = sqlx::query_as::<_, ProjectBackup>(
         r#"
-        INSERT INTO backup_stack (
+        INSERT INTO project_backup (
             user_id, project_id, destination_id, name, schedule,
             retention_daily, retention_weekly
         )
@@ -381,10 +381,10 @@ pub async fn insert_stack_with_jobs(
     .bind(retention_weekly)
     .fetch_one(&mut *tx)
     .await
-    .map_err(|e| format!("Failed to insert backup stack: {}", e))?;
+    .map_err(|e| format!("Failed to insert project backup: {}", e))?;
 
     for item in items {
-        // Item jobs are disabled: the stack runs them, the scheduler never
+        // Item jobs are disabled: the project backup runs them, the scheduler never
         // runs one on its own (and never prunes it on its own).
         let job_name: String = format!("{}/{}", name, item.id).chars().take(255).collect();
         sqlx::query(
@@ -392,7 +392,7 @@ pub async fn insert_stack_with_jobs(
             INSERT INTO backup_job (
                 user_id, project_id, destination_id, name, source, target,
                 database, schedule, retention_daily, retention_weekly, enabled,
-                stack_id, stack_item
+                project_backup_id, item
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE, $11, $12)
             "#,
@@ -411,80 +411,88 @@ pub async fn insert_stack_with_jobs(
         .bind(&item.id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to insert backup stack item {}: {}", item.id, e))?;
+        .map_err(|e| format!("Failed to insert project backup item {}: {}", item.id, e))?;
     }
     tx.commit()
         .await
-        .map_err(|e| format!("Failed to commit backup stack: {}", e))?;
+        .map_err(|e| format!("Failed to commit project backup: {}", e))?;
     Ok(stack)
 }
 
-pub async fn fetch_stack(pool: &PgPool, id: i32) -> Result<Option<BackupStack>, String> {
-    sqlx::query_as::<_, BackupStack>(r#"SELECT * FROM backup_stack WHERE id = $1"#)
+pub async fn fetch_project_backup(pool: &PgPool, id: i32) -> Result<Option<ProjectBackup>, String> {
+    sqlx::query_as::<_, ProjectBackup>(r#"SELECT * FROM project_backup WHERE id = $1"#)
         .bind(id)
         .fetch_optional(pool)
         .await
-        .map_err(|e| format!("Failed to fetch backup stack: {}", e))
+        .map_err(|e| format!("Failed to fetch project backup: {}", e))
 }
 
-pub async fn list_stacks_by_user(pool: &PgPool, user_id: &str) -> Result<Vec<BackupStack>, String> {
-    sqlx::query_as::<_, BackupStack>(
-        r#"SELECT * FROM backup_stack WHERE user_id = $1 ORDER BY id ASC"#,
+pub async fn list_project_backups_by_user(
+    pool: &PgPool,
+    user_id: &str,
+) -> Result<Vec<ProjectBackup>, String> {
+    sqlx::query_as::<_, ProjectBackup>(
+        r#"SELECT * FROM project_backup WHERE user_id = $1 ORDER BY id ASC"#,
     )
     .bind(user_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| format!("Failed to list backup stacks: {}", e))
+    .map_err(|e| format!("Failed to list project backups: {}", e))
 }
 
-pub async fn list_enabled_stacks(pool: &PgPool) -> Result<Vec<BackupStack>, String> {
-    sqlx::query_as::<_, BackupStack>(r#"SELECT * FROM backup_stack WHERE enabled ORDER BY id ASC"#)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| format!("Failed to list enabled backup stacks: {}", e))
+pub async fn list_enabled_project_backups(pool: &PgPool) -> Result<Vec<ProjectBackup>, String> {
+    sqlx::query_as::<_, ProjectBackup>(
+        r#"SELECT * FROM project_backup WHERE enabled ORDER BY id ASC"#,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Failed to list enabled project backups: {}", e))
 }
 
-pub async fn delete_stack(pool: &PgPool, id: i32) -> Result<(), String> {
-    sqlx::query(r#"DELETE FROM backup_stack WHERE id = $1"#)
+pub async fn delete_project_backup(pool: &PgPool, id: i32) -> Result<(), String> {
+    sqlx::query(r#"DELETE FROM project_backup WHERE id = $1"#)
         .bind(id)
         .execute(pool)
         .await
         .map(|_| ())
-        .map_err(|e| format!("Failed to delete backup stack: {}", e))
+        .map_err(|e| format!("Failed to delete project backup: {}", e))
 }
 
 /// The stack's item jobs, in layout order.
-pub async fn list_stack_jobs(pool: &PgPool, stack_id: i32) -> Result<Vec<BackupJob>, String> {
+pub async fn list_project_backup_jobs(
+    pool: &PgPool,
+    project_backup_id: i32,
+) -> Result<Vec<BackupJob>, String> {
     sqlx::query_as::<_, BackupJob>(
-        r#"SELECT * FROM backup_job WHERE stack_id = $1 ORDER BY id ASC"#,
+        r#"SELECT * FROM backup_job WHERE project_backup_id = $1 ORDER BY id ASC"#,
     )
-    .bind(stack_id)
+    .bind(project_backup_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| format!("Failed to list backup stack jobs: {}", e))
+    .map_err(|e| format!("Failed to list project backup jobs: {}", e))
 }
 
 /// The layout id of each of the stack's item jobs.
-pub async fn list_stack_item_jobs(
+pub async fn list_project_backup_item_jobs(
     pool: &PgPool,
-    stack_id: i32,
-) -> Result<Vec<BackupStackItemJob>, String> {
-    sqlx::query_as::<_, BackupStackItemJob>(
+    project_backup_id: i32,
+) -> Result<Vec<ProjectBackupItemJob>, String> {
+    sqlx::query_as::<_, ProjectBackupItemJob>(
         r#"
-        SELECT id, stack_item, source, target, database
-        FROM backup_job WHERE stack_id = $1 ORDER BY id ASC
+        SELECT id, item, source, target, database
+        FROM backup_job WHERE project_backup_id = $1 ORDER BY id ASC
         "#,
     )
-    .bind(stack_id)
+    .bind(project_backup_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| format!("Failed to list backup stack items: {}", e))
+    .map_err(|e| format!("Failed to list project backup items: {}", e))
 }
 
 /// The stack a job belongs to, if it is an item job.
-pub async fn job_stack_id(pool: &PgPool, job_id: i32) -> Result<Option<i32>, String> {
+pub async fn job_project_backup_id(pool: &PgPool, job_id: i32) -> Result<Option<i32>, String> {
     let row: Option<(Option<i32>,)> =
-        sqlx::query_as(r#"SELECT stack_id FROM backup_job WHERE id = $1"#)
+        sqlx::query_as(r#"SELECT project_backup_id FROM backup_job WHERE id = $1"#)
             .bind(job_id)
             .fetch_optional(pool)
             .await
@@ -492,129 +500,136 @@ pub async fn job_stack_id(pool: &PgPool, job_id: i32) -> Result<Option<i32>, Str
     Ok(row.and_then(|(id,)| id))
 }
 
-pub async fn insert_stack_run(
+pub async fn insert_project_backup_run(
     pool: &PgPool,
-    stack_id: i32,
+    project_backup_id: i32,
     project_id: i32,
     manifest: &serde_json::Value,
-) -> Result<BackupStackRun, String> {
-    sqlx::query_as::<_, BackupStackRun>(
+) -> Result<ProjectBackupRun, String> {
+    sqlx::query_as::<_, ProjectBackupRun>(
         r#"
-        INSERT INTO backup_stack_run (stack_id, project_id, manifest)
+        INSERT INTO project_backup_run (project_backup_id, project_id, manifest)
         VALUES ($1, $2, $3)
         RETURNING *
         "#,
     )
-    .bind(stack_id)
+    .bind(project_backup_id)
     .bind(project_id)
     .bind(manifest)
     .fetch_one(pool)
     .await
-    .map_err(|e| format!("Failed to insert backup stack run: {}", e))
+    .map_err(|e| format!("Failed to insert project backup run: {}", e))
 }
 
-pub async fn set_stack_run_manifest(
+pub async fn set_project_backup_run_manifest(
     pool: &PgPool,
     id: i32,
     manifest: &serde_json::Value,
 ) -> Result<(), String> {
-    sqlx::query(r#"UPDATE backup_stack_run SET manifest = $2 WHERE id = $1"#)
+    sqlx::query(r#"UPDATE project_backup_run SET manifest = $2 WHERE id = $1"#)
         .bind(id)
         .bind(manifest)
         .execute(pool)
         .await
         .map(|_| ())
-        .map_err(|e| format!("Failed to update backup stack run manifest: {}", e))
+        .map_err(|e| format!("Failed to update project backup run manifest: {}", e))
 }
 
-pub async fn fetch_stack_run(pool: &PgPool, id: i32) -> Result<Option<BackupStackRun>, String> {
-    sqlx::query_as::<_, BackupStackRun>(r#"SELECT * FROM backup_stack_run WHERE id = $1"#)
+pub async fn fetch_project_backup_run(
+    pool: &PgPool,
+    id: i32,
+) -> Result<Option<ProjectBackupRun>, String> {
+    sqlx::query_as::<_, ProjectBackupRun>(r#"SELECT * FROM project_backup_run WHERE id = $1"#)
         .bind(id)
         .fetch_optional(pool)
         .await
-        .map_err(|e| format!("Failed to fetch backup stack run: {}", e))
+        .map_err(|e| format!("Failed to fetch project backup run: {}", e))
 }
 
-pub async fn list_stack_runs(pool: &PgPool, stack_id: i32) -> Result<Vec<BackupStackRun>, String> {
-    sqlx::query_as::<_, BackupStackRun>(
-        r#"SELECT * FROM backup_stack_run WHERE stack_id = $1 ORDER BY created_at DESC, id DESC"#,
+pub async fn list_project_backup_runs(
+    pool: &PgPool,
+    project_backup_id: i32,
+) -> Result<Vec<ProjectBackupRun>, String> {
+    sqlx::query_as::<_, ProjectBackupRun>(
+        r#"SELECT * FROM project_backup_run WHERE project_backup_id = $1 ORDER BY created_at DESC, id DESC"#,
     )
-    .bind(stack_id)
+    .bind(project_backup_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| format!("Failed to list backup stack runs: {}", e))
+    .map_err(|e| format!("Failed to list project backup runs: {}", e))
 }
 
-/// Stack runs retention may keep or prune: finished with at least one archive.
-pub async fn list_finished_stack_runs(
+/// Project backup runs retention may keep or prune: finished with at least one archive.
+pub async fn list_finished_project_backup_runs(
     pool: &PgPool,
-    stack_id: i32,
-) -> Result<Vec<BackupStackRun>, String> {
-    sqlx::query_as::<_, BackupStackRun>(
+    project_backup_id: i32,
+) -> Result<Vec<ProjectBackupRun>, String> {
+    sqlx::query_as::<_, ProjectBackupRun>(
         r#"
-        SELECT * FROM backup_stack_run
-        WHERE stack_id = $1 AND status IN ('completed', 'partial')
+        SELECT * FROM project_backup_run
+        WHERE project_backup_id = $1 AND status IN ('completed', 'partial')
         ORDER BY finished_at DESC NULLS LAST
         "#,
     )
-    .bind(stack_id)
+    .bind(project_backup_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| format!("Failed to list finished backup stack runs: {}", e))
+    .map_err(|e| format!("Failed to list finished project backup runs: {}", e))
 }
 
-pub async fn last_stack_run_at(
+pub async fn last_project_backup_run_at(
     pool: &PgPool,
-    stack_id: i32,
+    project_backup_id: i32,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
-    let row: Option<(Option<chrono::DateTime<chrono::Utc>>,)> =
-        sqlx::query_as(r#"SELECT MAX(created_at) FROM backup_stack_run WHERE stack_id = $1"#)
-            .bind(stack_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| format!("Failed to fetch last backup stack run: {}", e))?;
+    let row: Option<(Option<chrono::DateTime<chrono::Utc>>,)> = sqlx::query_as(
+        r#"SELECT MAX(created_at) FROM project_backup_run WHERE project_backup_id = $1"#,
+    )
+    .bind(project_backup_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Failed to fetch last project backup run: {}", e))?;
     Ok(row.and_then(|(ts,)| ts))
 }
 
-/// A pending item run of a stack run.
-pub async fn insert_run_in_stack(
+/// A pending item run of a project backup run.
+pub async fn insert_run_in_project_backup(
     pool: &PgPool,
     job_id: i32,
     project_id: i32,
-    stack_run_id: i32,
+    project_backup_run_id: i32,
 ) -> Result<BackupRun, String> {
     sqlx::query_as::<_, BackupRun>(
         r#"
-        INSERT INTO backup_run (job_id, project_id, status, stack_run_id)
+        INSERT INTO backup_run (job_id, project_id, status, project_backup_run_id)
         VALUES ($1, $2, 'pending', $3)
         RETURNING *
         "#,
     )
     .bind(job_id)
     .bind(project_id)
-    .bind(stack_run_id)
+    .bind(project_backup_run_id)
     .fetch_one(pool)
     .await
-    .map_err(|e| format!("Failed to insert backup stack item run: {}", e))
+    .map_err(|e| format!("Failed to insert project backup item run: {}", e))
 }
 
-pub async fn list_runs_of_stack_run(
+pub async fn list_runs_of_project_backup_run(
     pool: &PgPool,
-    stack_run_id: i32,
+    project_backup_run_id: i32,
 ) -> Result<Vec<BackupRun>, String> {
     sqlx::query_as::<_, BackupRun>(
-        r#"SELECT * FROM backup_run WHERE stack_run_id = $1 ORDER BY id ASC"#,
+        r#"SELECT * FROM backup_run WHERE project_backup_run_id = $1 ORDER BY id ASC"#,
     )
-    .bind(stack_run_id)
+    .bind(project_backup_run_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| format!("Failed to list backup stack item runs: {}", e))
+    .map_err(|e| format!("Failed to list project backup item runs: {}", e))
 }
 
-/// The stack run an item run belongs to.
-pub async fn run_stack_run_id(pool: &PgPool, run_id: i32) -> Result<Option<i32>, String> {
+/// The project backup run an item run belongs to.
+pub async fn run_project_backup_run_id(pool: &PgPool, run_id: i32) -> Result<Option<i32>, String> {
     let row: Option<(Option<i32>,)> =
-        sqlx::query_as(r#"SELECT stack_run_id FROM backup_run WHERE id = $1"#)
+        sqlx::query_as(r#"SELECT project_backup_run_id FROM backup_run WHERE id = $1"#)
             .bind(run_id)
             .fetch_optional(pool)
             .await
@@ -640,11 +655,14 @@ pub async fn mark_run_empty(pool: &PgPool, id: i32, error: &str) -> Result<(), S
     .map_err(|e| format!("Failed to mark backup run empty: {}", e))
 }
 
-/// Recompute a stack run's status from its item runs: `running` while any is
+/// Recompute a project backup run's status from its item runs: `running` while any is
 /// pending or running; then `failed` when none uploaded (and not every item
 /// was empty), `partial` when some failed, else `completed`. `empty` items
-/// are warnings and count as done. A pruned stack run stays pruned.
-pub async fn refresh_stack_run_status(pool: &PgPool, stack_run_id: i32) -> Result<(), String> {
+/// are warnings and count as done. A pruned project backup run stays pruned.
+pub async fn refresh_project_backup_run_status(
+    pool: &PgPool,
+    project_backup_run_id: i32,
+) -> Result<(), String> {
     sqlx::query(
         r#"
         WITH counts AS (
@@ -653,9 +671,9 @@ pub async fn refresh_stack_run_status(pool: &PgPool, stack_run_id: i32) -> Resul
                 COUNT(*) FILTER (WHERE status = 'failed') AS failed,
                 COUNT(*) FILTER (WHERE status IN ('uploaded', 'restored')) AS stored,
                 COUNT(*) AS total
-            FROM backup_run WHERE stack_run_id = $1
+            FROM backup_run WHERE project_backup_run_id = $1
         )
-        UPDATE backup_stack_run sr
+        UPDATE project_backup_run sr
         SET status = CASE
                 WHEN c.open > 0 THEN 'running'
                 WHEN c.failed > 0 AND c.stored = 0 THEN 'failed'
@@ -667,15 +685,15 @@ pub async fn refresh_stack_run_status(pool: &PgPool, stack_run_id: i32) -> Resul
         WHERE sr.id = $1 AND sr.status <> 'pruned'
         "#,
     )
-    .bind(stack_run_id)
+    .bind(project_backup_run_id)
     .execute(pool)
     .await
     .map(|_| ())
-    .map_err(|e| format!("Failed to refresh backup stack run: {}", e))
+    .map_err(|e| format!("Failed to refresh project backup run: {}", e))
 }
 
-/// Mark stack runs and all their item runs pruned.
-pub async fn mark_stack_runs_pruned(pool: &PgPool, ids: &[i32]) -> Result<(), String> {
+/// Mark project backup runs and all their item runs pruned.
+pub async fn mark_project_backup_runs_pruned(pool: &PgPool, ids: &[i32]) -> Result<(), String> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -683,18 +701,18 @@ pub async fn mark_stack_runs_pruned(pool: &PgPool, ids: &[i32]) -> Result<(), St
         .begin()
         .await
         .map_err(|e| format!("Failed to start transaction: {}", e))?;
-    sqlx::query(r#"UPDATE backup_stack_run SET status = 'pruned' WHERE id = ANY($1)"#)
+    sqlx::query(r#"UPDATE project_backup_run SET status = 'pruned' WHERE id = ANY($1)"#)
         .bind(ids)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to prune backup stack runs: {}", e))?;
+        .map_err(|e| format!("Failed to prune project backup runs: {}", e))?;
     sqlx::query(
-        r#"UPDATE backup_run SET status = 'pruned' WHERE stack_run_id = ANY($1) AND status IN ('uploaded', 'restored', 'empty')"#,
+        r#"UPDATE backup_run SET status = 'pruned' WHERE project_backup_run_id = ANY($1) AND status IN ('uploaded', 'restored', 'empty')"#,
     )
     .bind(ids)
     .execute(&mut *tx)
     .await
-    .map_err(|e| format!("Failed to prune backup stack item runs: {}", e))?;
+    .map_err(|e| format!("Failed to prune project backup item runs: {}", e))?;
     tx.commit()
         .await
         .map_err(|e| format!("Failed to commit prune: {}", e))

@@ -782,47 +782,50 @@ impl StackerClient {
             .await
     }
 
-    pub async fn create_backup_stack(
+    pub async fn create_project_backup(
         &self,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response, CliError> {
-        self.send_backups_request(reqwest::Method::POST, "/stacks", Some(body))
+        self.send_backups_request(reqwest::Method::POST, "/projects", Some(body))
             .await
     }
 
-    pub async fn list_backup_stacks(&self) -> Result<reqwest::Response, CliError> {
-        self.send_backups_request(reqwest::Method::GET, "/stacks", None)
+    pub async fn list_project_backups(&self) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(reqwest::Method::GET, "/projects", None)
             .await
     }
 
-    pub async fn delete_backup_stack(&self, stack_id: i32) -> Result<reqwest::Response, CliError> {
+    pub async fn delete_project_backup(
+        &self,
+        project_backup_id: i32,
+    ) -> Result<reqwest::Response, CliError> {
         self.send_backups_request(
             reqwest::Method::DELETE,
-            &format!("/stacks/{}", stack_id),
+            &format!("/projects/{}", project_backup_id),
             None,
         )
         .await
     }
 
-    pub async fn trigger_backup_stack_run(
+    pub async fn trigger_project_backup_run(
         &self,
-        stack_id: i32,
+        project_backup_id: i32,
     ) -> Result<reqwest::Response, CliError> {
         self.send_backups_request(
             reqwest::Method::POST,
-            &format!("/stacks/{}/run", stack_id),
+            &format!("/projects/{}/run", project_backup_id),
             Some(&serde_json::json!({})),
         )
         .await
     }
 
-    pub async fn list_backup_stack_runs(
+    pub async fn list_project_backup_runs(
         &self,
-        stack_id: i32,
+        project_backup_id: i32,
     ) -> Result<reqwest::Response, CliError> {
         self.send_backups_request(
             reqwest::Method::GET,
-            &format!("/stacks/{}/runs", stack_id),
+            &format!("/projects/{}/runs", project_backup_id),
             None,
         )
         .await

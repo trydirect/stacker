@@ -1,4 +1,4 @@
-//! Whole-stack backup (S2b): the stack db layer, the stack run status
+//! Whole-stack backup (S2b): the stack db layer, the project backup run status
 //! roll-up (an empty volume is a warning, not a failure), retention per stack
 //! run, and the REST API with its owner guard.
 
@@ -6,10 +6,10 @@ mod common;
 
 use serde_json::{json, Value};
 use stacker::db;
-use stacker::forms::backup::StackItemRequest;
+use stacker::forms::backup::ProjectBackupItemRequest;
 
-fn item(id: &str, source: &str, target: &str) -> StackItemRequest {
-    StackItemRequest {
+fn item(id: &str, source: &str, target: &str) -> ProjectBackupItemRequest {
+    ProjectBackupItemRequest {
         id: id.to_string(),
         source: source.to_string(),
         target: target.to_string(),
@@ -27,11 +27,11 @@ async fn dest(pool: &sqlx::PgPool, user: &str) -> i32 {
         .id
 }
 
-/// A stack with three items and one stack run whose item runs are pending.
-async fn stack_with_run(pool: &sqlx::PgPool) -> (i32, i32, Vec<i32>) {
+/// A stack with three items and one project backup run whose item runs are pending.
+async fn project_backup_with_run(pool: &sqlx::PgPool) -> (i32, i32, Vec<i32>) {
     let project_id = common::create_test_project(pool, common::USER_A_ID).await;
     let dest_id = dest(pool, common::USER_A_ID).await;
-    let stack = db::backup::insert_stack_with_jobs(
+    let stack = db::backup::insert_project_backup_with_jobs(
         pool,
         common::USER_A_ID,
         project_id,
@@ -48,26 +48,35 @@ async fn stack_with_run(pool: &sqlx::PgPool) -> (i32, i32, Vec<i32>) {
     )
     .await
     .expect("insert stack");
-    let stack_run = db::backup::insert_stack_run(pool, stack.id, project_id, &json!({}))
-        .await
-        .expect("insert stack run");
+    let project_backup_run =
+        db::backup::insert_project_backup_run(pool, stack.id, project_id, &json!({}))
+            .await
+            .expect("insert project backup run");
     let mut runs = Vec::new();
-    for job in db::backup::list_stack_jobs(pool, stack.id).await.unwrap() {
+    for job in db::backup::list_project_backup_jobs(pool, stack.id)
+        .await
+        .unwrap()
+    {
         runs.push(
-            db::backup::insert_run_in_stack(pool, job.id, project_id, stack_run.id)
-                .await
-                .unwrap()
-                .id,
+            db::backup::insert_run_in_project_backup(
+                pool,
+                job.id,
+                project_id,
+                project_backup_run.id,
+            )
+            .await
+            .unwrap()
+            .id,
         );
     }
-    (stack.id, stack_run.id, runs)
+    (stack.id, project_backup_run.id, runs)
 }
 
-async fn stack_run_status(pool: &sqlx::PgPool, id: i32) -> String {
-    db::backup::refresh_stack_run_status(pool, id)
+async fn project_backup_run_status(pool: &sqlx::PgPool, id: i32) -> String {
+    db::backup::refresh_project_backup_run_status(pool, id)
         .await
         .unwrap();
-    db::backup::fetch_stack_run(pool, id)
+    db::backup::fetch_project_backup_run(pool, id)
         .await
         .unwrap()
         .unwrap()
@@ -75,27 +84,31 @@ async fn stack_run_status(pool: &sqlx::PgPool, id: i32) -> String {
 }
 
 #[tokio::test]
-async fn stack_item_jobs_are_created_disabled_with_their_layout_ids() {
+async fn project_backup_item_jobs_are_created_disabled_with_their_layout_ids() {
     let Some(app) = common::spawn_app().await else {
         return;
     };
     let pool = &app.db_pool;
-    let (stack_id, _, _) = stack_with_run(pool).await;
+    let (project_backup_id, _, _) = project_backup_with_run(pool).await;
 
-    let jobs = db::backup::list_stack_jobs(pool, stack_id).await.unwrap();
+    let jobs = db::backup::list_project_backup_jobs(pool, project_backup_id)
+        .await
+        .unwrap();
     assert_eq!(jobs.len(), 3);
     assert!(
         jobs.iter().all(|j| !j.enabled),
         "item jobs must never be scheduled on their own"
     );
-    let items = db::backup::list_stack_item_jobs(pool, stack_id)
+    let items = db::backup::list_project_backup_item_jobs(pool, project_backup_id)
         .await
         .unwrap();
-    let ids: Vec<_> = items.iter().filter_map(|i| i.stack_item.clone()).collect();
+    let ids: Vec<_> = items.iter().filter_map(|i| i.item.clone()).collect();
     assert_eq!(ids, vec!["db:db", "volume:shop_uploads", "files"]);
     assert_eq!(
-        db::backup::job_stack_id(pool, jobs[0].id).await.unwrap(),
-        Some(stack_id)
+        db::backup::job_project_backup_id(pool, jobs[0].id)
+            .await
+            .unwrap(),
+        Some(project_backup_id)
     );
 
     // The scheduler's job list never sees them.
@@ -103,22 +116,29 @@ async fn stack_item_jobs_are_created_disabled_with_their_layout_ids() {
     assert!(enabled.iter().all(|j| jobs.iter().all(|s| s.id != j.id)));
 
     // Deleting the stack takes its item jobs with it.
-    db::backup::delete_stack(pool, stack_id).await.unwrap();
-    assert!(db::backup::list_stack_jobs(pool, stack_id)
+    db::backup::delete_project_backup(pool, project_backup_id)
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert!(
+        db::backup::list_project_backup_jobs(pool, project_backup_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
-async fn an_empty_volume_is_a_warning_and_the_stack_run_still_completes() {
+async fn an_empty_volume_is_a_warning_and_the_project_backup_run_still_completes() {
     let Some(app) = common::spawn_app().await else {
         return;
     };
     let pool = &app.db_pool;
-    let (_, stack_run, runs) = stack_with_run(pool).await;
+    let (_, project_backup_run, runs) = project_backup_with_run(pool).await;
 
-    assert_eq!(stack_run_status(pool, stack_run).await, "running");
+    assert_eq!(
+        project_backup_run_status(pool, project_backup_run).await,
+        "running"
+    );
     db::backup::mark_run_uploaded(pool, runs[0], 10, "c0", "f0")
         .await
         .unwrap();
@@ -130,15 +150,18 @@ async fn an_empty_volume_is_a_warning_and_the_stack_run_still_completes() {
     .await
     .unwrap();
     assert_eq!(
-        stack_run_status(pool, stack_run).await,
+        project_backup_run_status(pool, project_backup_run).await,
         "running",
         "one item is still pending"
     );
     db::backup::mark_run_uploaded(pool, runs[2], 20, "c2", "f2")
         .await
         .unwrap();
-    assert_eq!(stack_run_status(pool, stack_run).await, "completed");
-    let run = db::backup::fetch_stack_run(pool, stack_run)
+    assert_eq!(
+        project_backup_run_status(pool, project_backup_run).await,
+        "completed"
+    );
+    let run = db::backup::fetch_project_backup_run(pool, project_backup_run)
         .await
         .unwrap()
         .unwrap();
@@ -148,13 +171,13 @@ async fn an_empty_volume_is_a_warning_and_the_stack_run_still_completes() {
 }
 
 #[tokio::test]
-async fn a_failed_item_makes_the_stack_run_partial_and_all_failed_makes_it_failed() {
+async fn a_failed_item_makes_the_project_backup_run_partial_and_all_failed_makes_it_failed() {
     let Some(app) = common::spawn_app().await else {
         return;
     };
     let pool = &app.db_pool;
 
-    let (_, partial, runs) = stack_with_run(pool).await;
+    let (_, partial, runs) = project_backup_with_run(pool).await;
     db::backup::mark_run_uploaded(pool, runs[0], 10, "c0", "f0")
         .await
         .unwrap();
@@ -164,24 +187,24 @@ async fn a_failed_item_makes_the_stack_run_partial_and_all_failed_makes_it_faile
     db::backup::mark_run_empty(pool, runs[2], "empty")
         .await
         .unwrap();
-    assert_eq!(stack_run_status(pool, partial).await, "partial");
+    assert_eq!(project_backup_run_status(pool, partial).await, "partial");
 
-    let (_, failed, runs) = stack_with_run(pool).await;
+    let (_, failed, runs) = project_backup_with_run(pool).await;
     for run in &runs {
         db::backup::mark_run_failed(pool, *run, "agent offline")
             .await
             .unwrap();
     }
-    assert_eq!(stack_run_status(pool, failed).await, "failed");
+    assert_eq!(project_backup_run_status(pool, failed).await, "failed");
 }
 
 #[tokio::test]
-async fn pruning_a_stack_run_prunes_its_item_runs_and_keeps_it_pruned() {
+async fn pruning_a_project_backup_run_prunes_its_item_runs_and_keeps_it_pruned() {
     let Some(app) = common::spawn_app().await else {
         return;
     };
     let pool = &app.db_pool;
-    let (stack_id, stack_run, runs) = stack_with_run(pool).await;
+    let (project_backup_id, project_backup_run, runs) = project_backup_with_run(pool).await;
     db::backup::mark_run_uploaded(pool, runs[0], 10, "c0", "f0")
         .await
         .unwrap();
@@ -191,29 +214,37 @@ async fn pruning_a_stack_run_prunes_its_item_runs_and_keeps_it_pruned() {
     db::backup::mark_run_failed(pool, runs[2], "x")
         .await
         .unwrap();
-    assert_eq!(stack_run_status(pool, stack_run).await, "partial");
     assert_eq!(
-        db::backup::list_finished_stack_runs(pool, stack_id)
+        project_backup_run_status(pool, project_backup_run).await,
+        "partial"
+    );
+    assert_eq!(
+        db::backup::list_finished_project_backup_runs(pool, project_backup_id)
             .await
             .unwrap()
             .len(),
         1
     );
 
-    db::backup::mark_stack_runs_pruned(pool, &[stack_run])
+    db::backup::mark_project_backup_runs_pruned(pool, &[project_backup_run])
         .await
         .unwrap();
-    assert_eq!(stack_run_status(pool, stack_run).await, "pruned");
-    let items = db::backup::list_runs_of_stack_run(pool, stack_run)
+    assert_eq!(
+        project_backup_run_status(pool, project_backup_run).await,
+        "pruned"
+    );
+    let items = db::backup::list_runs_of_project_backup_run(pool, project_backup_run)
         .await
         .unwrap();
     let statuses: Vec<_> = items.iter().map(|r| r.status.as_str()).collect();
     // The failed item has no archive and keeps its status.
     assert_eq!(statuses, vec!["pruned", "pruned", "failed"]);
-    assert!(db::backup::list_finished_stack_runs(pool, stack_id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db::backup::list_finished_project_backup_runs(pool, project_backup_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn auth(token: &str) -> String {
@@ -221,7 +252,7 @@ fn auth(token: &str) -> String {
 }
 
 #[tokio::test]
-async fn stack_rest_create_list_get_and_the_owner_guard() {
+async fn project_backup_rest_create_list_get_and_the_owner_guard() {
     let Some(app) = common::spawn_app_two_users().await else {
         return;
     };
@@ -244,7 +275,7 @@ async fn stack_rest_create_list_get_and_the_owner_guard() {
         let address = address.clone();
         async move {
             client
-                .post(format!("{address}/api/v1/backups/stacks"))
+                .post(format!("{address}/api/v1/backups/projects"))
                 .header("Authorization", auth(token))
                 .json(&payload)
                 .send()
@@ -297,13 +328,13 @@ async fn stack_rest_create_list_get_and_the_owner_guard() {
     let resp = post(common::USER_A_TOKEN, body(good)).await;
     assert_eq!(resp.status().as_u16(), 201);
     let created: Value = resp.json().await.unwrap();
-    let stack_id = created["item"]["id"].as_i64().unwrap();
+    let project_backup_id = created["item"]["id"].as_i64().unwrap();
     assert_eq!(created["item"]["items"][0]["id"], "db:db");
     assert_eq!(created["item"]["items"][1]["source"], "project_files");
     let item_job = created["item"]["items"][0]["jobId"].as_i64().unwrap();
 
     let list: Value = client
-        .get(format!("{address}/api/v1/backups/stacks"))
+        .get(format!("{address}/api/v1/backups/projects"))
         .header("Authorization", auth(common::USER_A_TOKEN))
         .send()
         .await
@@ -313,7 +344,7 @@ async fn stack_rest_create_list_get_and_the_owner_guard() {
         .unwrap();
     assert_eq!(list["list"].as_array().unwrap().len(), 1);
     let list_b: Value = client
-        .get(format!("{address}/api/v1/backups/stacks"))
+        .get(format!("{address}/api/v1/backups/projects"))
         .header("Authorization", auth(common::USER_B_TOKEN))
         .send()
         .await
@@ -328,7 +359,9 @@ async fn stack_rest_create_list_get_and_the_owner_guard() {
 
     for (token, code) in [(common::USER_A_TOKEN, 200), (common::USER_B_TOKEN, 404)] {
         let status = client
-            .get(format!("{address}/api/v1/backups/stacks/{stack_id}"))
+            .get(format!(
+                "{address}/api/v1/backups/projects/{project_backup_id}"
+            ))
             .header("Authorization", auth(token))
             .send()
             .await
@@ -338,7 +371,9 @@ async fn stack_rest_create_list_get_and_the_owner_guard() {
         assert_eq!(status, code);
     }
     let runs: Value = client
-        .get(format!("{address}/api/v1/backups/stacks/{stack_id}/runs"))
+        .get(format!(
+            "{address}/api/v1/backups/projects/{project_backup_id}/runs"
+        ))
         .header("Authorization", auth(common::USER_A_TOKEN))
         .send()
         .await
@@ -371,7 +406,9 @@ async fn stack_rest_create_list_get_and_the_owner_guard() {
     // B cannot delete A's stack; A can.
     for (token, code) in [(common::USER_B_TOKEN, 404), (common::USER_A_TOKEN, 200)] {
         let status = client
-            .delete(format!("{address}/api/v1/backups/stacks/{stack_id}"))
+            .delete(format!(
+                "{address}/api/v1/backups/projects/{project_backup_id}"
+            ))
             .header("Authorization", auth(token))
             .send()
             .await

@@ -12,10 +12,10 @@ All notable changes to this project will be documented in this file.
 - `stacker backup stack plan`: the whole-stack backup layout of a deployed
   stack (database dumps, volumes, project files, chosen images) and what it
   leaves out, from the agent's report. Reads only.
-- Whole-stack backup runs: `stacker backup stack add|list|run|runs|delete`
-  and `/api/v1/backups/stacks`. A stack run backs up every item of the
+- Project backup (whole-stack backup runs): `stacker backup project add|list|run|runs|delete`
+  and `/api/v1/backups/projects`. A project backup run backs up every item of the
   layout, records a manifest and is `completed`, `partial` or `failed`;
-  retention keeps or prunes whole stack runs on the stack's schedule.
+  retention keeps or prunes whole project backup runs on the project backup's schedule.
 - Backups: a dump of an empty volume ends as `empty` (a warning), not
   `failed`.
 

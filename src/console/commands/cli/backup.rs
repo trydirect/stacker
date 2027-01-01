@@ -44,20 +44,20 @@ pub enum BackupAction {
     /// Show what a whole-stack backup would contain (read-only).
     StackPlan(StackPlanArgs),
     /// Create a whole-stack backup from the deployed stack's layout.
-    StackAdd(StackAddArgs),
+    ProjectBackupAdd(ProjectBackupAddArgs),
     /// List whole-stack backups.
-    StackList,
-    /// Start a stack run now.
-    StackRun { id: i32 },
+    ProjectBackupList,
+    /// Start a project backup run now.
+    ProjectBackupRunNow { id: i32 },
     /// List a stack's runs with their manifests.
-    StackRuns { id: i32 },
+    ProjectBackupRuns { id: i32 },
     /// Delete a stack with its item jobs and runs.
-    StackDelete { id: i32 },
+    ProjectBackupDelete { id: i32 },
 }
 
-/// `stacker backup stack add` arguments.
+/// `stacker project backup add` arguments.
 #[derive(Debug, Clone, Default)]
-pub struct StackAddArgs {
+pub struct ProjectBackupAddArgs {
     /// The layout: deployment, images, exclusions (as for `stack plan`).
     pub plan: StackPlanArgs,
     /// Destination id or name.
@@ -198,33 +198,33 @@ impl BackupCommand {
         }
     }
 
-    pub fn stack_add(args: StackAddArgs) -> Self {
+    pub fn project_backup_add(args: ProjectBackupAddArgs) -> Self {
         Self {
-            action: BackupAction::StackAdd(args),
+            action: BackupAction::ProjectBackupAdd(args),
         }
     }
 
-    pub fn stack_list() -> Self {
+    pub fn project_backup_list() -> Self {
         Self {
-            action: BackupAction::StackList,
+            action: BackupAction::ProjectBackupList,
         }
     }
 
-    pub fn stack_run(id: i32) -> Self {
+    pub fn project_backup_run(id: i32) -> Self {
         Self {
-            action: BackupAction::StackRun { id },
+            action: BackupAction::ProjectBackupRunNow { id },
         }
     }
 
-    pub fn stack_runs(id: i32) -> Self {
+    pub fn project_backup_runs(id: i32) -> Self {
         Self {
-            action: BackupAction::StackRuns { id },
+            action: BackupAction::ProjectBackupRuns { id },
         }
     }
 
-    pub fn stack_delete(id: i32) -> Self {
+    pub fn project_backup_delete(id: i32) -> Self {
         Self {
-            action: BackupAction::StackDelete { id },
+            action: BackupAction::ProjectBackupDelete { id },
         }
     }
 
@@ -341,24 +341,24 @@ impl BackupCommand {
                 let response = client.delete_backup_job(*id).await?;
                 print_result(response, "Server rejected the delete").await?;
             }
-            BackupAction::StackList => {
-                let response = client.list_backup_stacks().await?;
+            BackupAction::ProjectBackupList => {
+                let response = client.list_project_backups().await?;
                 print_result(response, "Server rejected the listing").await?;
             }
-            BackupAction::StackRun { id } => {
-                let response = client.trigger_backup_stack_run(*id).await?;
-                print_result(response, "Server rejected the stack run").await?;
+            BackupAction::ProjectBackupRunNow { id } => {
+                let response = client.trigger_project_backup_run(*id).await?;
+                print_result(response, "Server rejected the project backup run").await?;
             }
-            BackupAction::StackRuns { id } => {
-                let response = client.list_backup_stack_runs(*id).await?;
+            BackupAction::ProjectBackupRuns { id } => {
+                let response = client.list_project_backup_runs(*id).await?;
                 print_result(response, "Server rejected the listing").await?;
             }
-            BackupAction::StackDelete { id } => {
-                let response = client.delete_backup_stack(*id).await?;
+            BackupAction::ProjectBackupDelete { id } => {
+                let response = client.delete_project_backup(*id).await?;
                 print_result(response, "Server rejected the delete").await?;
             }
             // Handled before the REST runtime starts (`call`).
-            BackupAction::StackPlan(_) | BackupAction::StackAdd(_) => {}
+            BackupAction::StackPlan(_) | BackupAction::ProjectBackupAdd(_) => {}
         }
         Ok(())
     }
@@ -391,8 +391,10 @@ impl CallableTrait for BackupCommand {
         if let BackupAction::StackPlan(args) = &self.action {
             return stack_plan(args);
         }
-        let stack_add = match &self.action {
-            BackupAction::StackAdd(args) => Some((args.clone(), resolve_stack_add(args)?)),
+        let project_backup_add = match &self.action {
+            BackupAction::ProjectBackupAdd(args) => {
+                Some((args.clone(), resolve_project_backup_add(args)?))
+            }
             _ => None,
         };
         let job_add = match &self.action {
@@ -405,8 +407,8 @@ impl CallableTrait for BackupCommand {
             .map_err(|e| {
                 CliError::ConfigValidation(format!("Failed to initialize runtime: {}", e))
             })?;
-        if let Some((args, (project, layout))) = stack_add {
-            return rt.block_on(create_stack(&args, project, &layout));
+        if let Some((args, (project, layout))) = project_backup_add {
+            return rt.block_on(create_project_backup(&args, project, &layout));
         }
         match job_add {
             Some((args, (project, target))) => rt.block_on(create_job(&args, project, &target)),
@@ -448,8 +450,8 @@ async fn create_job(
 
 /// What `stack add` needs before the async REST part: the project id and
 /// the layout of the deployed stack (from the agent, as `stack plan`).
-fn resolve_stack_add(
-    args: &StackAddArgs,
+fn resolve_project_backup_add(
+    args: &ProjectBackupAddArgs,
 ) -> Result<(i32, backup_core::stack::StackLayout), Box<dyn std::error::Error>> {
     let project = match args.project {
         Some(id) => id,
@@ -469,9 +471,9 @@ fn resolve_stack_add(
     Ok((project, layout))
 }
 
-/// The `POST /api/v1/backups/stacks` body for a layout.
-fn stack_body(
-    args: &StackAddArgs,
+/// The `POST /api/v1/backups/projects` body for a layout.
+fn project_backup_body(
+    args: &ProjectBackupAddArgs,
     project: i32,
     destination_id: i32,
     layout: &backup_core::stack::StackLayout,
@@ -499,8 +501,8 @@ fn stack_body(
     body
 }
 
-async fn create_stack(
-    args: &StackAddArgs,
+async fn create_project_backup(
+    args: &ProjectBackupAddArgs,
     project: i32,
     layout: &backup_core::stack::StackLayout,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -509,8 +511,8 @@ async fn create_stack(
     let base_url = resolve_stacker_base_url(&creds);
     let client = StackerClient::new(&base_url, &creds.access_token);
     let destination_id = resolve_destination_id(&client, &args.destination).await?;
-    let body = stack_body(args, project, destination_id, layout);
-    let response = client.create_backup_stack(&body).await?;
+    let body = project_backup_body(args, project, destination_id, layout);
+    let response = client.create_project_backup(&body).await?;
     print_result(response, "Server rejected the stack").await
 }
 
@@ -1050,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn stack_body_sends_every_item_with_its_source_name_and_only_given_options() {
+    fn project_backup_body_sends_every_item_with_its_source_name_and_only_given_options() {
         let layout = backup_core::stack::StackLayout {
             items: vec![
                 backup_core::stack::StackItem {
@@ -1068,11 +1070,11 @@ mod tests {
             ],
             skipped: vec![],
         };
-        let args = StackAddArgs {
+        let args = ProjectBackupAddArgs {
             retention_daily: Some(3),
             ..Default::default()
         };
-        let body = stack_body(&args, 892, 1, &layout);
+        let body = project_backup_body(&args, 892, 1, &layout);
         assert_eq!(body["projectId"], 892);
         assert_eq!(body["destinationId"], 1);
         assert_eq!(body["name"], "stack");

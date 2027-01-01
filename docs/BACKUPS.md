@@ -147,37 +147,37 @@ labels). It reads only. Rules (`backup_core::stack::plan_stack`):
   again on deploy;
 - `--exclude <id>` leaves an item out.
 
-### Running a stack backup
+### Project backup: running the whole stack
 
 ```bash
 # Create it from the plan above (same --image / --exclude); the layout is
 # fixed at this point, one item job per item.
-stacker backup stack add --destination storage [--name nightly] [--image shop/api:local] \
+stacker backup project add --destination storage [--name nightly] [--image shop/api:local] \
   [--exclude volume:shop_cache] [--schedule "0 3 * * *"] [--retention-daily 7] [--retention-weekly 4]
-stacker backup stack list
-stacker backup stack run --id <stack id>      # now; the schedule runs it too
-stacker backup stack runs --id <stack id>     # status, manifest, item runs
-stacker backup stack delete --id <stack id>   # archives stay in storage
+stacker backup project list
+stacker backup project run --id <project backup id>      # now; the schedule runs it too
+stacker backup project runs --id <project backup id>     # status, manifest, item runs
+stacker backup project delete --id <project backup id>   # archives stay in storage
 ```
 
-- A stack is a set of ordinary backup jobs (`backup_job.stack_id`), one per
-  item. Item jobs are disabled: only the stack schedules them, and `job
-  update` / `job delete` on one is refused (change or delete the stack).
-- A stack run queues one backup run per item, each with its own short-lived
-  storage token, and records a manifest: `{format, stack, projectId,
+- A project backup is a set of ordinary backup jobs (`backup_job.project_backup_id`), one per
+  item. Item jobs are disabled: only the project backup schedules them, and `job
+  update` / `job delete` on one is refused (change or delete the project backup).
+- A project backup run queues one backup run per item, each with its own short-lived
+  storage token, and records a manifest: `{format, projectBackup, projectId,
   deploymentHash, items: [{id, source, target, database, jobId, runId}]}`.
   Archive ids, sizes and checksums are on the item runs.
-- Status of a stack run, from its item runs: `running` while any is pending
+- Status of a project backup run, from its item runs: `running` while any is pending
   or running; `completed` when none failed; `partial` when some failed and
   some were stored; `failed` when none was stored.
 - An empty or missing volume is `empty`, a warning and not a failure (the
   dump's message "the volume is empty or does not exist"); it does not make a
-  stack run partial. The same holds for a single volume job.
-- Retention (`--retention-daily/--retention-weekly`) counts whole stack runs
-  that are `completed` or `partial`; a pruned stack run takes all its item
+  project backup run partial. The same holds for a single volume job.
+- Retention (`--retention-daily/--retention-weekly`) counts whole project backup runs
+  that are `completed` or `partial`; a pruned project backup run takes all its item
   archives with it.
 
-Restoring a stack run (stop, restore by manifest, start) is the next step.
+Restoring a project backup run (stop, restore by manifest, start) is the next step.
 
 ## Project rules
 

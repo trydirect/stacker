@@ -1,9 +1,9 @@
-//! Whole-stack backup runs (S2b): a stack run queues one ordinary backup run
+//! Whole-stack backup runs (S2b): a project backup run queues one ordinary backup run
 //! per item job, records a manifest, and derives its status from the item
-//! runs. Retention keeps or prunes stack runs as a whole.
+//! runs. Retention keeps or prunes project backup runs as a whole.
 
 use crate::db;
-use crate::models::{BackupDestination, BackupJob, BackupStack, BackupStackRun};
+use crate::models::{BackupDestination, BackupJob, ProjectBackup, ProjectBackupRun};
 use crate::services::agent_dispatcher::AgentDispatcher;
 use crate::services::backup::{dump_command_params, dump_plan_for, with_backup_token, PlanAuth};
 use serde_json::{json, Value};
@@ -22,17 +22,17 @@ pub fn is_empty_volume_error(error: &str) -> bool {
     error.contains(EMPTY_VOLUME_MARKER)
 }
 
-/// The manifest of a stack run: which item is which run, in layout order.
+/// The manifest of a project backup run: which item is which run, in layout order.
 /// Archive ids, sizes and checksums live on the item runs; restore (S3)
 /// reads both.
 pub fn manifest(
-    stack: &BackupStack,
+    stack: &ProjectBackup,
     deployment_hash: &str,
     items: &[(BackupJob, Option<String>, Option<i32>)],
 ) -> Value {
     json!({
         "format": MANIFEST_FORMAT,
-        "stack": { "id": stack.id, "name": stack.name },
+        "projectBackup": { "id": stack.id, "name": stack.name },
         "projectId": stack.project_id,
         "deploymentHash": deployment_hash,
         "items": items
@@ -53,35 +53,35 @@ pub fn manifest(
 /// each queued as a `backup` dump with its own short-lived storage token
 /// (`mint_token` is called once per item, as for single runs). An item that
 /// cannot be queued is marked failed with the reason; the others still run.
-pub async fn start_stack_run<F, Fut>(
+pub async fn start_project_backup_run<F, Fut>(
     pool: &PgPool,
-    stack: &BackupStack,
+    stack: &ProjectBackup,
     deployment_id: i32,
     deployment_hash: &str,
     destination: &BackupDestination,
     mint_token: F,
-) -> Result<BackupStackRun, String>
+) -> Result<ProjectBackupRun, String>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
-    let jobs = db::backup::list_stack_jobs(pool, stack.id).await?;
+    let jobs = db::backup::list_project_backup_jobs(pool, stack.id).await?;
     if jobs.is_empty() {
-        return Err("backup stack has no items".to_string());
+        return Err("project backup has no items".to_string());
     }
-    let item_ids = db::backup::list_stack_item_jobs(pool, stack.id).await?;
+    let item_ids = db::backup::list_project_backup_item_jobs(pool, stack.id).await?;
     let item_of = |job_id: i32| {
         item_ids
             .iter()
             .find(|i| i.id == job_id)
-            .and_then(|i| i.stack_item.clone())
+            .and_then(|i| i.item.clone())
     };
 
     let pending: Vec<(BackupJob, Option<String>, Option<i32>)> = jobs
         .iter()
         .map(|job| (job.clone(), item_of(job.id), None))
         .collect();
-    let stack_run = db::backup::insert_stack_run(
+    let project_backup_run = db::backup::insert_project_backup_run(
         pool,
         stack.id,
         stack.project_id,
@@ -92,8 +92,13 @@ where
     let dispatcher = AgentDispatcher::new(pool);
     let mut recorded = Vec::with_capacity(jobs.len());
     for job in jobs {
-        let run =
-            db::backup::insert_run_in_stack(pool, job.id, job.project_id, stack_run.id).await?;
+        let run = db::backup::insert_run_in_project_backup(
+            pool,
+            job.id,
+            job.project_id,
+            project_backup_run.id,
+        )
+        .await?;
         let queued = async {
             let plan = dump_plan_for(&job, destination, PlanAuth::PerRunToken)?;
             let token = mint_token().await?;
@@ -105,7 +110,7 @@ where
         }
         .await;
         if let Err(error) = queued {
-            tracing::warn!(run_id = run.id, stack_run_id = stack_run.id, %error, "stack item not queued");
+            tracing::warn!(run_id = run.id, project_backup_run_id = project_backup_run.id, %error, "project backup item not queued");
             db::backup::mark_run_failed(pool, run.id, &error).await?;
         }
         let item = item_of(job.id);
@@ -113,28 +118,30 @@ where
     }
 
     let manifest = manifest(stack, deployment_hash, &recorded);
-    db::backup::set_stack_run_manifest(pool, stack_run.id, &manifest).await?;
-    db::backup::refresh_stack_run_status(pool, stack_run.id).await?;
-    db::backup::fetch_stack_run(pool, stack_run.id)
+    db::backup::set_project_backup_run_manifest(pool, project_backup_run.id, &manifest).await?;
+    db::backup::refresh_project_backup_run_status(pool, project_backup_run.id).await?;
+    db::backup::fetch_project_backup_run(pool, project_backup_run.id)
         .await?
-        .ok_or_else(|| "backup stack run vanished".to_string())
+        .ok_or_else(|| "project backup run vanished".to_string())
 }
 
-/// After an item run reached a final state: refresh its stack run, if any.
+/// After an item run reached a final state: refresh its project backup run, if any.
 pub async fn on_item_run_final(pool: &PgPool, run_id: i32) {
-    match db::backup::run_stack_run_id(pool, run_id).await {
-        Ok(Some(stack_run_id)) => {
-            if let Err(e) = db::backup::refresh_stack_run_status(pool, stack_run_id).await {
-                tracing::warn!(run_id, stack_run_id, error = %e, "failed to refresh backup stack run");
+    match db::backup::run_project_backup_run_id(pool, run_id).await {
+        Ok(Some(project_backup_run_id)) => {
+            if let Err(e) =
+                db::backup::refresh_project_backup_run_status(pool, project_backup_run_id).await
+            {
+                tracing::warn!(run_id, project_backup_run_id, error = %e, "failed to refresh project backup run");
             }
         }
         Ok(None) => {}
-        Err(e) => tracing::warn!(run_id, error = %e, "failed to look up backup stack run"),
+        Err(e) => tracing::warn!(run_id, error = %e, "failed to look up project backup run"),
     }
 }
 
-/// `BackupStackRun` feeds the retention policy in `backup-core`.
-impl backup_core::RetentionRun for BackupStackRun {
+/// `ProjectBackupRun` feeds the retention policy in `backup-core`.
+impl backup_core::RetentionRun for ProjectBackupRun {
     type Id = i32;
     fn id(&self) -> i32 {
         self.id
@@ -152,9 +159,9 @@ mod tests {
     use super::*;
     use chrono::{Duration, TimeZone, Utc};
 
-    fn stack() -> BackupStack {
+    fn stack() -> ProjectBackup {
         let t = Utc.with_ymd_and_hms(2027, 1, 1, 3, 0, 0).unwrap();
-        BackupStack {
+        ProjectBackup {
             id: 7,
             user_id: "u".to_string(),
             project_id: 892,
@@ -216,7 +223,7 @@ mod tests {
         ];
         let m = manifest(&stack(), "deployment_abc", &items);
         assert_eq!(m["format"], MANIFEST_FORMAT);
-        assert_eq!(m["stack"]["name"], "nightly");
+        assert_eq!(m["projectBackup"]["name"], "nightly");
         assert_eq!(m["deploymentHash"], "deployment_abc");
         assert_eq!(m["items"][0]["id"], "db:db");
         assert_eq!(m["items"][0]["runId"], 101);
@@ -225,12 +232,12 @@ mod tests {
     }
 
     #[test]
-    fn test_stack_runs_feed_retention_one_per_day() {
+    fn test_project_backup_runs_feed_retention_one_per_day() {
         let t = Utc.with_ymd_and_hms(2027, 1, 10, 3, 0, 0).unwrap();
-        let runs: Vec<BackupStackRun> = (0..3)
-            .map(|d| BackupStackRun {
+        let runs: Vec<ProjectBackupRun> = (0..3)
+            .map(|d| ProjectBackupRun {
                 id: d + 1,
-                stack_id: 7,
+                project_backup_id: 7,
                 project_id: 892,
                 status: "completed".to_string(),
                 manifest: json!({}),
@@ -238,7 +245,7 @@ mod tests {
                 finished_at: Some(t - Duration::days(i64::from(d))),
             })
             .collect();
-        // Keep 2 days, no weeks: the oldest stack run goes.
+        // Keep 2 days, no weeks: the oldest project backup run goes.
         assert_eq!(backup_core::runs_to_prune(&runs, 2, 0), vec![3]);
     }
 }

@@ -398,7 +398,7 @@ pub async fn report_handler(
                             (*run_id, "completed".to_string())
                         }
                         BackupReport::DumpFailed { run_id, error }
-                            if crate::services::backup_stack::is_empty_volume_error(error) =>
+                            if crate::services::project_backup::is_empty_volume_error(error) =>
                         {
                             // An empty (or missing) volume: a warning, not a
                             // failure (decision 2027-01-01).
@@ -430,12 +430,12 @@ pub async fn report_handler(
                     let success = match &report {
                         BackupReport::Dumped { .. } | BackupReport::Restored { .. } => true,
                         BackupReport::DumpFailed { error, .. } => {
-                            crate::services::backup_stack::is_empty_volume_error(error)
+                            crate::services::project_backup::is_empty_volume_error(error)
                         }
                         BackupReport::RestoreFailed { .. } => false,
                     };
-                    // An item of a whole-stack run: refresh the stack run.
-                    crate::services::backup_stack::on_item_run_final(pool, run_id).await;
+                    // An item of a whole-project backup run: refresh the project backup run.
+                    crate::services::project_backup::on_item_run_final(pool, run_id).await;
                     // Emit backup.succeeded / backup.failed to the project's channels.
                     if let Ok(Some(run)) = db::backup::fetch_run(pool, run_id).await {
                         if let Ok(Some(job)) = db::backup::fetch_job(pool, run.job_id).await {

@@ -120,23 +120,23 @@ async fn tick(pool: &PgPool) -> Result<(), String> {
         }
     }
 
-    tick_stacks(pool, now, token.as_ref().ok()).await?;
+    tick_project_backups(pool, now, token.as_ref().ok()).await?;
     Ok(())
 }
 
-/// Whole-stack backups (S2b): retention per stack run, then a new stack run
+/// Whole-stack backups (S2b): retention per project backup run, then a new project backup run
 /// when the stack's schedule is due. Item jobs are disabled, so the loop
 /// above never runs or prunes them on their own.
-async fn tick_stacks(
+async fn tick_project_backups(
     pool: &PgPool,
     now: DateTime<Utc>,
     token: Option<&backup_service::TokenEndpoint>,
 ) -> Result<(), String> {
-    let stacks = db::backup::list_enabled_stacks(pool).await?;
+    let stacks = db::backup::list_enabled_project_backups(pool).await?;
     for stack in stacks {
-        apply_stack_retention(pool, &stack).await;
+        apply_project_backup_retention(pool, &stack).await;
 
-        let last_run = db::backup::last_stack_run_at(pool, stack.id)
+        let last_run = db::backup::last_project_backup_run_at(pool, stack.id)
             .await?
             .unwrap_or(stack.created_at);
         if !is_due(&stack.schedule, last_run, now) {
@@ -144,7 +144,7 @@ async fn tick_stacks(
         }
         let Some(token) = token else {
             tracing::warn!(
-                stack_id = stack.id,
+                project_backup_id = stack.id,
                 "backup token endpoint not configured; skipping due stack backup"
             );
             continue;
@@ -154,7 +154,7 @@ async fn tick_stacks(
             .unwrap_or_default();
         let Some(deployment) = deployments.into_iter().next() else {
             tracing::warn!(
-                stack_id = stack.id,
+                project_backup_id = stack.id,
                 "project has no deployment; skipping stack backup"
             );
             continue;
@@ -164,13 +164,13 @@ async fn tick_stacks(
             .unwrap_or(None)
         else {
             tracing::warn!(
-                stack_id = stack.id,
+                project_backup_id = stack.id,
                 "destination missing; skipping stack backup"
             );
             continue;
         };
         let mint = || backup_service::mint_run_token(&dest, token);
-        match crate::services::backup_stack::start_stack_run(
+        match crate::services::project_backup::start_project_backup_run(
             pool,
             &stack,
             deployment.id,
@@ -181,26 +181,30 @@ async fn tick_stacks(
         .await
         {
             Ok(run) => tracing::info!(
-                stack_id = stack.id,
-                stack_run_id = run.id,
+                project_backup_id = stack.id,
+                project_backup_run_id = run.id,
                 "scheduled stack backup queued"
             ),
             Err(err) => {
-                tracing::warn!(stack_id = stack.id, "failed to queue stack backup: {}", err)
+                tracing::warn!(
+                    project_backup_id = stack.id,
+                    "failed to queue stack backup: {}",
+                    err
+                )
             }
         }
     }
     Ok(())
 }
 
-/// Retention for a stack (B2 rules, applied to whole stack runs): a pruned
-/// stack run takes all its item runs and their archives with it.
-async fn apply_stack_retention(pool: &PgPool, stack: &crate::models::BackupStack) {
-    let runs = match db::backup::list_finished_stack_runs(pool, stack.id).await {
+/// Retention for a stack (B2 rules, applied to whole project backup runs): a pruned
+/// project backup run takes all its item runs and their archives with it.
+async fn apply_project_backup_retention(pool: &PgPool, stack: &crate::models::ProjectBackup) {
+    let runs = match db::backup::list_finished_project_backup_runs(pool, stack.id).await {
         Ok(runs) => runs,
         Err(err) => {
             tracing::warn!(
-                stack_id = stack.id,
+                project_backup_id = stack.id,
                 "stack retention listing failed: {}",
                 err
             );
@@ -217,20 +221,26 @@ async fn apply_stack_retention(pool: &PgPool, stack: &crate::models::BackupStack
     }
 
     let mut file_ids = Vec::new();
-    for stack_run_id in &to_prune {
-        if let Ok(items) = db::backup::list_runs_of_stack_run(pool, *stack_run_id).await {
+    for project_backup_run_id in &to_prune {
+        if let Ok(items) =
+            db::backup::list_runs_of_project_backup_run(pool, *project_backup_run_id).await
+        {
             file_ids.extend(items.into_iter().filter_map(|r| r.remote_file_id));
         }
     }
     delete_archives(pool, stack.destination_id, &file_ids).await;
 
-    match db::backup::mark_stack_runs_pruned(pool, &to_prune).await {
+    match db::backup::mark_project_backup_runs_pruned(pool, &to_prune).await {
         Ok(()) => tracing::info!(
-            stack_id = stack.id,
+            project_backup_id = stack.id,
             pruned = to_prune.len(),
             "stack retention applied"
         ),
-        Err(err) => tracing::warn!(stack_id = stack.id, "stack retention prune failed: {}", err),
+        Err(err) => tracing::warn!(
+            project_backup_id = stack.id,
+            "stack retention prune failed: {}",
+            err
+        ),
     }
 }
 

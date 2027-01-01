@@ -57,10 +57,10 @@ pub struct BackupRun {
     pub created_at: DateTime<Utc>,
 }
 
-/// A whole-stack backup: a set of item jobs (`backup_job.stack_id`), run and
+/// A whole-stack backup: a set of item jobs (`backup_job.project_backup_id`), run and
 /// pruned together on the stack's schedule.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct BackupStack {
+pub struct ProjectBackup {
     pub id: i32,
     pub user_id: String,
     pub project_id: i32,
@@ -75,11 +75,11 @@ pub struct BackupStack {
 }
 
 /// One run of a stack: its manifest and the aggregate status of its item
-/// runs (`backup_run.stack_run_id`).
+/// runs (`backup_run.project_backup_run_id`).
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct BackupStackRun {
+pub struct ProjectBackupRun {
     pub id: i32,
-    pub stack_id: i32,
+    pub project_backup_id: i32,
     pub project_id: i32,
     /// `running` | `completed` | `partial` | `failed` | `pruned`.
     pub status: String,
@@ -90,9 +90,9 @@ pub struct BackupStackRun {
 
 /// An item job of a stack with its layout id.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct BackupStackItemJob {
+pub struct ProjectBackupItemJob {
     pub id: i32,
-    pub stack_item: Option<String>,
+    pub item: Option<String>,
     pub source: String,
     pub target: String,
     pub database: Option<String>,

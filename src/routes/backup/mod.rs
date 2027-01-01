@@ -10,7 +10,7 @@ use crate::models;
 use crate::routes::project::access::{self, Need};
 use actix_web::{delete, get, patch, post, web, Responder, Result};
 
-pub mod stack;
+pub mod project_backup;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -106,14 +106,14 @@ async fn fetch_owned_job(
 
 /// An item job of a whole-stack backup is managed through its stack: on its
 /// own, enabling it would schedule it twice and deleting it would leave a
-/// hole in every later stack run.
-async fn refuse_stack_item(pool: &PgPool, job_id: i32) -> Result<(), actix_web::Error> {
-    match db::backup::job_stack_id(pool, job_id)
+/// hole in every later project backup run.
+async fn refuse_project_backup_item(pool: &PgPool, job_id: i32) -> Result<(), actix_web::Error> {
+    match db::backup::job_project_backup_id(pool, job_id)
         .await
         .map_err(JsonResponse::internal_server_error)?
     {
-        Some(stack_id) => Err(JsonResponse::bad_request(format!(
-            "this job is an item of backup stack {stack_id}: change or delete the stack"
+        Some(project_backup_id) => Err(JsonResponse::bad_request(format!(
+            "this job is an item of project backup {project_backup_id}: change or delete the stack"
         ))),
         None => Ok(()),
     }
@@ -286,7 +286,7 @@ pub async fn update_job(
 ) -> Result<impl Responder> {
     let id = path.into_inner();
     let existing = fetch_owned_job(pg_pool.get_ref(), &user, id).await?;
-    refuse_stack_item(pg_pool.get_ref(), id).await?;
+    refuse_project_backup_item(pg_pool.get_ref(), id).await?;
 
     let source = existing.source.clone();
     let target = body
@@ -330,7 +330,7 @@ pub async fn delete_job(
 ) -> Result<impl Responder> {
     let id = path.into_inner();
     fetch_owned_job(pg_pool.get_ref(), &user, id).await?;
-    refuse_stack_item(pg_pool.get_ref(), id).await?;
+    refuse_project_backup_item(pg_pool.get_ref(), id).await?;
     db::backup::delete_job(pg_pool.get_ref(), id)
         .await
         .map_err(JsonResponse::internal_server_error)?;

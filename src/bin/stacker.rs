@@ -691,6 +691,11 @@ enum BackupCommands {
         #[command(subcommand)]
         command: BackupStackCommands,
     },
+    /// Project backup: every database, volume, the project files and chosen images, together
+    Project {
+        #[command(subcommand)]
+        command: BackupProjectCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -710,12 +715,16 @@ enum BackupStackCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Create a stack backup from the plan: one item per database, volume, the project files and --image
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupProjectCommands {
+    /// Create a project backup from `backup stack plan`: one item per database, volume, the project files and --image
     Add {
         /// Destination id or name (see `stacker backup destinations`)
         #[arg(long)]
         destination: String,
-        /// Stack backup name [default: stack]
+        /// Project backup name [default: stack]
         #[arg(long)]
         name: Option<String>,
         /// Deployment hash [default: the current deployment lock]
@@ -730,33 +739,33 @@ enum BackupStackCommands {
         /// Cron schedule [server default: "0 3 * * *"]
         #[arg(long)]
         schedule: Option<String>,
-        /// Daily stack runs to keep [server default: 7]
+        /// Daily project backup runs to keep [server default: 7]
         #[arg(long = "retention-daily")]
         retention_daily: Option<i32>,
-        /// Weekly stack runs to keep [server default: 4]
+        /// Weekly project backup runs to keep [server default: 4]
         #[arg(long = "retention-weekly")]
         retention_weekly: Option<i32>,
         /// Project id [default: the current deployment's project]
         #[arg(long)]
         project: Option<i32>,
     },
-    /// List stack backups with their items
+    /// List project backups with their items
     List,
-    /// Start a stack run now (one backup per item)
+    /// Run a project backup now (one backup per item)
     Run {
-        /// Stack id
+        /// Project backup id
         #[arg(long)]
         id: i32,
     },
-    /// List a stack's runs: status (completed, partial, failed), manifest, item runs
+    /// List a project backup's runs: status (completed, partial, failed), manifest, item runs
     Runs {
-        /// Stack id
+        /// Project backup id
         #[arg(long)]
         id: i32,
     },
-    /// Delete a stack backup with its item jobs and run history (archives stay in storage)
+    /// Delete a project backup with its item jobs and run history (archives stay in storage)
     Delete {
-        /// Stack id
+        /// Project backup id
         #[arg(long)]
         id: i32,
     },
@@ -2782,7 +2791,9 @@ fn get_command(
                         },
                     ),
                 ),
-                BackupStackCommands::Add {
+            },
+            BackupCommands::Project { command } => match command {
+                BackupProjectCommands::Add {
                     destination,
                     name,
                     deployment,
@@ -2793,8 +2804,8 @@ fn get_command(
                     retention_weekly,
                     project,
                 } => Box::new(
-                    stacker::console::commands::cli::backup::BackupCommand::stack_add(
-                        stacker::console::commands::cli::backup::StackAddArgs {
+                    stacker::console::commands::cli::backup::BackupCommand::project_backup_add(
+                        stacker::console::commands::cli::backup::ProjectBackupAddArgs {
                             plan: stacker::console::commands::cli::backup::StackPlanArgs {
                                 deployment,
                                 images,
@@ -2810,17 +2821,19 @@ fn get_command(
                         },
                     ),
                 ),
-                BackupStackCommands::List => {
-                    Box::new(stacker::console::commands::cli::backup::BackupCommand::stack_list())
-                }
-                BackupStackCommands::Run { id } => {
-                    Box::new(stacker::console::commands::cli::backup::BackupCommand::stack_run(id))
-                }
-                BackupStackCommands::Runs { id } => {
-                    Box::new(stacker::console::commands::cli::backup::BackupCommand::stack_runs(id))
-                }
-                BackupStackCommands::Delete { id } => Box::new(
-                    stacker::console::commands::cli::backup::BackupCommand::stack_delete(id),
+                BackupProjectCommands::List => Box::new(
+                    stacker::console::commands::cli::backup::BackupCommand::project_backup_list(),
+                ),
+                BackupProjectCommands::Run { id } => Box::new(
+                    stacker::console::commands::cli::backup::BackupCommand::project_backup_run(id),
+                ),
+                BackupProjectCommands::Runs { id } => Box::new(
+                    stacker::console::commands::cli::backup::BackupCommand::project_backup_runs(id),
+                ),
+                BackupProjectCommands::Delete { id } => Box::new(
+                    stacker::console::commands::cli::backup::BackupCommand::project_backup_delete(
+                        id,
+                    ),
                 ),
             },
         },
