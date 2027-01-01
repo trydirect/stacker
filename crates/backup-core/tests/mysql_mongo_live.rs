@@ -147,10 +147,24 @@ fn mysql_round_trip(tag: &str, database: &str) {
         ],
     );
     let pw = format!("-p{MYSQL_PW}");
+    // The image's first start runs a temporary server on the socket only
+    // (`--skip-networking`), then restarts; only the final server answers
+    // over TCP, so a TCP `select 1` means initialisation is done.
     wait_until("mysql", || {
-        exec(&c.0, &["mysql", "-uroot", &pw, "-e", "select 1"])
-            .status
-            .success()
+        exec(
+            &c.0,
+            &[
+                "mysql",
+                "-uroot",
+                &pw,
+                "-h127.0.0.1",
+                "--protocol=TCP",
+                "-e",
+                "select 1",
+            ],
+        )
+        .status
+        .success()
     });
     mysql(
         &c.0,
