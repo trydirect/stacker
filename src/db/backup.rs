@@ -717,3 +717,50 @@ pub async fn mark_project_backup_runs_pruned(pool: &PgPool, ids: &[i32]) -> Resu
         .await
         .map_err(|e| format!("Failed to commit prune: {}", e))
 }
+
+/// Finished project backup runs with archives whose manifest is not in the
+/// storage yet (the scheduler uploads it; recent runs only).
+pub async fn list_project_backup_runs_without_manifest_file(
+    pool: &PgPool,
+    project_backup_id: i32,
+) -> Result<Vec<ProjectBackupRun>, String> {
+    sqlx::query_as::<_, ProjectBackupRun>(
+        r#"
+        SELECT * FROM project_backup_run
+        WHERE project_backup_id = $1
+          AND status IN ('completed', 'partial')
+          AND manifest_file_id IS NULL
+          AND created_at > NOW() - INTERVAL '7 days'
+        ORDER BY id ASC
+        LIMIT 20
+        "#,
+    )
+    .bind(project_backup_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| {
+        format!(
+            "Failed to list project backup runs without a manifest file: {}",
+            e
+        )
+    })
+}
+
+/// Record the manifest as stored: its final content and its file id.
+pub async fn set_project_backup_run_manifest_file(
+    pool: &PgPool,
+    id: i32,
+    manifest: &serde_json::Value,
+    manifest_file_id: &str,
+) -> Result<(), String> {
+    sqlx::query(
+        r#"UPDATE project_backup_run SET manifest = $2, manifest_file_id = $3 WHERE id = $1"#,
+    )
+    .bind(id)
+    .bind(manifest)
+    .bind(manifest_file_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(|e| format!("Failed to record the project backup manifest file: {}", e))
+}

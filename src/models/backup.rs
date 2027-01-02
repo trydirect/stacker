@@ -86,6 +86,8 @@ pub struct ProjectBackupRun {
     pub manifest: serde_json::Value,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// The manifest's file in the backup storage, once uploaded.
+    pub manifest_file_id: Option<String>,
 }
 
 /// An item job of a stack with its layout id.

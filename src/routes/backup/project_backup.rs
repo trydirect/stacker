@@ -48,6 +48,7 @@ fn project_backup_run_json(run: &models::ProjectBackupRun, items: &[models::Back
         "manifest": run.manifest,
         "createdAt": run.created_at,
         "finishedAt": run.finished_at,
+        "manifestFileId": run.manifest_file_id,
         "runs": items.iter().map(run_response).collect::<Vec<_>>(),
     })
 }

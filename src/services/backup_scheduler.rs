@@ -135,6 +135,7 @@ async fn tick_project_backups(
     let stacks = db::backup::list_enabled_project_backups(pool).await?;
     for stack in stacks {
         apply_project_backup_retention(pool, &stack).await;
+        upload_pending_manifests(pool, &stack).await;
 
         let last_run = db::backup::last_project_backup_run_at(pool, stack.id)
             .await?
@@ -227,6 +228,12 @@ async fn apply_project_backup_retention(pool: &PgPool, stack: &crate::models::Pr
         {
             file_ids.extend(items.into_iter().filter_map(|r| r.remote_file_id));
         }
+        // The run's manifest in the storage goes with its archives.
+        if let Ok(Some(run)) =
+            db::backup::fetch_project_backup_run(pool, *project_backup_run_id).await
+        {
+            file_ids.extend(run.manifest_file_id);
+        }
     }
     delete_archives(pool, stack.destination_id, &file_ids).await;
 
@@ -244,28 +251,77 @@ async fn apply_project_backup_retention(pool: &PgPool, stack: &crate::models::Pr
     }
 }
 
+/// Upload the manifests of finished runs that are not in the storage yet.
+/// Retried on every tick until it works (recent runs only); a failure is
+/// logged and never blocks the schedule.
+async fn upload_pending_manifests(pool: &PgPool, stack: &crate::models::ProjectBackup) {
+    let runs =
+        match db::backup::list_project_backup_runs_without_manifest_file(pool, stack.id).await {
+            Ok(runs) if !runs.is_empty() => runs,
+            Ok(_) => return,
+            Err(err) => {
+                tracing::warn!(
+                    project_backup_id = stack.id,
+                    "manifest listing failed: {}",
+                    err
+                );
+                return;
+            }
+        };
+    let Some(mut client) = storage_client(pool, stack.destination_id).await else {
+        return;
+    };
+    for run in runs {
+        match crate::services::project_backup::upload_manifest(pool, &mut client, &run).await {
+            Ok(file_id) => tracing::info!(
+                project_backup_run_id = run.id,
+                file_id,
+                "project backup manifest stored"
+            ),
+            Err(err) => tracing::warn!(
+                project_backup_run_id = run.id,
+                "project backup manifest not stored: {}",
+                err
+            ),
+        }
+    }
+}
+
+/// A storage client for a destination with Stacker's storage credentials
+/// (the ones archives are uploaded with), or `None` when not configured.
+async fn storage_client(
+    pool: &PgPool,
+    destination_id: i32,
+) -> Option<crate::services::storage::StorageClient> {
+    let token = backup_service::TokenEndpoint::from_env().ok()?;
+    let client_id = std::env::var("BACKUP_CLIENT_ID").unwrap_or_default();
+    let client_secret = std::env::var("BACKUP_CLIENT_SECRET").unwrap_or_default();
+    if client_id.is_empty() || client_secret.is_empty() {
+        return None;
+    }
+    let dest = db::backup::fetch_destination(pool, destination_id)
+        .await
+        .ok()??;
+    Some(
+        crate::services::storage::StorageClient::new(
+            &dest.endpoint,
+            &token.url,
+            &client_id,
+            &client_secret,
+        )
+        .with_scope(&token.scope),
+    )
+}
+
 /// Delete archives from storage, best-effort (the runs are marked pruned
 /// regardless, so retention stays idempotent).
 async fn delete_archives(pool: &PgPool, destination_id: i32, file_ids: &[String]) {
     if file_ids.is_empty() {
         return;
     }
-    let token = backup_service::TokenEndpoint::from_env();
-    let client_id = std::env::var("BACKUP_CLIENT_ID").unwrap_or_default();
-    let client_secret = std::env::var("BACKUP_CLIENT_SECRET").unwrap_or_default();
-    let (Ok(token), false) = (&token, client_id.is_empty()) else {
+    let Some(mut client) = storage_client(pool, destination_id).await else {
         return;
     };
-    let Ok(Some(dest)) = db::backup::fetch_destination(pool, destination_id).await else {
-        return;
-    };
-    let mut client = crate::services::storage::StorageClient::new(
-        &dest.endpoint,
-        &token.url,
-        &client_id,
-        &client_secret,
-    )
-    .with_scope(&token.scope);
     for file_id in file_ids {
         if let Err(err) = client.delete_file(file_id).await {
             tracing::warn!(file_id, "failed to delete pruned archive: {}", err);

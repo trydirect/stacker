@@ -332,6 +332,67 @@ pub fn backup_report(
     })
 }
 
+/// Header the storage keeps verbatim next to each stored file and returns
+/// with its info; it never parses the value (an opaque, client-owned string).
+pub const STORAGE_METADATA_HEADER: &str = "X-Syncopia-Metadata";
+/// The storage refuses longer metadata values (printable ASCII only).
+pub const STORAGE_METADATA_MAX_BYTES: usize = 8 * 1024;
+/// Format of the metadata Stacker attaches to a backup archive.
+pub const ARCHIVE_METADATA_SCHEMA: &str = "stacker.backup/v1";
+/// Format of the metadata Stacker attaches to a project backup manifest.
+pub const MANIFEST_METADATA_SCHEMA: &str = "stacker.project-backup-manifest/v1";
+
+/// What an archive is, for the storage's metadata header. Identifiers only:
+/// the storage keeps it unencrypted, so never a secret, an env value or file
+/// contents.
+pub fn archive_metadata(
+    job: &BackupJob,
+    run_id: i32,
+    project_backup_run_id: Option<i32>,
+    item: Option<&str>,
+) -> Value {
+    json!({
+        "schema": ARCHIVE_METADATA_SCHEMA,
+        "runId": run_id,
+        "jobId": job.id,
+        "projectId": job.project_id,
+        "projectBackupRunId": project_backup_run_id,
+        "item": item,
+        "source": job.source,
+        "target": job.target,
+        "database": job.database,
+    })
+}
+
+/// The header value for metadata: base64 of compact JSON (printable ASCII,
+/// as the storage requires). Refuses a value the storage would refuse.
+pub fn encode_storage_metadata(metadata: &Value) -> Result<String, String> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(metadata.to_string());
+    if encoded.len() > STORAGE_METADATA_MAX_BYTES {
+        return Err(format!(
+            "storage metadata is {} bytes, the storage keeps at most {}",
+            encoded.len(),
+            STORAGE_METADATA_MAX_BYTES
+        ));
+    }
+    Ok(encoded)
+}
+
+/// Attach the archive's metadata to a dump plan's upload. Best effort: a
+/// value the storage would refuse is left out (the upload itself matters
+/// more), with a warning.
+pub fn with_archive_metadata(mut plan: DumpPlan, metadata: &Value) -> DumpPlan {
+    match encode_storage_metadata(metadata) {
+        Ok(value) => plan
+            .upload
+            .headers
+            .push((STORAGE_METADATA_HEADER.to_string(), value)),
+        Err(error) => tracing::warn!(%error, "archive metadata left out"),
+    }
+    plan
+}
+
 /// Create a pending run for `job` and queue the dump command to the agent on
 /// `deployment_id`. Returns the run id and the queued command id.
 pub async fn enqueue_backup_run(
@@ -343,6 +404,7 @@ pub async fn enqueue_backup_run(
 ) -> Result<(i32, String), String> {
     let plan = dump_plan_for(job, destination, PlanAuth::PerRunToken)?;
     let run = db::backup::insert_run(pool, job.id, job.project_id).await?;
+    let plan = with_archive_metadata(plan, &archive_metadata(job, run.id, None, None));
     let params = with_backup_token(dump_command_params(run.id, &plan), run_token);
 
     let dispatcher = AgentDispatcher::new(pool);
@@ -736,5 +798,64 @@ mod tests {
         let params = json!({"action": "restore"});
         assert_eq!(backup_report(Some(&params), true, None), None);
         assert_eq!(backup_report(None, true, None), None);
+    }
+
+    fn decode(value: &str) -> Value {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .expect("base64");
+        serde_json::from_slice(&bytes).expect("json")
+    }
+
+    #[test]
+    fn test_archive_metadata_names_the_run_and_item_and_nothing_else() {
+        let meta = archive_metadata(
+            &job("postgres", "shop-db-1", Some("shop")),
+            41,
+            Some(9),
+            Some("db:db"),
+        );
+        assert_eq!(meta["schema"], ARCHIVE_METADATA_SCHEMA);
+        assert_eq!(meta["runId"], 41);
+        assert_eq!(meta["jobId"], 7);
+        assert_eq!(meta["projectBackupRunId"], 9);
+        assert_eq!(meta["item"], "db:db");
+        assert_eq!(meta["target"], "shop-db-1");
+        let keys: Vec<_> = meta.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys.len(),
+            9,
+            "identifiers only; a new field needs a look at what it leaks: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn test_the_dump_upload_carries_the_metadata_as_printable_base64() {
+        let job = job("volume", "shop_uploads", None);
+        let plan = dump_plan_for(&job, &destination(), PlanAuth::PerRunToken).unwrap();
+        let plan = with_archive_metadata(plan, &archive_metadata(&job, 41, None, None));
+        let (name, value) = plan.upload.headers.last().expect("metadata header");
+        assert_eq!(name, STORAGE_METADATA_HEADER);
+        // The storage keeps printable ASCII only; the agent expands `$VAR`.
+        assert!(value.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        assert!(!value.contains('$'));
+        assert_eq!(decode(value)["source"], "volume");
+        assert_eq!(decode(value)["projectBackupRunId"], Value::Null);
+    }
+
+    #[test]
+    fn test_metadata_the_storage_would_refuse_is_left_out() {
+        let big = json!({ "x": "a".repeat(STORAGE_METADATA_MAX_BYTES) });
+        assert!(encode_storage_metadata(&big).is_err());
+        let job = job("volume", "shop_uploads", None);
+        let plan = dump_plan_for(&job, &destination(), PlanAuth::PerRunToken).unwrap();
+        let before = plan.upload.headers.len();
+        let plan = with_archive_metadata(plan, &big);
+        assert_eq!(
+            plan.upload.headers.len(),
+            before,
+            "the upload goes without it"
+        );
     }
 }

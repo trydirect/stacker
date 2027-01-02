@@ -18,6 +18,10 @@ All notable changes to this project will be documented in this file.
   retention keeps or prunes whole project backup runs on the project backup's schedule.
 - Backups: a dump of an empty volume ends as `empty` (a warning), not
   `failed`.
+- Backups: every archive is uploaded with metadata the storage keeps next
+  to it (what it is: run, item, source, target; no secrets), and a finished
+  project backup run's manifest is stored next to its archives
+  (`manifestFileId`), so a restore can work from the storage alone.
 
 ### Fixed
 - Backups, volume: a dump of an empty or missing volume fails instead of
