@@ -177,6 +177,26 @@ stacker backup project delete --id <project backup id>   # archives stay in stor
   that are `completed` or `partial`; a pruned project backup run takes all its item
   archives with it.
 
+### What the storage keeps
+
+So that a restore can work from the storage alone (not only from
+Stacker's database):
+
+- Every archive is uploaded with the storage's metadata header
+  (`X-Syncopia-Metadata`): base64 of
+  `{"schema":"stacker.backup/v1", runId, jobId, projectId,
+  projectBackupRunId, item, source, target, database}`. The storage keeps it
+  verbatim next to the file and returns it with the file's info; it never
+  parses it. Identifiers only: the storage keeps metadata unencrypted, so
+  never a secret, an env value or file contents.
+- When a project backup run is `completed` or `partial`, the scheduler
+  uploads its manifest as `project-backup-manifest-<run id>.json` next to
+  the archives. It uses the same storage account and the same `device_id`
+  (the stack's agent). Each item of the manifest carries its status, archive
+  id, checksum and size. The file id is `manifestFileId` on the run. An
+  upload that fails is retried on the next tick (runs of the last 7 days).
+  Retention deletes the manifest with the run's archives.
+
 Restoring a project backup run (stop, restore by manifest, start) is the next step.
 
 ## Project rules

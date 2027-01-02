@@ -418,3 +418,45 @@ async fn project_backup_rest_create_list_get_and_the_owner_guard() {
         assert_eq!(status, code);
     }
 }
+
+#[tokio::test]
+async fn a_finished_run_waits_for_its_manifest_file_until_it_is_recorded() {
+    let Some(app) = common::spawn_app().await else {
+        return;
+    };
+    let pool = &app.db_pool;
+    let (backup_id, run, runs) = project_backup_with_run(pool).await;
+    // Running: not yet.
+    assert!(
+        db::backup::list_project_backup_runs_without_manifest_file(pool, backup_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for item in &runs {
+        db::backup::mark_run_uploaded(pool, *item, 1, "c", "f")
+            .await
+            .unwrap();
+    }
+    assert_eq!(project_backup_run_status(pool, run).await, "completed");
+    let pending = db::backup::list_project_backup_runs_without_manifest_file(pool, backup_id)
+        .await
+        .unwrap();
+    assert_eq!(pending.iter().map(|r| r.id).collect::<Vec<_>>(), vec![run]);
+
+    db::backup::set_project_backup_run_manifest_file(pool, run, &json!({"format": 1}), "m-1")
+        .await
+        .unwrap();
+    assert!(
+        db::backup::list_project_backup_runs_without_manifest_file(pool, backup_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let stored = db::backup::fetch_project_backup_run(pool, run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.manifest_file_id.as_deref(), Some("m-1"));
+    assert_eq!(stored.manifest["format"], 1);
+}
