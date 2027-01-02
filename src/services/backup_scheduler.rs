@@ -119,7 +119,158 @@ async fn tick(pool: &PgPool) -> Result<(), String> {
             Err(err) => tracing::warn!(job_id = job.id, "failed to queue backup: {}", err),
         }
     }
+
+    tick_project_backups(pool, now, token.as_ref().ok()).await?;
     Ok(())
+}
+
+/// Whole-stack backups (S2b): retention per project backup run, then a new project backup run
+/// when the stack's schedule is due. Item jobs are disabled, so the loop
+/// above never runs or prunes them on their own.
+async fn tick_project_backups(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    token: Option<&backup_service::TokenEndpoint>,
+) -> Result<(), String> {
+    let stacks = db::backup::list_enabled_project_backups(pool).await?;
+    for stack in stacks {
+        apply_project_backup_retention(pool, &stack).await;
+
+        let last_run = db::backup::last_project_backup_run_at(pool, stack.id)
+            .await?
+            .unwrap_or(stack.created_at);
+        if !is_due(&stack.schedule, last_run, now) {
+            continue;
+        }
+        let Some(token) = token else {
+            tracing::warn!(
+                project_backup_id = stack.id,
+                "backup token endpoint not configured; skipping due stack backup"
+            );
+            continue;
+        };
+        let deployments = db::deployment::fetch_by_project_id(pool, stack.project_id)
+            .await
+            .unwrap_or_default();
+        let Some(deployment) = deployments.into_iter().next() else {
+            tracing::warn!(
+                project_backup_id = stack.id,
+                "project has no deployment; skipping stack backup"
+            );
+            continue;
+        };
+        let Some(dest) = db::backup::fetch_destination(pool, stack.destination_id)
+            .await
+            .unwrap_or(None)
+        else {
+            tracing::warn!(
+                project_backup_id = stack.id,
+                "destination missing; skipping stack backup"
+            );
+            continue;
+        };
+        let mint = || backup_service::mint_run_token(&dest, token);
+        match crate::services::project_backup::start_project_backup_run(
+            pool,
+            &stack,
+            deployment.id,
+            &deployment.deployment_hash,
+            &dest,
+            mint,
+        )
+        .await
+        {
+            Ok(run) => tracing::info!(
+                project_backup_id = stack.id,
+                project_backup_run_id = run.id,
+                "scheduled stack backup queued"
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    project_backup_id = stack.id,
+                    "failed to queue stack backup: {}",
+                    err
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Retention for a stack (B2 rules, applied to whole project backup runs): a pruned
+/// project backup run takes all its item runs and their archives with it.
+async fn apply_project_backup_retention(pool: &PgPool, stack: &crate::models::ProjectBackup) {
+    let runs = match db::backup::list_finished_project_backup_runs(pool, stack.id).await {
+        Ok(runs) => runs,
+        Err(err) => {
+            tracing::warn!(
+                project_backup_id = stack.id,
+                "stack retention listing failed: {}",
+                err
+            );
+            return;
+        }
+    };
+    let to_prune = runs_to_prune(
+        &runs,
+        stack.retention_daily as usize,
+        stack.retention_weekly as usize,
+    );
+    if to_prune.is_empty() {
+        return;
+    }
+
+    let mut file_ids = Vec::new();
+    for project_backup_run_id in &to_prune {
+        if let Ok(items) =
+            db::backup::list_runs_of_project_backup_run(pool, *project_backup_run_id).await
+        {
+            file_ids.extend(items.into_iter().filter_map(|r| r.remote_file_id));
+        }
+    }
+    delete_archives(pool, stack.destination_id, &file_ids).await;
+
+    match db::backup::mark_project_backup_runs_pruned(pool, &to_prune).await {
+        Ok(()) => tracing::info!(
+            project_backup_id = stack.id,
+            pruned = to_prune.len(),
+            "stack retention applied"
+        ),
+        Err(err) => tracing::warn!(
+            project_backup_id = stack.id,
+            "stack retention prune failed: {}",
+            err
+        ),
+    }
+}
+
+/// Delete archives from storage, best-effort (the runs are marked pruned
+/// regardless, so retention stays idempotent).
+async fn delete_archives(pool: &PgPool, destination_id: i32, file_ids: &[String]) {
+    if file_ids.is_empty() {
+        return;
+    }
+    let token = backup_service::TokenEndpoint::from_env();
+    let client_id = std::env::var("BACKUP_CLIENT_ID").unwrap_or_default();
+    let client_secret = std::env::var("BACKUP_CLIENT_SECRET").unwrap_or_default();
+    let (Ok(token), false) = (&token, client_id.is_empty()) else {
+        return;
+    };
+    let Ok(Some(dest)) = db::backup::fetch_destination(pool, destination_id).await else {
+        return;
+    };
+    let mut client = crate::services::storage::StorageClient::new(
+        &dest.endpoint,
+        &token.url,
+        &client_id,
+        &client_secret,
+    )
+    .with_scope(&token.scope);
+    for file_id in file_ids {
+        if let Err(err) = client.delete_file(file_id).await {
+            tracing::warn!(file_id, "failed to delete pruned archive: {}", err);
+        }
+    }
 }
 
 /// Apply the retention policy to a job's finished runs (B2). Pruned archives

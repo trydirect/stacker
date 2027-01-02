@@ -29,6 +29,7 @@ pub mod payout_provider;
 pub mod plan_limits;
 pub mod project;
 pub mod project_app_service;
+pub mod project_backup;
 pub mod project_cleanup_notifier;
 mod rating;
 pub mod redeploy;

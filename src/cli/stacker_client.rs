@@ -782,6 +782,55 @@ impl StackerClient {
             .await
     }
 
+    pub async fn create_project_backup(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(reqwest::Method::POST, "/projects", Some(body))
+            .await
+    }
+
+    pub async fn list_project_backups(&self) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(reqwest::Method::GET, "/projects", None)
+            .await
+    }
+
+    pub async fn delete_project_backup(
+        &self,
+        project_backup_id: i32,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::DELETE,
+            &format!("/projects/{}", project_backup_id),
+            None,
+        )
+        .await
+    }
+
+    pub async fn trigger_project_backup_run(
+        &self,
+        project_backup_id: i32,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::POST,
+            &format!("/projects/{}/run", project_backup_id),
+            Some(&serde_json::json!({})),
+        )
+        .await
+    }
+
+    pub async fn list_project_backup_runs(
+        &self,
+        project_backup_id: i32,
+    ) -> Result<reqwest::Response, CliError> {
+        self.send_backups_request(
+            reqwest::Method::GET,
+            &format!("/projects/{}/runs", project_backup_id),
+            None,
+        )
+        .await
+    }
+
     pub async fn trigger_backup_restore(&self, run_id: i32) -> Result<reqwest::Response, CliError> {
         self.send_backups_request(
             reqwest::Method::POST,

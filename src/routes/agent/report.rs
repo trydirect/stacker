@@ -397,6 +397,16 @@ pub async fn report_handler(
                             }
                             (*run_id, "completed".to_string())
                         }
+                        BackupReport::DumpFailed { run_id, error }
+                            if crate::services::project_backup::is_empty_volume_error(error) =>
+                        {
+                            // An empty (or missing) volume: a warning, not a
+                            // failure (decision 2027-01-01).
+                            if let Err(e) = db::backup::mark_run_empty(pool, *run_id, error).await {
+                                tracing::warn!(run_id, error = %e, "failed to mark backup run empty");
+                            }
+                            (*run_id, "empty: nothing to archive".to_string())
+                        }
                         BackupReport::DumpFailed { run_id, error } => {
                             if let Err(e) = db::backup::mark_run_failed(pool, *run_id, error).await
                             {
@@ -416,10 +426,16 @@ pub async fn report_handler(
                             (*run_id, format!("restore failed: {}", error))
                         }
                     };
-                    let success = matches!(
-                        report,
-                        BackupReport::Dumped { .. } | BackupReport::Restored { .. }
-                    );
+                    // An empty volume is reported as a warning, not a failure.
+                    let success = match &report {
+                        BackupReport::Dumped { .. } | BackupReport::Restored { .. } => true,
+                        BackupReport::DumpFailed { error, .. } => {
+                            crate::services::project_backup::is_empty_volume_error(error)
+                        }
+                        BackupReport::RestoreFailed { .. } => false,
+                    };
+                    // An item of a whole-project backup run: refresh the project backup run.
+                    crate::services::project_backup::on_item_run_final(pool, run_id).await;
                     // Emit backup.succeeded / backup.failed to the project's channels.
                     if let Ok(Some(run)) = db::backup::fetch_run(pool, run_id).await {
                         if let Ok(Some(job)) = db::backup::fetch_job(pool, run.job_id).await {

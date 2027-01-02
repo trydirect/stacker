@@ -43,6 +43,31 @@ pub enum BackupAction {
     JobDelete { id: i32 },
     /// Show what a whole-stack backup would contain (read-only).
     StackPlan(StackPlanArgs),
+    /// Create a whole-stack backup from the deployed stack's layout.
+    ProjectBackupAdd(ProjectBackupAddArgs),
+    /// List whole-stack backups.
+    ProjectBackupList,
+    /// Start a project backup run now.
+    ProjectBackupRunNow { id: i32 },
+    /// List a stack's runs with their manifests.
+    ProjectBackupRuns { id: i32 },
+    /// Delete a stack with its item jobs and runs.
+    ProjectBackupDelete { id: i32 },
+}
+
+/// `stacker project backup add` arguments.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectBackupAddArgs {
+    /// The layout: deployment, images, exclusions (as for `stack plan`).
+    pub plan: StackPlanArgs,
+    /// Destination id or name.
+    pub destination: String,
+    pub name: Option<String>,
+    pub schedule: Option<String>,
+    pub retention_daily: Option<i32>,
+    pub retention_weekly: Option<i32>,
+    /// Project id; default: the current deployment lock.
+    pub project: Option<i32>,
 }
 
 /// `stacker backup stack plan` arguments.
@@ -173,6 +198,36 @@ impl BackupCommand {
         }
     }
 
+    pub fn project_backup_add(args: ProjectBackupAddArgs) -> Self {
+        Self {
+            action: BackupAction::ProjectBackupAdd(args),
+        }
+    }
+
+    pub fn project_backup_list() -> Self {
+        Self {
+            action: BackupAction::ProjectBackupList,
+        }
+    }
+
+    pub fn project_backup_run(id: i32) -> Self {
+        Self {
+            action: BackupAction::ProjectBackupRunNow { id },
+        }
+    }
+
+    pub fn project_backup_runs(id: i32) -> Self {
+        Self {
+            action: BackupAction::ProjectBackupRuns { id },
+        }
+    }
+
+    pub fn project_backup_delete(id: i32) -> Self {
+        Self {
+            action: BackupAction::ProjectBackupDelete { id },
+        }
+    }
+
     pub fn stack_plan(args: StackPlanArgs) -> Self {
         Self {
             action: BackupAction::StackPlan(args),
@@ -286,8 +341,24 @@ impl BackupCommand {
                 let response = client.delete_backup_job(*id).await?;
                 print_result(response, "Server rejected the delete").await?;
             }
+            BackupAction::ProjectBackupList => {
+                let response = client.list_project_backups().await?;
+                print_result(response, "Server rejected the listing").await?;
+            }
+            BackupAction::ProjectBackupRunNow { id } => {
+                let response = client.trigger_project_backup_run(*id).await?;
+                print_result(response, "Server rejected the project backup run").await?;
+            }
+            BackupAction::ProjectBackupRuns { id } => {
+                let response = client.list_project_backup_runs(*id).await?;
+                print_result(response, "Server rejected the listing").await?;
+            }
+            BackupAction::ProjectBackupDelete { id } => {
+                let response = client.delete_project_backup(*id).await?;
+                print_result(response, "Server rejected the delete").await?;
+            }
             // Handled before the REST runtime starts (`call`).
-            BackupAction::StackPlan(_) => {}
+            BackupAction::StackPlan(_) | BackupAction::ProjectBackupAdd(_) => {}
         }
         Ok(())
     }
@@ -320,6 +391,12 @@ impl CallableTrait for BackupCommand {
         if let BackupAction::StackPlan(args) = &self.action {
             return stack_plan(args);
         }
+        let project_backup_add = match &self.action {
+            BackupAction::ProjectBackupAdd(args) => {
+                Some((args.clone(), resolve_project_backup_add(args)?))
+            }
+            _ => None,
+        };
         let job_add = match &self.action {
             BackupAction::JobAdd(args) => Some((args.clone(), self.resolve_job_add(args)?)),
             _ => None,
@@ -330,6 +407,9 @@ impl CallableTrait for BackupCommand {
             .map_err(|e| {
                 CliError::ConfigValidation(format!("Failed to initialize runtime: {}", e))
             })?;
+        if let Some((args, (project, layout))) = project_backup_add {
+            return rt.block_on(create_project_backup(&args, project, &layout));
+        }
         match job_add {
             Some((args, (project, target))) => rt.block_on(create_job(&args, project, &target)),
             None => rt.block_on(self.run()),
@@ -368,6 +448,95 @@ async fn create_job(
     print_result(response, "Server rejected the job").await
 }
 
+/// What `stack add` needs before the async REST part: the project id and
+/// the layout of the deployed stack (from the agent, as `stack plan`).
+fn resolve_project_backup_add(
+    args: &ProjectBackupAddArgs,
+) -> Result<(i32, backup_core::stack::StackLayout), Box<dyn std::error::Error>> {
+    let project = match args.project {
+        Some(id) => id,
+        None => {
+            let dir = std::env::current_dir().map_err(CliError::Io)?;
+            let lock = crate::cli::deployment_lock::DeploymentLock::load_active(&dir)?;
+            project_from_lock(lock.and_then(|l| l.project_id))?
+        }
+    };
+    let (input, layout) = stack_layout(&args.plan)?;
+    print!("{}", render_stack_layout(&input, &layout));
+    if layout.items.is_empty() {
+        return Err(Box::new(CliError::ConfigValidation(
+            "Nothing to back up in this stack".to_string(),
+        )));
+    }
+    Ok((project, layout))
+}
+
+/// The `POST /api/v1/backups/projects` body for a layout.
+fn project_backup_body(
+    args: &ProjectBackupAddArgs,
+    project: i32,
+    destination_id: i32,
+    layout: &backup_core::stack::StackLayout,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "projectId": project,
+        "destinationId": destination_id,
+        "name": args.name.clone().unwrap_or_else(|| "stack".to_string()),
+        "items": layout.items.iter().map(|item| serde_json::json!({
+            "id": item.id,
+            "source": source_name(item.source),
+            "target": item.target,
+            "service": item.service,
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(schedule) = &args.schedule {
+        body["schedule"] = serde_json::json!(schedule);
+    }
+    if let Some(days) = args.retention_daily {
+        body["retentionDaily"] = serde_json::json!(days);
+    }
+    if let Some(weeks) = args.retention_weekly {
+        body["retentionWeekly"] = serde_json::json!(weeks);
+    }
+    body
+}
+
+async fn create_project_backup(
+    args: &ProjectBackupAddArgs,
+    project: i32,
+    layout: &backup_core::stack::StackLayout,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cred_manager = crate::cli::credentials::CredentialsManager::with_default_store();
+    let creds = cred_manager.require_valid_token("backup")?;
+    let base_url = resolve_stacker_base_url(&creds);
+    let client = StackerClient::new(&base_url, &creds.access_token);
+    let destination_id = resolve_destination_id(&client, &args.destination).await?;
+    let body = project_backup_body(args, project, destination_id, layout);
+    let response = client.create_project_backup(&body).await?;
+    print_result(response, "Server rejected the stack").await
+}
+
+/// A destination id, given as an id or looked up by name.
+async fn resolve_destination_id(
+    client: &StackerClient,
+    destination: &str,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    if let Ok(id) = destination.trim().parse::<i32>() {
+        return Ok(id);
+    }
+    let response = client.list_backup_destinations().await?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(Box::new(CliError::ConfigValidation(format!(
+            "Server rejected the listing ({}): {}",
+            status, text
+        ))));
+    }
+    let listing: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    Ok(destination_id_by_name(&listing, destination)?)
+}
+
 fn parse_source(source: &str) -> Result<backup_core::DumpSource, CliError> {
     backup_core::DumpSource::parse(source.trim()).map_err(|_| {
         CliError::ConfigValidation(
@@ -391,6 +560,25 @@ fn project_from_lock(project_id: Option<i64>) -> Result<i32, CliError> {
 /// `stacker backup stack plan`: lay the deployed stack out into single-source
 /// backups from what the agent reports, and print it. Reads only.
 fn stack_plan(args: &StackPlanArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let (input, layout) = stack_layout(args)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&layout)?);
+    } else {
+        print!("{}", render_stack_layout(&input, &layout));
+    }
+    Ok(())
+}
+
+/// The deployed stack's layout, from what the agent reports.
+fn stack_layout(
+    args: &StackPlanArgs,
+) -> Result<
+    (
+        backup_core::stack::StackInput,
+        backup_core::stack::StackLayout,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let ctx = crate::cli::runtime::CliRuntime::new("backup")?;
     let hash =
         crate::cli::deployment_context::resolve_agent_deployment_hash(&args.deployment, &ctx)?;
@@ -407,12 +595,7 @@ fn stack_plan(args: &StackPlanArgs) -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let input = stack_input(&apps, &containers, &args.images, &args.exclude);
     let layout = backup_core::stack::plan_stack(&input);
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&layout)?);
-    } else {
-        print!("{}", render_stack_layout(&input, &layout));
-    }
-    Ok(())
+    Ok((input, layout))
 }
 
 /// The stack as [`backup_core::stack::plan_stack`] takes it, from the agent's
@@ -866,6 +1049,41 @@ mod tests {
         );
         assert_eq!(input.services[0].volumes, vec!["stackpilot_data"]);
         assert!(input.services[2].volumes.is_empty());
+    }
+
+    #[test]
+    fn project_backup_body_sends_every_item_with_its_source_name_and_only_given_options() {
+        let layout = backup_core::stack::StackLayout {
+            items: vec![
+                backup_core::stack::StackItem {
+                    id: "db:db".to_string(),
+                    source: backup_core::DumpSource::Postgres,
+                    target: "shop-db-1".to_string(),
+                    service: Some("db".to_string()),
+                },
+                backup_core::stack::StackItem {
+                    id: "files".to_string(),
+                    source: backup_core::DumpSource::ProjectFiles,
+                    target: "/home/trydirect/shop".to_string(),
+                    service: None,
+                },
+            ],
+            skipped: vec![],
+        };
+        let args = ProjectBackupAddArgs {
+            retention_daily: Some(3),
+            ..Default::default()
+        };
+        let body = project_backup_body(&args, 892, 1, &layout);
+        assert_eq!(body["projectId"], 892);
+        assert_eq!(body["destinationId"], 1);
+        assert_eq!(body["name"], "stack");
+        assert_eq!(body["items"][0]["source"], "postgres");
+        assert_eq!(body["items"][1]["source"], "project_files");
+        assert_eq!(body["items"][1]["id"], "files");
+        assert_eq!(body["retentionDaily"], 3);
+        assert!(body.get("schedule").is_none());
+        assert!(body.get("retentionWeekly").is_none());
     }
 
     #[test]
