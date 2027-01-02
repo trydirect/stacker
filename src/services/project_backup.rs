@@ -3,9 +3,12 @@
 //! runs. Retention keeps or prunes project backup runs as a whole.
 
 use crate::db;
-use crate::models::{BackupDestination, BackupJob, ProjectBackup, ProjectBackupRun};
+use crate::models::{BackupDestination, BackupJob, BackupRun, ProjectBackup, ProjectBackupRun};
 use crate::services::agent_dispatcher::AgentDispatcher;
-use crate::services::backup::{dump_command_params, dump_plan_for, with_backup_token, PlanAuth};
+use crate::services::backup::{
+    archive_metadata, dump_command_params, dump_plan_for, with_archive_metadata, with_backup_token,
+    PlanAuth,
+};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
@@ -99,8 +102,13 @@ where
             project_backup_run.id,
         )
         .await?;
+        let item = item_of(job.id);
         let queued = async {
             let plan = dump_plan_for(&job, destination, PlanAuth::PerRunToken)?;
+            let plan = with_archive_metadata(
+                plan,
+                &archive_metadata(&job, run.id, Some(project_backup_run.id), item.as_deref()),
+            );
             let token = mint_token().await?;
             let params = with_backup_token(dump_command_params(run.id, &plan), &token);
             dispatcher
@@ -113,7 +121,6 @@ where
             tracing::warn!(run_id = run.id, project_backup_run_id = project_backup_run.id, %error, "project backup item not queued");
             db::backup::mark_run_failed(pool, run.id, &error).await?;
         }
-        let item = item_of(job.id);
         recorded.push((job, item, Some(run.id)));
     }
 
@@ -123,6 +130,69 @@ where
     db::backup::fetch_project_backup_run(pool, project_backup_run.id)
         .await?
         .ok_or_else(|| "project backup run vanished".to_string())
+}
+
+/// The manifest as stored in the backup storage: the run's manifest with
+/// each item's outcome (status, archive id, checksum, size) from its run.
+pub fn final_manifest(run: &ProjectBackupRun, items: &[BackupRun]) -> Value {
+    let mut manifest = run.manifest.clone();
+    if let Some(list) = manifest.get_mut("items").and_then(|v| v.as_array_mut()) {
+        for entry in list.iter_mut() {
+            let run_id = entry.get("runId").and_then(|v| v.as_i64());
+            let Some(item_run) = items.iter().find(|r| Some(i64::from(r.id)) == run_id) else {
+                continue;
+            };
+            entry["status"] = json!(item_run.status);
+            entry["remoteFileId"] = json!(item_run.remote_file_id);
+            entry["checksum"] = json!(item_run.checksum);
+            entry["sizeBytes"] = json!(item_run.size_bytes);
+        }
+    }
+    manifest["projectBackupRunId"] = json!(run.id);
+    manifest["status"] = json!(run.status);
+    manifest["createdAt"] = json!(run.created_at);
+    manifest["finishedAt"] = json!(run.finished_at);
+    manifest
+}
+
+/// Name of a run's manifest file in the storage (Stacker's own charset).
+pub fn manifest_filename(run_id: i32) -> String {
+    format!("project-backup-manifest-{run_id}.json")
+}
+
+/// Upload a finished run's manifest next to its archives (same storage
+/// account, same `device_id` = the stack's agent) and record its file id.
+pub async fn upload_manifest(
+    pool: &PgPool,
+    client: &mut crate::services::storage::StorageClient,
+    run: &ProjectBackupRun,
+) -> Result<String, String> {
+    let items = db::backup::list_runs_of_project_backup_run(pool, run.id).await?;
+    let manifest = final_manifest(run, &items);
+    let hash = manifest
+        .get("deploymentHash")
+        .and_then(|v| v.as_str())
+        .ok_or("the manifest names no deployment")?;
+    let agent = db::agent::fetch_by_deployment_hash(pool, hash)
+        .await?
+        .ok_or("the deployment has no agent")?;
+    let metadata = crate::services::backup::encode_storage_metadata(&json!({
+        "schema": crate::services::backup::MANIFEST_METADATA_SCHEMA,
+        "projectBackupRunId": run.id,
+        "projectBackupId": run.project_backup_id,
+        "projectId": run.project_id,
+    }))?;
+    let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    let file_id = client
+        .upload_file(
+            &manifest_filename(run.id),
+            &bytes,
+            &agent.id.to_string(),
+            Some(&metadata),
+        )
+        .await?;
+    db::backup::set_project_backup_run_manifest_file(pool, run.id, &manifest, &file_id).await?;
+    Ok(file_id)
 }
 
 /// After an item run reached a final state: refresh its project backup run, if any.
@@ -243,9 +313,62 @@ mod tests {
                 manifest: json!({}),
                 created_at: t - Duration::days(i64::from(d)),
                 finished_at: Some(t - Duration::days(i64::from(d))),
+                manifest_file_id: None,
             })
             .collect();
         // Keep 2 days, no weeks: the oldest project backup run goes.
         assert_eq!(backup_core::runs_to_prune(&runs, 2, 0), vec![3]);
+    }
+
+    #[test]
+    fn test_final_manifest_adds_each_item_outcome() {
+        let t = Utc.with_ymd_and_hms(2027, 1, 1, 3, 0, 0).unwrap();
+        let items = vec![
+            (
+                job(11, "postgres", "shop-db-1"),
+                Some("db:db".to_string()),
+                Some(101),
+            ),
+            (
+                job(12, "volume", "shop_uploads"),
+                Some("volume:shop_uploads".to_string()),
+                Some(102),
+            ),
+        ];
+        let run = ProjectBackupRun {
+            id: 5,
+            project_backup_id: 7,
+            project_id: 892,
+            status: "completed".to_string(),
+            manifest: manifest(&stack(), "deployment_abc", &items),
+            created_at: t,
+            finished_at: Some(t),
+            manifest_file_id: None,
+        };
+        let item_run = |id: i32, status: &str, file: Option<&str>| BackupRun {
+            id,
+            job_id: 0,
+            project_id: 892,
+            status: status.to_string(),
+            size_bytes: file.map(|_| 10),
+            checksum: file.map(|_| "sha256:ab".to_string()),
+            remote_file_id: file.map(str::to_string),
+            error: None,
+            started_at: Some(t),
+            finished_at: Some(t),
+            created_at: t,
+        };
+        let runs = vec![
+            item_run(101, "uploaded", Some("f-101")),
+            item_run(102, "empty", None),
+        ];
+        let m = final_manifest(&run, &runs);
+        assert_eq!(m["projectBackupRunId"], 5);
+        assert_eq!(m["status"], "completed");
+        assert_eq!(m["items"][0]["remoteFileId"], "f-101");
+        assert_eq!(m["items"][0]["checksum"], "sha256:ab");
+        assert_eq!(m["items"][1]["status"], "empty");
+        assert_eq!(m["items"][1]["remoteFileId"], Value::Null);
+        assert_eq!(manifest_filename(5), "project-backup-manifest-5.json");
     }
 }

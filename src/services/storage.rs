@@ -162,11 +162,84 @@ impl StorageClient {
             .map(|_| ())
     }
 
+    /// Upload a small file (a manifest) as `multipart/form-data` with the
+    /// agent's `device_id` field, like the agent uploads archives, plus the
+    /// storage's metadata header. Returns the stored file id.
+    pub async fn upload_file(
+        &mut self,
+        filename: &str,
+        bytes: &[u8],
+        device_id: &str,
+        metadata: Option<&str>,
+    ) -> Result<String, String> {
+        let url = format!("{}/upload", self.endpoint);
+        let boundary = format!("stacker-{}", uuid::Uuid::new_v4().simple());
+        let body = multipart_body(&boundary, filename, bytes, device_id);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let token = self.bearer().await?;
+            let mut req = self
+                .http
+                .post(&url)
+                .bearer_auth(&token)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={}", boundary),
+                )
+                .body(body.clone());
+            if let Some(value) = metadata {
+                req = req.header(crate::services::backup::STORAGE_METADATA_HEADER, value);
+            }
+            let retry = match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let value: Value = resp.json().await.unwrap_or(Value::Null);
+                    return value
+                        .get("file_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .ok_or_else(|| "storage upload answered without a file_id".to_string());
+                }
+                Ok(resp) if resp.status().as_u16() == 401 => {
+                    self.token = None;
+                    format!("storage upload rejected: {}", resp.status())
+                }
+                Ok(resp) if resp.status().is_server_error() => {
+                    format!("storage upload rejected: {}", resp.status())
+                }
+                Ok(resp) => return Err(format!("storage upload rejected: {}", resp.status())),
+                Err(error) => format!("storage upload failed: {}", error),
+            };
+            if attempt >= RETRIES {
+                return Err(retry);
+            }
+            tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+        }
+    }
+
     /// List stored archives (restore discovery).
     pub async fn list_files(&mut self) -> Result<Value, String> {
         let url = format!("{}/upload/files", self.endpoint);
         self.send(reqwest::Method::GET, &url, None).await
     }
+}
+
+/// A `multipart/form-data` body with one file part and the `device_id`
+/// field. The filename is Stacker's own (`[a-z0-9._-]`), never user input.
+fn multipart_body(boundary: &str, filename: &str, bytes: &[u8], device_id: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(bytes.len() + 512);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(b"Content-Type: application/json\r\n\r\n");
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"device_id\"\r\n\r\n");
+    body.extend_from_slice(device_id.as_bytes());
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
 }
 
 #[cfg(test)]
@@ -339,5 +412,62 @@ mod tests {
         )
         .with_scope("openid urn:zitadel:iam:org:project:id:42:aud");
         assert!(client.delete_file("f-1").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_upload_file_sends_multipart_with_device_id_and_metadata() {
+        use wiremock::matchers::{body_string_contains, header};
+        let server = MockServer::start().await;
+        token_mock(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/upload"))
+            .and(header("X-Syncopia-Metadata", "bWV0YQ=="))
+            .and(body_string_contains("name=\"device_id\"\r\n\r\nagent-1"))
+            .and(body_string_contains("filename=\"manifest-7.json\""))
+            .and(body_string_contains("{\"format\":1}"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "file_id": "m-7" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut client = StorageClient::new(
+            server.uri(),
+            format!("{}/oauth/token", server.uri()),
+            "id",
+            "secret",
+        );
+        let file_id = client
+            .upload_file(
+                "manifest-7.json",
+                b"{\"format\":1}",
+                "agent-1",
+                Some("bWV0YQ=="),
+            )
+            .await
+            .expect("upload");
+        assert_eq!(file_id, "m-7");
+    }
+
+    #[tokio::test]
+    async fn test_upload_file_without_a_file_id_is_an_error() {
+        let server = MockServer::start().await;
+        token_mock(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/upload"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let mut client = StorageClient::new(
+            server.uri(),
+            format!("{}/oauth/token", server.uri()),
+            "id",
+            "secret",
+        );
+        assert!(client
+            .upload_file("manifest-7.json", b"{}", "agent-1", None)
+            .await
+            .is_err());
     }
 }
